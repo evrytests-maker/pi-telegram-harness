@@ -95,5 +95,18 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin') && ownerTools.includes('staff_moderate'));
     const adminPayload = JSON.stringify(requests[reqBefore + 1].messages);
     assert(adminPayload.includes('currentTimeIso') && adminPayload.includes('moscowTime') && adminPayload.includes('requesterRole'));
+
+    // System-level ban lock: automatic runs & non-ban admin requests never expose 'ban' in tool schemas;
+    // 'ban'/'unban' unlock ONLY when a configured admin/owner explicitly addresses Tali with a ban order.
+    const autoReqMod = requests[0].tools.find((t) => t.function.name === 'request_moderation');
+    assert.deepEqual(autoReqMod.function.parameters.properties.action.enum, ['warn', 'mute', 'delete']);
+    const adminChatStaff = requests[reqBefore + 1].tools.find((t) => t.function.name === 'staff_moderate');
+    assert.deepEqual(adminChatStaff.function.parameters.properties.action.enum, ['mute', 'warn', 'unmute', 'clearwarns']);
+
+    const banOrderMsg = { ...message, userId: 10, messageId: 24, text: 'Тали, забань этого спамера', authoredText: 'Тали, забань этого спамера', revision: 8 };
+    context.add(banOrderMsg);
+    await rbacAgent.run({ message: banOrderMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: false });
+    const adminBanStaff = requests.at(-1).tools.find((t) => t.function.name === 'staff_moderate');
+    assert.deepEqual(adminBanStaff.function.parameters.properties.action.enum, ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns']);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });

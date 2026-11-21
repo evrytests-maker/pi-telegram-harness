@@ -8,7 +8,7 @@ import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messag
 import { modelContext } from './context.js';
 import { buildPrompt } from './prompt.js';
 import { loadToolInstructions, defineTool } from './tool-instructions.js';
-import { REASONS } from './moderation.js';
+import { REASONS, canUnlockBan } from './moderation.js';
 import { searchDuckDuckGo, readWebsite } from './web.js';
 import { allowedPiTools, createPiTools } from './pi-tools.js';
 import { createAdminDatabaseTool } from './database-tool.js';
@@ -86,6 +86,7 @@ export class HarnessAgent {
         && (!c.configuredOwnerIds?.size || Boolean(c.ownerIds?.has(run.message.userId)))));
     const isAdmin = !run.message.anonymous && (isOwner || Boolean(run.isAdmin));
     const requesterRole = isOwner ? 'owner' : isAdmin ? 'admin' : 'user';
+    const banUnlocked = canUnlockBan({ ...run, isAdmin }, (id) => c.adminIds.has(id) || Boolean(c.ownerIds?.has(id)));
     const tools = [
       tool('read_context', {
         limit: number(1, c.CONTEXT_MAX_MESSAGES), before: number(1, Number.MAX_SAFE_INTEGER),
@@ -101,6 +102,7 @@ export class HarnessAgent {
     ];
     // Moderation tools are available during automatic detector runs or explicit staff requests,
     // never during explicit chat requests from ordinary Level 1 users.
+    // Autonomous bans are disabled at the system level: request_moderation never exposes 'ban'.
     if (!run.explicit || isAdmin) {
       tools.push(
         tool('ping_admin', { category }, ['category'],
@@ -109,15 +111,19 @@ export class HarnessAgent {
           { category: { type: 'string', enum: ['threat', 'personal_data', 'mother_insult'] } }, ['category'],
           ({ category: reason }) => this.moderation.emergencyMute(run, reason)),
         tool('request_moderation', {
-          action: { type: 'string', enum: ['warn', 'mute', 'ban', 'delete'] }, userId: number(1, Number.MAX_SAFE_INTEGER),
+          action: { type: 'string', enum: ['warn', 'mute', 'delete'] }, userId: number(1, Number.MAX_SAFE_INTEGER),
           category, seconds: number(30, 31536000),
         }, ['action', 'userId', 'category'], (args) => this.moderation.propose(run, args)),
       );
     }
     if (run.explicit && isAdmin) {
+      // Ban/unban actions unlock ONLY when a configured admin/owner explicitly orders a ban.
+      const staffActions = banUnlocked
+        ? ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns']
+        : ['mute', 'warn', 'unmute', 'clearwarns'];
       tools.push(
         tool('staff_moderate', {
-          action: { type: 'string', enum: ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns'] },
+          action: { type: 'string', enum: staffActions },
           userId: number(1, Number.MAX_SAFE_INTEGER),
           seconds: number(30, 31536000),
           untilIso: string(64),
@@ -166,7 +172,7 @@ export class HarnessAgent {
       const nowMs = Date.now();
       await agent.prompt(JSON.stringify({
         trustedServerMetadata: { invocation: run.explicit ? 'explicit_request' : 'situation_detector', requesterId: run.message.userId,
-          requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, chatId: run.message.chatId,
+          requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, banToolsUnlocked: banUnlocked, chatId: run.message.chatId,
           replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
           mentionedUserIds: run.message.mentionedUserIds || [],
           currentTimeIso: new Date(nowMs).toISOString(), moscowTime: formatDateRu(nowMs),

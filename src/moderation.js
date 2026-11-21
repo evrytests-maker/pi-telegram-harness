@@ -4,6 +4,19 @@ import { BoundedCooldown, escapeHtml, parseUntilDate, formatDateRu, formatDurati
 export const WARN_LIMIT = 3;
 export const WARN_LIMIT_MUTE_SECONDS = 86400;
 
+const EXPLICIT_BAN_RE = /(?:^|[^\p{L}\p{N}_])(забан\p{L}*|бан|бань|разбан\p{L}*|анбан|ban|unban)(?=[^\p{L}\p{N}_]|$)/iu;
+
+/**
+ * System-level ban gate: ban/unban tools only unlock when a configured staff ID
+ * (ADMIN_IDS or OWNER_IDS) explicitly addresses Tali with an unquoted ban/unban order.
+ */
+export function canUnlockBan(run, isStaff) {
+  if (!run?.explicit || !run?.isAdmin || run.message?.anonymous) return false;
+  if (typeof isStaff === 'function' && !isStaff(run.message?.userId)) return false;
+  const authored = String(run.message?.authoredText ?? run.message?.text ?? '');
+  return EXPLICIT_BAN_RE.test(authored);
+}
+
 export const REASONS = {
   threat: 'Возможная прямая угроза участнику',
   personal_data: 'Возможное раскрытие чужих личных данных',
@@ -270,6 +283,9 @@ export class Moderation {
       throw new Error('Прямая модерация через Тали доступна только администраторам (ADMIN_IDS) и владельцу (OWNER_IDS).');
     }
     this.requireAdmin(run.message.userId);
+    if ((action === 'ban' || action === 'unban') && !canUnlockBan(run, (id) => this.isStaff(id))) {
+      throw new Error('Бан заблокирован на уровне системы: требуется прямое обращение от администратора (ADMIN_IDS) или владельца (OWNER_IDS) с явной командой бана.');
+    }
     if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('Нужен корректный числовой ID пользователя.');
     if (action !== 'unban' && run.visibleUserIds && !run.visibleUserIds.has(userId)) {
       throw new Error('Цель не найдена в контексте чата, реплае или упоминаниях.');

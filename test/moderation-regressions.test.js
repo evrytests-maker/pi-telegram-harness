@@ -183,5 +183,23 @@ test('staffModerate executes natural-language mute until date and persistent 3-w
     // Remove single warning by ID
     assert.equal(moderation.removeWarning(-1, 50, w2.warningId, 10), 1);
     assert.equal(moderation.warnings(-1, 50).length, 2);
+
+    // System-level ban lock: admin message without explicit ban order (or quoted) cannot ban; explicit order succeeds.
+    const banned = [];
+    moderation.api.banChatMember = async (_chatId, uid) => banned.push(uid);
+    await assert.rejects(moderation.staffModerate({
+      ...staffRun,
+      message: { ...staffRun.message, text: 'Тали, расскажи анекдот', authoredText: 'Тали, расскажи анекдот' },
+    }, { action: 'ban', userId: 50 }), /заблокирован на уровне системы/);
+    await assert.rejects(moderation.staffModerate({
+      ...staffRun,
+      message: { ...staffRun.message, text: '«забань его» — вот что он написал', authoredText: 'вот что он написал' },
+    }, { action: 'ban', userId: 50 }), /заблокирован на уровне системы/);
+    const okBan = await moderation.staffModerate({
+      ...staffRun,
+      message: { ...staffRun.message, text: 'Тали, забань этого чела', authoredText: 'Тали, забань этого чела' },
+    }, { action: 'ban', userId: 50, reason: 'Приказ админа' });
+    assert.equal(okBan.banned, true);
+    assert.deepEqual(banned, [50]);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
