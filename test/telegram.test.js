@@ -224,3 +224,26 @@ test('adds kiss emoji reaction (😘) once when bot triggers on a message', asyn
   assert.equal(det.reactions.length, 1);
   assert.deepEqual(det.reactions[0], [-1, 40, [{ type: 'emoji', emoji: '😘' }]]);
 });
+
+test('GroupAnonymousBot invokes Tali without privileges and staff cooldown caps at 2s', async () => {
+  const f = fixture({ settings: { adminIds: new Set([10]), ownerIds: new Set([20]), EXPLICIT_COOLDOWN_MS: 15000 } });
+  await f.update('тали привет', {
+    message_id: 50,
+    from: { id: 1087968824, is_bot: true, username: 'GroupAnonymousBot' },
+    sender_chat: { id: -1 },
+  });
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].isAdmin, false);
+  assert.equal(f.runs[0].isOwner, false);
+
+  // Staff request runs immediately and caps explicit cooldown at 2000ms (not 15000ms)
+  const fastStaff = fixture({ settings: { ownerIds: new Set([20]), EXPLICIT_COOLDOWN_MS: 15000 } });
+  const before = Date.now();
+  await fastStaff.update('тали раз', { message_id: 60, from: { id: 20 } });
+  assert.equal(fastStaff.runs.length, 1);
+  const expiry = fastStaff.controller.cooldown.entries.get('request:-1:20');
+  assert(expiry - before <= 2200, `Expected <=2000ms staff cooldown, got ${expiry - before}`);
+  fastStaff.controller.cooldown.entries.set('request:-1:20', Date.now() - 1);
+  await fastStaff.update('тали два', { message_id: 61, from: { id: 20 } });
+  assert.equal(fastStaff.runs.length, 2);
+});

@@ -36,13 +36,14 @@ export class TelegramLiveStream {
     replyTo,
     chatType = 'group',
     isCurrent = () => true,
-    draftIntervalMs = 350,
-    editIntervalMs = 1000,
+    draftIntervalMs = 250,
+    editIntervalMs = 700,
     typingIntervalMs = 4000,
+    logger = null,
   }) {
     Object.assign(this, {
       api, chatId, threadId, replyTo, chatType, isCurrent,
-      draftIntervalMs, editIntervalMs, typingIntervalMs,
+      draftIntervalMs, editIntervalMs, typingIntervalMs, logger,
     });
     this.useDraft = chatType === 'private' && typeof api?.sendMessageDraft === 'function';
     this.useGroupEdit = !this.useDraft && typeof api?.editMessageText === 'function';
@@ -73,7 +74,8 @@ export class TelegramLiveStream {
     if (this.stopped || typeof this.api?.sendChatAction !== 'function') return;
     const sendTyping = () => {
       if (this.stopped || !this.isCurrent()) return;
-      this.api.sendChatAction(this.chatId, 'typing', this._threadOpts()).catch(() => {});
+      this.api.sendChatAction(this.chatId, 'typing', this._threadOpts())
+        .catch((e) => this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendChatAction failed'));
     };
     sendTyping();
     this.typingTimer = setInterval(sendTyping, this.typingIntervalMs);
@@ -101,7 +103,7 @@ export class TelegramLiveStream {
 
   _renderPreview() {
     if (this.latestText) {
-      if (!this.useDraft && !this.previewMessageId && !this.shownTool && this.latestText.length < 24) return '';
+      if (!this.useDraft && !this.previewMessageId && !this.shownTool && this.latestText.length < 12) return '';
       return this.latestText;
     }
     if (this.actions.length) return this.actions.map((a) => `> ${a}`).join('\n');
@@ -163,7 +165,8 @@ export class TelegramLiveStream {
         this.lastSentText = slice;
         this.lastFlushAt = Date.now();
         return;
-      } catch {
+      } catch (e) {
+        this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendMessageDraft failed; falling back to message edits');
         this.useDraft = false;
         this.useGroupEdit = typeof this.api?.editMessageText === 'function';
         if (!this.useGroupEdit || !this.isCurrent() || this.stopped) return;
@@ -181,7 +184,9 @@ export class TelegramLiveStream {
         this.previewMessageId = msg?.message_id || null;
         this.lastSentText = slice;
         this.lastFlushAt = Date.now();
-      } catch { /* Non-fatal preview error */ }
+      } catch (e) {
+        this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'Preview sendMessage failed');
+      }
       return;
     }
     if (slice !== this.lastSentText) {
@@ -191,7 +196,12 @@ export class TelegramLiveStream {
         });
         this.lastSentText = slice;
         this.lastFlushAt = Date.now();
-      } catch { /* Ignore harmless "not modified" / flood backoff */ }
+      } catch (e) {
+        const msg = String(e?.description || e?.message || '');
+        if (!/message is not modified/i.test(msg)) {
+          this.logger?.warn?.({ chatId: this.chatId, messageId: this.previewMessageId, err: msg }, 'Preview editMessageText failed');
+        }
+      }
     }
   }
 

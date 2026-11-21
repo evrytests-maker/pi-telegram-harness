@@ -44,15 +44,29 @@ export function normalizeMessage(raw) {
 export function isExplicit(raw, botInfo) {
   const text = raw.text || raw.caption || '';
   const entities = raw.entities || raw.caption_entities || [];
-  const addressedByName = !raw.forward_origin && /^\s*(?:(?:привет|эй|слушай|hey|hi)[\s,!:—-]+)?(?:тали|tali)(?=$|[\s,!.?:—-])/iu.test(outsideQuotes(text, entities).normalize('NFKC'));
+  const outside = outsideQuotes(text, entities).normalize('NFKC');
+  const nameAlt = '(?:тали|таля|талик|таличк\\p{L}*|талюш\\p{L}*|tali)';
+  const addressedByName = !raw.forward_origin && (
+    new RegExp(`^\\s*(?:(?:привет|приветик|хай|ку|даров\\p{L}*|эй|ало|алло|ну|слышь?|слушай|о|а|помоги|скажи|подскажи|ответь|hey|hi|yo)[\\s,!:—-]+)?${nameAlt}(?=$|[^\\p{L}\\p{N}_])`, 'iu').test(outside)
+    || new RegExp(`(?:^|[\\s,!:—-])${nameAlt}\\s*[?!.,)]*$`, 'iu').test(outside)
+    || new RegExp(`,\\s*${nameAlt}\\s*,`, 'iu').test(outside)
+  );
   if (addressedByName) return true;
   if (/^\/ai(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test(text)) {
     const command = text.split(/\s/)[0];
     return !command.includes('@') || command.split('@')[1].toLowerCase() === botInfo.username.toLowerCase();
   }
   if (raw.reply_to_message?.from?.id === botInfo.id) return true;
-  return entities.some((entity) => entity.type === 'mention' &&
-    text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === `@${botInfo.username.toLowerCase()}`);
+  const uname = botInfo?.username ? String(botInfo.username).toLowerCase() : '';
+  if (!uname) return false;
+  if (entities.some((entity) => (entity.type === 'mention'
+    && text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === `@${uname}`)
+    || (entity.type === 'text_mention' && entity.user?.id === botInfo.id))) return true;
+  if (!raw.forward_origin) {
+    const escaped = uname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|[^\\p{L}\\p{N}_])@${escaped}(?=$|[^\\p{L}\\p{N}_])`, 'iu').test(outside)) return true;
+  }
+  return false;
 }
 
 export function commandOf(raw, botInfo) {
@@ -190,7 +204,8 @@ export class TelegramController {
     if (!message || typeof this.bot?.api?.setMessageReaction !== 'function') return;
     const key = `react:${message.chatId}:${message.messageId}`;
     if (!this.cooldown.take(key, 600000)) return;
-    this.bot.api.setMessageReaction(message.chatId, message.messageId, [{ type: 'emoji', emoji: '😘' }]).catch(() => {});
+    this.bot.api.setMessageReaction(message.chatId, message.messageId, [{ type: 'emoji', emoji: '😘' }])
+      .catch((e) => this.logger.warn?.({ chatId: message.chatId, messageId: message.messageId, err: e?.description || e?.message }, 'Reaction failed'));
   }
 
   flushTriggerContext(key) {
@@ -290,7 +305,8 @@ export class TelegramController {
     });
     this.bot.on(['message', 'edited_message'], async (ctx) => {
       const raw = ctx.message || ctx.editedMessage;
-      if (!raw.from || raw.from.is_bot) return;
+      const isGroupAnonymousBot = raw.from?.id === 1087968824 && raw.sender_chat?.id === raw.chat?.id;
+      if (!raw.from || (raw.from.is_bot && !isGroupAnonymousBot)) return;
       const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
       const isPrivateOwner = raw.chat.type === 'private' && !raw.sender_chat && effectiveOwners.has(raw.from.id);
       if (!this.config.allowedChats.has(raw.chat.id) && !isPrivateOwner) return;
@@ -460,7 +476,11 @@ export class TelegramController {
       this.scheduleTriggerContext(run);
       return;
     }
-    if (run.explicit && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, c.EXPLICIT_COOLDOWN_MS)) return;
+    const explicitCooldownMs = (run.isAdmin || run.isOwner) ? Math.min(c.EXPLICIT_COOLDOWN_MS, 2000) : c.EXPLICIT_COOLDOWN_MS;
+    if (run.explicit && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, explicitCooldownMs)) {
+      this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, cooldownMs: explicitCooldownMs }, 'Explicit request skipped by cooldown');
+      return;
+    }
     this.reactTriggered(run.message);
     const key = `${run.message.chatId}:${run.message.threadId}:${run.message.userId}`;
     if (this.active.has(key) || this.running >= c.MAX_CONCURRENT_RUNS) {
@@ -483,12 +503,18 @@ export class TelegramController {
       replyTo: run.message.messageId,
       chatType: run.message.chatType,
       isCurrent: () => this.context.isCurrent(run.message),
+      logger: this.logger,
     }) : null;
+    if (run.explicit) {
+      this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, chatType: run.message.chatType, isOwner: Boolean(run.isOwner), isAdmin: Boolean(run.isAdmin) }, 'Explicit run started');
+    }
+    const startedAt = Date.now();
     stream?.start();
     try {
       const output = await this.agent.run(stream ? { ...run, onProgress: (ev) => stream.onProgress(ev) } : run);
       if (stream) {
-        await stream.finalize(output && this.context.isCurrent(run.message) ? output : '');
+        const published = await stream.finalize(output && this.context.isCurrent(run.message) ? output : '');
+        this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, ms: Date.now() - startedAt, outputLen: output?.length || 0, published }, 'Explicit run finished');
       } else {
         // Automatic moderation only speaks through fixed templates, except for a
         // brief clapback after a confirmed personal mother-insult mute.

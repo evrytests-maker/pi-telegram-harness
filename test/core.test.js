@@ -219,7 +219,13 @@ test('explicit trigger honors mention entities, reply and addressed command', ()
   assert(isExplicit({ reply_to_message: { from: { id: 100 } } }, bot));
   assert(!isExplicit({ text: 'test_bot mentioned without @' }, bot));
   assert(isExplicit({ text: '@test_bot привет', entities: [{ type: 'mention', offset: 0, length: 9 }] }, bot));
+  assert(isExplicit({ text: '@test_bot привет' }, bot));
+  assert(isExplicit({ text: 'Tali', entities: [{ type: 'text_mention', offset: 0, length: 4, user: { id: 100 } }] }, bot));
   assert(isExplicit({ text: 'тали что такое чат гпт' }, bot));
+  assert(isExplicit({ text: 'что думаешь, тали?' }, bot));
+  assert(isExplicit({ text: 'ну тали подскажи' }, bot));
+  assert(isExplicit({ text: 'слушай, тали, а как это работает?' }, bot));
+  assert(isExplicit({ text: 'таличка помоги' }, bot));
   assert(isExplicit({ caption: 'Привет, TALI!' }, bot));
   for (const text of ['мо младший', 'талисман', 'В Италии тепло', 'Вчера Тали ответила', '@tali_other', '«Тали, привет!»']) assert(!isExplicit({ text }, bot));
   assert(!isExplicit({ text: 'Тали, привет!', entities: [{ type: 'blockquote', offset: 0, length: 13 }] }, bot));
