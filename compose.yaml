@@ -1,0 +1,74 @@
+services:
+  bot:
+    build:
+      context: .
+      target: bot
+    env_file: .env
+    # Cloudflare security-filtered upstreams; Docker still resolves sandbox locally.
+    dns: [1.1.1.2, 1.0.0.2]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - bot-data:/data
+      - ./instructions:/app/instructions:ro
+    networks: [internet, worker]
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 96
+    stop_grace_period: 150s
+    depends_on:
+      sandbox:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  sandbox:
+    build:
+      context: .
+      target: sandbox
+    environment:
+      WORKER_TOKEN: ${WORKER_TOKEN:?Set a random WORKER_TOKEN in .env}
+      OCR_LANGUAGES: ${OCR_LANGUAGES:-rus+eng}
+      OCR_LANG_PATH: /opt/tessdata
+      OCR_MAX_BYTES: ${OCR_MAX_BYTES:-6000000}
+      OCR_TIMEOUT_MS: ${OCR_TIMEOUT_MS:-25000}
+      SANDBOX_TIMEOUT_MS: ${SANDBOX_TIMEOUT_MS:-8000}
+      PI_WORKER_TOOLS: ${PI_WORKER_TOOLS:-read,write,edit,bash,grep,find,ls}
+      PI_SESSION_MAX: ${PI_SESSION_MAX:-4}
+      PI_SESSION_IDLE_MS: ${PI_SESSION_IDLE_MS:-120000}
+      PI_MAX_FILE_BYTES: ${PI_MAX_FILE_BYTES:-1048576}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, CHOWN, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+      - /workspace:size=32m,mode=1777,noexec,nosuid,nodev
+    networks: [worker]
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 48
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "2" }
+
+networks:
+  internet: {}
+  worker:
+    internal: true
+
+volumes:
+  bot-data: {}

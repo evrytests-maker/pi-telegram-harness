@@ -1,0 +1,59 @@
+import { Bot } from 'grammy';
+import pino from 'pino';
+import { loadConfig } from './config.js';
+import { buildPrompt } from './prompt.js';
+import { loadToolInstructions } from './tool-instructions.js';
+import { ChatContext } from './context.js';
+import { AdminDatabase } from './database.js';
+import { SituationDetector } from './triggers/index.js';
+import { Moderation } from './moderation.js';
+import { HarnessAgent } from './agent.js';
+import { WorkerClient } from './worker-client.js';
+import { TelegramController } from './telegram.js';
+import { LinkSafetyChecker, createGoogleSafeBrowsingProvider, createUrlhausProvider } from './link-safety.js';
+
+const config = loadConfig();
+const logger = pino({ level: config.LOG_LEVEL, redact: ['token', 'apiKey', 'authorization', 'password'] });
+const prompt = buildPrompt(config);
+loadToolInstructions(config);
+const bot = new Bot(config.TELEGRAM_BOT_TOKEN, { client: { timeoutSeconds: 35 } });
+const database = new AdminDatabase(config.DATABASE_PATH, config.ownerIds);
+const context = new ChatContext({ maxChats: config.MAX_TRACKED_CHATS, maxMessages: config.MAX_MESSAGES_PER_CHAT,
+  maxTotalMessages: config.MAX_TOTAL_CONTEXT_MESSAGES, retentionMs: config.CONTEXT_RETENTION_MS });
+const detector = new SituationDetector({ threshold: config.TRIGGER_THRESHOLD, cooldownMs: config.TRIGGER_COOLDOWN_MS,
+  windowMs: config.TRIGGER_WINDOW_MS, retentionMs: config.TRIGGER_RETENTION_MS, maxUsers: config.MAX_TRACKED_USERS,
+  rules: config.triggerRules, ocrUrgentMinConfidence: config.OCR_URGENT_MIN_CONFIDENCE,
+  repeatMinMessages: config.SPAM_REPEAT_MESSAGES, ladderMinMessages: config.SPAM_LADDER_MESSAGES,
+  voiceSequenceMinMessages: config.VOICE_SEQUENCE_MESSAGES,
+  rateWindowMs: config.FLOOD_RATE_WINDOW_MS, rateMinMessages: config.FLOOD_RATE_MIN_MESSAGES,
+  volumeWindowMs: config.VOLUME_WINDOW_MS, volumeMinMessages: config.VOLUME_MIN_MESSAGES,
+  volumeMinWords: config.VOLUME_MIN_WORDS });
+const linkProviders = !config.LINK_CHECK_ENABLED ? [] : config.LINK_CHECK_PROVIDERS.map((name) => name === 'google_safe_browsing'
+  ? createGoogleSafeBrowsingProvider({ apiKey: config.GOOGLE_SAFE_BROWSING_API_KEY })
+  : createUrlhausProvider({ apiKey: config.URLHAUS_API_KEY || undefined }));
+const linkSafety = linkProviders.length ? new LinkSafetyChecker({ providers: linkProviders,
+  timeoutMs: config.LINK_CHECK_TIMEOUT_MS, maxUrls: config.LINK_CHECK_MAX_URLS,
+  maxResponseBytes: config.LINK_CHECK_MAX_RESPONSE_BYTES, minConfirmations: config.LINK_CHECK_MIN_CONFIRMATIONS }) : null;
+const worker = new WorkerClient(config);
+const moderation = new Moderation({ config, api: bot.api, database });
+const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database });
+const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, logger });
+controller.install();
+bot.catch(() => logger.error('Telegram update failed; sensitive payload omitted'));
+let stopping = false;
+const shutdown = async () => {
+  if (stopping) return; stopping = true;
+  if (bot.isRunning()) await bot.stop();
+  await controller.stop(); database.close();
+};
+process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+await bot.init();
+if (bot.botInfo.first_name !== 'tali') {
+  await bot.api.setMyName('tali').catch(() => logger.warn('Could not update Telegram display name to tali'));
+}
+if (bot.botInfo.can_read_all_group_messages === false) logger.warn('Bot privacy mode enabled: disable via BotFather /setprivacy to observe group context');
+if (config.LLM_PROVIDER === 'opencode-go') logger.warn('OpenCode Go targets coding-agent traffic; verify plan suitability for Telegram moderation');
+if (!config.LINK_CHECK_ENABLED) logger.warn('Link reputation checks disabled; no phishing protection is claimed');
+else if (!config.LINK_CHECK_PROVIDERS.includes('google_safe_browsing')) logger.warn('URLhaus provides malware review only; no phishing-capable provider is configured');
+logger.info({ promptTokens: prompt.tokens, model: config.LLM_MODEL, provider: config.LLM_PROVIDER }, 'Harness ready; awaiting Telegram updates');
+await bot.start({ allowed_updates: ['message', 'edited_message', 'callback_query'], drop_pending_updates: true });

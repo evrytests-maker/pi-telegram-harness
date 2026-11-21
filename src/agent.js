@@ -1,0 +1,164 @@
+import { Agent } from '@earendil-works/pi-agent-core';
+import { get_encoding } from 'tiktoken';
+import { createModels, createProvider, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { builtinModels } from '@earendil-works/pi-ai/providers/all';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
+import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
+import { modelContext } from './context.js';
+import { buildPrompt } from './prompt.js';
+import { loadToolInstructions, defineTool } from './tool-instructions.js';
+import { REASONS } from './moderation.js';
+import { searchDuckDuckGo, readWebsite } from './web.js';
+import { allowedPiTools, createPiTools } from './pi-tools.js';
+import { createAdminDatabaseTool } from './database-tool.js';
+import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
+
+const string = (maxLength = 500) => ({ type: 'string', maxLength });
+const number = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
+const category = { type: 'string', enum: Object.keys(REASONS) };
+
+export function createModelRuntime(config) {
+  const identity = { userAgent: { custom: 'pi-telegram-harness/1.0' }, attribution: { name: 'pi-telegram-harness', url: 'https://pi.dev' } };
+  let models; let model;
+  if (config.LLM_BASE_URL) {
+    if (config.LLM_PROVIDER === 'opencode-go') throw new Error('For opencode-go leave LLM_BASE_URL empty to preserve official session handling');
+    const baseUrl = config.LLM_API === 'openai-completions'
+      ? config.LLM_BASE_URL.replace(/\/+$/u, '').replace(/\/chat\/completions$/iu, '')
+      : config.LLM_BASE_URL;
+    models = createModels({ identity });
+    model = { id: config.LLM_MODEL, name: config.LLM_MODEL, api: config.LLM_API, provider: 'custom', baseUrl,
+      reasoning: config.LLM_CUSTOM_REASONING, input: ['text'], contextWindow: config.LLM_CONTEXT_WINDOW, maxTokens: config.LLM_MAX_OUTPUT_TOKENS,
+      ...(Object.keys(config.llmCompat || {}).length ? { compat: config.llmCompat } : {}),
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    const api = { 'openai-completions': openAICompletionsApi, 'openai-responses': openAIResponsesApi, 'anthropic-messages': anthropicMessagesApi };
+    models.setProvider(createProvider({ id: 'custom', models: [model], auth: { apiKey: { name: 'Explicit .env key', resolve: async () => ({ auth: { apiKey: config.LLM_API_KEY } }) } },
+      api: { [config.LLM_API]: api[config.LLM_API]() } }));
+  } else {
+    models = builtinModels({ identity });
+    model = models.getModel(config.LLM_PROVIDER, config.LLM_MODEL);
+    if (!model) throw new Error('LLM_MODEL not in Pi catalog: choose a supported model or set LLM_BASE_URL and LLM_API for a custom endpoint');
+    if (config.LLM_MAX_OUTPUT_TOKENS > model.maxTokens) {
+      throw new Error(`LLM_MAX_OUTPUT_TOKENS exceeds the selected catalog model limit of ${model.maxTokens}`);
+    }
+  }
+  const thinkingLevel = config.LLM_THINKING_LEVEL || 'off';
+  const supportedThinkingLevels = getSupportedThinkingLevels(model);
+  if (!supportedThinkingLevels.includes(thinkingLevel)) {
+    throw new Error(`LLM_THINKING_LEVEL is unsupported by the selected model; choose one of: ${supportedThinkingLevels.join(', ')}`);
+  }
+  const effectiveContextWindow = Math.min(config.LLM_CONTEXT_WINDOW, model.contextWindow);
+  if (effectiveContextWindow <= config.LLM_MAX_OUTPUT_TOKENS + CONTEXT_OUTPUT_RESERVE_TOKENS + INSTRUCTIONS_TOKEN_LIMIT) {
+    throw new Error('Selected model context window is too small for output, response reserve, and the instruction budget');
+  }
+  return { models, model };
+}
+
+export class HarnessAgent {
+  constructor({ config, prompt, context, moderation, worker, database, runtime }) {
+    Object.assign(this, { config, prompt, context, moderation, worker, database });
+    this.runtime = runtime || createModelRuntime(config);
+  }
+
+  async run(run) {
+    const c = this.config; let calls = 0; let turns = 0;
+    const prompt = buildPrompt(c);
+    const toolInstructions = loadToolInstructions(c);
+    const tool = (...args) => defineTool(toolInstructions, ...args);
+    const { models, model } = this.runtime;
+    const contextRows = run.explicit
+      ? this.context.get(run.message.chatId, { limit: c.CONTEXT_MESSAGES, through: run.message.messageId, threadId: run.message.threadId })
+      : this.context.getAround(run.message.chatId, run.message.messageId, {
+        before: c.TRIGGER_CONTEXT_BEFORE, after: c.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
+      });
+    run.isCurrent = () => this.context.isCurrent(run.message);
+    run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
+    // 3-tier access control:
+    // Level 1 (user): casual chat + web_search/read_web/read_context only (no moderation or sandbox tools on explicit /ai).
+    // Level 2 (admin): + moderation tools/commands (no SQL DB or sandbox bash/files).
+    // Level 3 (owner): full access including admin_database and Pi sandbox tools.
+    const isOwner = !run.message.anonymous && (run.isOwner === true
+      || (run.isOwner === undefined && run.isAdmin === true
+        && (!c.configuredOwnerIds?.size || Boolean(c.ownerIds?.has(run.message.userId)))));
+    const isAdmin = !run.message.anonymous && (isOwner || Boolean(run.isAdmin));
+    const requesterRole = isOwner ? 'owner' : isAdmin ? 'admin' : 'user';
+    const tools = [
+      tool('read_context', {
+        limit: number(1, c.CONTEXT_MAX_MESSAGES), before: number(1, Number.MAX_SAFE_INTEGER),
+      }, ['limit'], ({ limit, before }) => {
+        const rows = this.context.get(run.message.chatId, { limit, before, through: run.message.messageId, threadId: run.message.threadId });
+        rows.forEach((m) => run.visibleUserIds.add(m.userId));
+        return { untrusted: true, messages: modelContext(rows), note: 'Only previously observed, retained messages are available' };
+      }),
+      tool('web_search', { query: string(300) }, ['query'],
+        ({ query }, signal) => searchDuckDuckGo(query, signal)),
+      tool('read_web', { url: string(2000) }, ['url'],
+        ({ url }, signal) => readWebsite(url, signal)),
+    ];
+    // Moderation tools are available during automatic detector runs or explicit staff requests,
+    // never during explicit chat requests from ordinary Level 1 users.
+    if (!run.explicit || isAdmin) {
+      tools.push(
+        tool('ping_admin', { category }, ['category'],
+          ({ category: reason }) => this.moderation.ping(run, reason)),
+        tool('emergency_mute',
+          { category: { type: 'string', enum: ['threat', 'personal_data', 'mother_insult'] } }, ['category'],
+          ({ category: reason }) => this.moderation.emergencyMute(run, reason)),
+        tool('request_moderation', {
+          action: { type: 'string', enum: ['warn', 'mute', 'ban', 'delete'] }, userId: number(1, Number.MAX_SAFE_INTEGER),
+          category, seconds: number(30, 31536000),
+        }, ['action', 'userId', 'category'], (args) => this.moderation.propose(run, args)),
+      );
+    }
+    if (run.explicit && isOwner) {
+      if (!this.database) throw new Error('Administrator database is not configured');
+      tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
+    }
+    const encoder = get_encoding('cl100k_base');
+    // Sandbox workspace task tools (bash/files) are restricted strictly to explicit owner requests.
+    const pi = await createPiTools({ worker: this.worker, instructions: toolInstructions, allowed: (run.explicit && isOwner) ? allowedPiTools(c) : [] });
+    if (pi) tools.push(...pi.tools);
+    let agent;
+    const timer = setTimeout(() => agent?.abort(), c.LLM_TIMEOUT_MS);
+    try {
+      agent = new Agent({
+        initialState: {
+          systemPrompt: prompt.text, model, thinkingLevel: c.LLM_THINKING_LEVEL || 'off', tools,
+        },
+        sessionId: `telegram:${run.message.chatId}:${run.message.threadId || 0}`,
+        getApiKey: async () => c.LLM_API_KEY,
+        streamFn: (m, ctx, options) => {
+          const size = encoder.encode(JSON.stringify(ctx)).length;
+          if (size > Math.min(c.LLM_CONTEXT_WINDOW, model.contextWindow) - c.LLM_MAX_OUTPUT_TOKENS - CONTEXT_OUTPUT_RESERVE_TOKENS) {
+            throw new Error('Context token budget exceeded; ask for less context');
+          }
+          return models.streamSimple(m, ctx, {
+            ...options, apiKey: c.LLM_API_KEY, maxTokens: c.LLM_MAX_OUTPUT_TOKENS,
+            headers: c.LLM_PROVIDER === 'opencode-go' ? { 'x-opencode-session': `telegram:${run.message.chatId}:${run.message.threadId || 0}` } : undefined,
+          });
+        },
+        toolExecution: 'sequential',
+        beforeToolCall: () => {
+          if (!this.context.isCurrent(run.message)) return { block: true, reason: 'Message edited or expired; a fresh evaluation is required', terminate: true };
+          return ++calls > c.MAX_TOOL_CALLS ? { block: true, reason: 'Tool budget exhausted', terminate: true } : undefined;
+        },
+        finishTurn: () => ++turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined,
+      });
+      await agent.prompt(JSON.stringify({
+        trustedServerMetadata: { invocation: run.explicit ? 'explicit_request' : 'situation_detector', requesterId: run.message.userId,
+          requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, chatId: run.message.chatId,
+          urgentEligible: Boolean(run.decision.urgent), detector: run.decision, availableContext: contextRows.length },
+        untrustedTelegramData: {
+          messages: modelContext(contextRows), currentMessage: modelContext([run.message])[0],
+        },
+      }));
+      const last = agent.state.messages.findLast((m) => m.role === 'assistant');
+      if (last?.stopReason === 'error' || last?.stopReason === 'aborted') throw new Error('Model request failed or timed out');
+      const text = last?.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || '';
+      return text === 'SILENT' ? '' : text;
+    } finally {
+      clearTimeout(timer); encoder.free();
+      if (pi) await pi.close().catch(() => {});
+    }
+  }
+}

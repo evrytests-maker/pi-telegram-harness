@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { HarnessAgent } from '../src/agent.js';
+import { loadConfig } from '../src/config.js';
+import { buildPrompt } from '../src/prompt.js';
+import { ChatContext } from '../src/context.js';
+import { loadToolInstructions } from '../src/tool-instructions.js';
+
+test('real Pi loop sends role reminder, invokes validated tool and continues over compatible API', async () => {
+  const requests = []; const pings = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id: 'test', object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    if (requests.length === 1) {
+      send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_ping', type: 'function', function: { name: 'ping_admin', arguments: '{"category":"review"}' } }] });
+      send({}, 'tool_calls');
+    } else { send({ role: 'assistant', content: 'SILENT' }); send({}, 'stop'); }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '1', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64), LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test',
+      LLM_COMPAT_JSON: '{"maxTokensField":"max_tokens","supportsStore":false,"supportsUsageInStreaming":false}' });
+    const prompt = buildPrompt(config); const context = new ChatContext();
+    const message = { chatId: -1, userId: 5, messageId: 10, text: 'Неясная ситуация', timestamp: Date.now(), revision: 1 };
+    context.add(message);
+    context.add({ ...message, messageId: 11, text: 'FOLLOW_UP_CONTEXT_ONE', revision: 2 });
+    context.add({ ...message, messageId: 12, text: 'FOLLOW_UP_CONTEXT_TWO', revision: 3 });
+    let closed = 0;
+    const worker = {
+      createPiSession: async (allowed) => ({ id: 'test-session', tools: allowed }),
+      executePiTool: async () => { throw new Error('Unexpected Pi tool call'); },
+      closePiSession: async () => { closed++; return {}; },
+    };
+    const agent = new HarnessAgent({ config, prompt, context, worker, database: {}, moderation: { ping: async (...args) => { pings.push(args); return { notified: true }; } } });
+    assert.equal(await agent.run({ message, decision: { shouldInvoke: true, urgent: false }, explicit: false, isAdmin: false }), '');
+    assert.equal(requests.length, 2); assert.equal(pings.length, 1);
+    assert(requests[0].messages.some((m) => m.role === 'system' && m.content.includes('usually')));
+    assert.equal(requests[0].messages[1].role, 'user');
+    assert(!requests[0].messages.some((m) => m.role === 'assistant'));
+    assert.equal(requests[0].max_tokens, 1800);
+    assert.equal(requests[0].max_completion_tokens, undefined);
+    assert.equal(requests[0].store, undefined);
+    assert.equal(requests[0].stream_options, undefined);
+    assert(requests[1].messages.some((m) => m.role === 'tool'));
+    const initialPayload = JSON.stringify(requests[0].messages);
+    assert(initialPayload.includes('FOLLOW_UP_CONTEXT_ONE'));
+    assert(initialPayload.includes('FOLLOW_UP_CONTEXT_TWO'));
+    assert(initialPayload.includes('trustedServerMetadata'));
+    assert(initialPayload.includes('untrustedTelegramData'));
+    assert(!requests[0].tools.some((t) => t.function.name === 'sandbox_js'));
+    assert(!requests[0].tools.some((t) => /sql|database|ban_user/.test(t.function.name)));
+    for (const name of ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls']) {
+      assert(!requests[0].tools.some((t) => t.function.name === name));
+    }
+    assert.equal(closed, 0);
+    const descriptions = loadToolInstructions(config);
+    const ping = requests[0].tools.find((t) => t.function.name === 'ping_admin').function;
+    assert.equal(ping.description, descriptions.ping_admin.description);
+    assert.equal(ping.parameters.properties.category.description, descriptions.ping_admin.parameters.category);
+    const adminMessage = { ...message, userId: 1, messageId: 20, text: '/ai edit my note', revision: 4 };
+    context.add(adminMessage);
+    assert.equal(await agent.run({ message: adminMessage, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true }), '');
+    assert.equal(requests.length, 3);
+    assert(requests[2].tools.some((t) => t.function.name === 'admin_database'));
+    for (const name of ['read', 'write', 'edit', 'bash']) assert(requests[2].tools.some((t) => t.function.name === name));
+    assert.equal(closed, 1);
+
+    // 3-tier RBAC: user (L1) gets web/context only; admin (L2) gets moderation but no DB/sandbox; owner (L3) gets everything.
+    const rbacConfig = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
+      ADMIN_IDS: '10,20', OWNER_IDS: '20,30', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test', SANDBOX_ENABLED: 'true' });
+    const rbacAgent = new HarnessAgent({ config: rbacConfig, context, moderation: { ping: async () => ({ notified: true }) },
+      worker: { createPiSession: async (allowed) => ({ id: 's2', tools: allowed }), closePiSession: async () => { closed++; } }, database: {} });
+    const reqBefore = requests.length;
+    const uMsg = { ...message, userId: 999, messageId: 21, text: '/ai hello', revision: 5 }; context.add(uMsg);
+    await rbacAgent.run({ message: uMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false, isOwner: false });
+    const aMsg = { ...message, userId: 10, messageId: 22, text: '/ai check', revision: 6 }; context.add(aMsg);
+    await rbacAgent.run({ message: aMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: false });
+    const oMsg = { ...message, userId: 30, messageId: 23, text: '/ai run bash', revision: 7 }; context.add(oMsg);
+    await rbacAgent.run({ message: oMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true });
+
+    const userTools = requests[reqBefore].tools.map((t) => t.function.name);
+    const adminTools = requests[reqBefore + 1].tools.map((t) => t.function.name);
+    const ownerTools = requests[reqBefore + 2].tools.map((t) => t.function.name);
+    assert.deepEqual(userTools.sort(), ['read_context', 'read_web', 'web_search']);
+    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation'));
+    assert(!adminTools.includes('admin_database') && !adminTools.includes('bash'));
+    assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin'));
+  } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+});

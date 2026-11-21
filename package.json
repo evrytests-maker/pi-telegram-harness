@@ -1,0 +1,32 @@
+{
+  "name": "pi-telegram-harness",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram moderation and task agent powered by Pi, with isolated execution",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/main.js",
+    "worker": "node src/worker/server.js",
+    "test": "node --test test/*.test.js",
+    "test:ocr": "node scripts/smoke-ocr.js",
+    "check:instructions": "node --env-file-if-exists=.env scripts/check-instructions.js",
+    "check": "node scripts/check.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "cheerio": "1.2.0",
+    "grammy": "1.46.0",
+    "pino": "10.4.0",
+    "re2-wasm": "1.0.2",
+    "sharp": "0.35.5",
+    "tesseract.js": "7.0.0",
+    "tiktoken": "1.0.22",
+    "undici": "8.12.4",
+    "zod": "4.6.7"
+  }
+}

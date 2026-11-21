@@ -1,0 +1,306 @@
+import { randomBytes } from 'node:crypto';
+import { BoundedCooldown, escapeHtml } from './util.js';
+
+export const REASONS = {
+  threat: 'Возможная прямая угроза участнику',
+  personal_data: 'Возможное раскрытие чужих личных данных',
+  harassment: 'Возможная травля, срач или жёсткие личные оскорбления',
+  flamewar: 'Срач в чате, перешедший рамки дозволенного',
+  mother_insult: 'Личное оскорбление матери участника',
+  spam: 'Возможный спам или флуд-атака',
+  advertising: 'Возможная навязчивая реклама',
+  prohibited_media: 'Медиа требуют проверки администратора',
+  unsafe_link: 'Возможная опасная ссылка',
+  provocation: 'Возможная провокация или имитация администрации',
+  review: 'Требуется проверка контекста администратором',
+};
+
+export class Moderation {
+  constructor({ config, api, database, now = Date.now }) {
+    Object.assign(this, { config, api, database, now });
+    this.cooldown = new BoundedCooldown(5000, now);
+    this.pending = new Map();
+    this.volatileWarnings = new Map();
+    this.emergencies = new Map();
+    this.deterministicMutes = new Map();
+    this.targetLocks = new Map();
+  }
+
+  options(run) { return run.message.threadId ? { message_thread_id: run.message.threadId } : {}; }
+
+  async ping(run, category = 'review', force = false) {
+    const chatId = run.message.chatId;
+    if (!force && !this.cooldown.take(`${chatId}:${run.message.userId}:${category}`, this.config.ADMIN_PING_COOLDOWN_MS)) {
+      return { notified: false, note: 'Администраторы уже уведомлены недавно' };
+    }
+    const mentions = [...this.config.adminIds].map((id) => `<a href="tg://user?id=${id}">Администратор</a>`).join(' ');
+    const usernames = (this.config.adminUsernames || []).map((name) => `@${name}`).join(' ');
+    // No model-written free text: do not re-publish doxxing payloads in an alert.
+    const group = run.decision.activation === 'chat' || category === 'flamewar';
+    const evidence = (group ? (run.decision.chatEvidenceMessageIds || run.decision.evidenceMessageIds) : run.decision.evidenceMessageIds)?.slice(-5) || [run.message.messageId];
+    const subject = group ? 'Общая проверка разговора' : `Автор: <a href="tg://user?id=${run.message.userId}">${run.message.userId}</a>`;
+    const text = `${mentions} ${usernames}\n${REASONS[category] || REASONS.review}.\n${subject}. Сообщения: ${evidence.join(', ')}. Чувствительные данные не цитируются.`;
+    await this.api.sendMessage(chatId, text, {
+      ...this.options(run), parse_mode: 'HTML',
+    });
+    return { notified: true };
+  }
+
+  isOwner(userId) {
+    return Boolean(this.config.ownerIds?.has(userId));
+  }
+
+  isStaff(userId) {
+    return this.config.adminIds.has(userId) || this.isOwner(userId);
+  }
+
+  async assertTarget(chatId, userId) {
+    if (!Number.isSafeInteger(userId) || userId <= 0 || this.isStaff(userId)) throw new Error('Цель защищена или недопустима');
+    const member = await this.api.getChatMember(chatId, userId);
+    if (['creator', 'administrator', 'left', 'kicked'].includes(member.status) || member.user?.is_bot) throw new Error('Нельзя применить действие к администратору, боту или отсутствующему участнику');
+    return member;
+  }
+
+  requireAdmin(actorId) {
+    if (!this.isStaff(actorId)) throw new Error('Нужны права администратора (ADMIN_IDS) или владельца (OWNER_IDS)');
+  }
+
+  prune() {
+    const now = this.now();
+    for (const [id, value] of this.pending) if (value.expires <= now) this.pending.delete(id);
+    for (const [id, value] of this.volatileWarnings) {
+      const alive = value.filter((w) => w.expiresAt === null || w.expiresAt > now);
+      if (alive.length) this.volatileWarnings.set(id, alive); else this.volatileWarnings.delete(id);
+    }
+    for (const [id, value] of this.emergencies) if (value.until * 1000 + 3600000 < now) this.emergencies.delete(id);
+    for (const [id, value] of this.deterministicMutes) if (value.until * 1000 + 3600000 < now) this.deterministicMutes.delete(id);
+  }
+
+  async deterministicMute(run, directive) {
+    const key = directive?.reason === 'flamewar'
+      ? `${run.message?.chatId}:flamewar`
+      : `${run.message?.chatId}:${run.message?.userId}`;
+    return this.withTargetLock(key, () => this.applyDeterministicMute(run, directive));
+  }
+
+  async withTargetLock(keyOrRun, action) {
+    const key = typeof keyOrRun === 'string'
+      ? keyOrRun
+      : `${keyOrRun.message?.chatId}:${keyOrRun.message?.userId}`;
+    const previous = this.targetLocks.get(key) || Promise.resolve();
+    const operation = previous.catch(() => {}).then(action);
+    this.targetLocks.set(key, operation);
+    try { return await operation; }
+    finally { if (this.targetLocks.get(key) === operation) this.targetLocks.delete(key); }
+  }
+
+  async applyDeterministicMute(run, directive) {
+    this.prune();
+    if (this.config.ALGORITHMIC_MUTE_ENABLED === false) throw new Error('Алгоритмические муты выключены');
+    const isFlamewar = directive?.reason === 'flamewar';
+    const validDuration = isFlamewar ? directive?.seconds === 300 : [600, 1800].includes(directive?.seconds);
+    if (!directive || directive.action !== 'mute' || !validDuration) throw new Error('Недопустимое алгоритмическое действие');
+    const { message } = run;
+    if (!message || message.anonymous || !Number.isSafeInteger(message.userId) || message.userId <= 0) throw new Error('Неоднозначный автор');
+    if (directive.chatId !== message.chatId || directive.userId !== message.userId) throw new Error('Алгоритмический чат или автор не совпадает с сообщением');
+    if (directive.targetUserId !== undefined && directive.targetUserId !== message.userId) throw new Error('Алгоритмическая цель не совпадает с автором');
+    if (run.decision?.targetUserId !== undefined && run.decision.targetUserId !== message.userId) throw new Error('Цель решения не совпадает с автором');
+    const evidence = directive.evidenceMessageIds || run.decision?.evidenceMessageIds || [];
+    if (!evidence.includes(message.messageId)) throw new Error('Текущее сообщение отсутствует в доказательствах');
+    if (this.now() - message.timestamp > 120000 || message.timestamp > this.now() + 5000) throw new Error('Сообщение слишком старое или имеет недостоверное время');
+    if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до применения алгоритмического мута');
+    if (run.isEvidenceCurrent && !run.isEvidenceCurrent()) throw new Error('Доказательства изменены до применения алгоритмического мута');
+    const key = `${message.chatId}:${message.messageId}:${directive.reason || directive.category || 'algorithm'}`;
+    if (this.deterministicMutes.has(key)) return { muted: true, duplicate: true, seconds: directive.seconds };
+
+    if (isFlamewar) {
+      const targets = Array.isArray(directive.targetUserIds) ? [...new Set(directive.targetUserIds)] : [];
+      if (targets.length < 2 || targets.length > 16 || !targets.every((id) => Number.isSafeInteger(id) && id > 0) || !targets.includes(message.userId)) {
+        throw new Error('Недопустимый список участников срача');
+      }
+      const until = Math.floor(this.now() / 1000) + directive.seconds;
+      const mutedUserIds = [];
+      const skippedUserIds = [];
+      for (const uid of targets) {
+        if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до применения алгоритмического мута');
+        if (run.isEvidenceCurrent && !run.isEvidenceCurrent()) throw new Error('Доказательства изменены до применения алгоритмического мута');
+        try {
+          const member = await this.assertTarget(message.chatId, uid);
+          if (member.status !== 'member') { skippedUserIds.push(uid); continue; }
+          await this.api.restrictChatMember(message.chatId, uid, { can_send_messages: false }, {
+            until_date: until, use_independent_chat_permissions: true,
+          });
+          mutedUserIds.push(uid);
+        } catch {
+          skippedUserIds.push(uid);
+        }
+      }
+      this.deterministicMutes.set(key, { until });
+      while (this.deterministicMutes.size > 5000) this.deterministicMutes.delete(this.deterministicMutes.keys().next().value);
+      let notified = false;
+      try {
+        await this.ping(run, 'flamewar', true);
+        if (mutedUserIds.length > 0) {
+          const mentions = mutedUserIds.map((id) => `<a href="tg://user?id=${id}">${id}</a>`).join(', ');
+          await this.api.sendMessage(
+            message.chatId,
+            `Срач перешёл рамки дозволенного: мут на 5 минут (${mentions}). Администраторы уведомлены.`,
+            { ...this.options(run), parse_mode: 'HTML' },
+          );
+        }
+        notified = true;
+      } catch { /* Mutes remain applied even if a notification fails. */ }
+      return { muted: mutedUserIds.length > 0, mutedUserIds, skippedUserIds, duplicate: false, seconds: directive.seconds, notified };
+    }
+
+    const member = await this.assertTarget(message.chatId, message.userId);
+    if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до применения алгоритмического мута');
+    if (run.isEvidenceCurrent && !run.isEvidenceCurrent()) throw new Error('Доказательства изменены до применения алгоритмического мута');
+    if (member.status !== 'member') throw new Error('Участник уже ограничен; существующие ограничения не заменяются');
+    const until = Math.floor(this.now() / 1000) + directive.seconds;
+    await this.api.restrictChatMember(message.chatId, message.userId, { can_send_messages: false }, {
+      until_date: until, use_independent_chat_permissions: true,
+    });
+    this.deterministicMutes.set(key, { until });
+    while (this.deterministicMutes.size > 5000) this.deterministicMutes.delete(this.deterministicMutes.keys().next().value);
+    const category = directive.category === 'unsafe_link' || directive.reason === 'confirmed_phishing' ? 'unsafe_link' : 'spam';
+    let notified = false;
+    try {
+      await this.ping(run, category, category === 'unsafe_link');
+      await this.api.sendMessage(message.chatId, `Алгоритмическая проверка: мут на ${directive.seconds / 60} минут. Администраторы уведомлены.`, this.options(run));
+      notified = true;
+    } catch { /* The mute remains applied even if a notification fails. */ }
+    return { muted: true, duplicate: false, seconds: directive.seconds, notified };
+  }
+
+  async emergencyMute(run, category) {
+    return this.withTargetLock(run, () => this.applyEmergencyMute(run, category));
+  }
+
+  async applyEmergencyMute(run, category) {
+    this.prune();
+    const isMotherInsult = category === 'mother_insult';
+    if (!this.config.EMERGENCY_MUTE_ENABLED || !['threat', 'personal_data', 'mother_insult'].includes(category)) {
+      throw new Error('Нет независимого срочного сигнала детектора');
+    }
+    if (run.message.anonymous || (run.decision.targetUserId !== undefined && run.decision.targetUserId !== run.message.userId)) throw new Error('Неоднозначный автор или цель срочного сигнала');
+    if (isMotherInsult) {
+      const hasMotherMark = (run.decision?.marks || []).some((mark) =>
+        mark.rule === 'mother_insult_candidate' && mark.evidenceMessageIds?.includes(run.message.messageId));
+      if (!hasMotherMark) throw new Error('Нет независимого сигнала оскорбления матери для текущего сообщения');
+    } else {
+      if (!run.decision.urgent) throw new Error('Нет независимого срочного сигнала детектора');
+      if (run.decision.urgentCategories && !run.decision.urgentCategories.includes(category)) throw new Error('Причина не подтверждена срочным детектором');
+      if (run.decision.urgentEvidenceMessageIds && !run.decision.urgentEvidenceMessageIds.includes(run.message.messageId)) throw new Error('Текущее сообщение отсутствует в срочных доказательствах');
+    }
+    if (this.now() - run.message.timestamp > 120000) throw new Error('Сообщение уже слишком старое для срочного мута');
+    if (run.message.timestamp > this.now() + 5000) throw new Error('Недостоверное время сообщения');
+    const { chatId, userId } = run.message;
+    const key = isMotherInsult ? `${chatId}:${userId}:mother:${run.message.messageId}` : `${chatId}:${userId}`;
+    if (this.emergencies.has(key)) throw new Error('Защитный мут уже применялся; повтор решает администратор');
+    const member = await this.assertTarget(chatId, userId);
+    if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до применения мута');
+    if (member.status !== 'member') throw new Error('Участник уже ограничен; не заменяю существующие ограничения');
+    const seconds = isMotherInsult ? 900 : this.config.EMERGENCY_MUTE_SECONDS;
+    const until = Math.floor(this.now() / 1000) + seconds;
+    await this.api.restrictChatMember(chatId, userId, { can_send_messages: false }, { until_date: until, use_independent_chat_permissions: true });
+    this.emergencies.set(key, { until });
+    while (this.emergencies.size > 2000) this.emergencies.delete(this.emergencies.keys().next().value);
+    if (isMotherInsult) run.motherInsultMuted = true;
+    // Alert failure must not be mistaken for failure to mute: return both outcomes.
+    let notified = false;
+    try {
+      await this.ping(run, category, true);
+      if (!isMotherInsult) {
+        await this.api.sendMessage(chatId, `Применён защитный мут на ${seconds} секунд. Окончательное решение — за администратором.`, this.options(run));
+      }
+      notified = true;
+    } catch { /* caller will also receive notification status */ }
+    return { muted: true, seconds, notified };
+  }
+
+  async propose(run, { action, userId, category, seconds = null }) {
+    this.prune();
+    const visible = run.visibleUserIds;
+    if (!visible.has(userId)) throw new Error('Цель отсутствует в доступном контексте');
+    await this.assertTarget(run.message.chatId, userId);
+    if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до создания предложения');
+    if (!['warn', 'mute', 'ban', 'delete'].includes(action)) throw new Error('Недопустимое действие');
+    if (seconds !== null && (!Number.isInteger(seconds) || seconds < 30 || seconds > 31536000)) throw new Error('Недопустимая длительность');
+    if (['mute', 'ban'].includes(action) && seconds !== null && seconds < 60) throw new Error('Мут/бан: минимум 60 секунд во избежание бессрочного ограничения Telegram');
+    if (action === 'mute' && seconds === null) throw new Error('Для мута нужна длительность');
+    const id = randomBytes(12).toString('hex');
+    const request = { chatId: run.message.chatId, userId, action, category, seconds, messageId: run.message.messageId,
+      isCurrent: run.isCurrent, expires: this.now() + 600000 };
+    if (action === 'delete' && userId !== run.message.userId) throw new Error('Удалить можно только текущее проверяемое сообщение');
+    this.pending.set(id, request);
+    while (this.pending.size > 200) this.pending.delete(this.pending.keys().next().value);
+    try {
+      await this.api.sendMessage(request.chatId,
+        `Запрос администратору: ${action}, участник ${userId}. ${REASONS[category] || REASONS.review}. ${seconds ? `Срок: ${seconds} сек.` : 'Без срока (если применимо).'} Самостоятельно не выполнено.`,
+        { ...this.options(run), reply_markup: { inline_keyboard: [[
+          { text: 'Подтвердить', callback_data: `mod:yes:${id}` }, { text: 'Отклонить', callback_data: `mod:no:${id}` },
+        ]] } });
+      await this.ping(run, category);
+    } catch (error) { this.pending.delete(id); throw error; }
+    return { pending: true, expiresInSeconds: 600 };
+  }
+
+  async confirm({ id, accepted, actorId, chatId }) {
+    this.requireAdmin(actorId); this.prune();
+    const request = this.pending.get(id);
+    if (!request || request.chatId !== chatId) throw new Error('Запрос истёк или принадлежит другому чату');
+    this.pending.delete(id); // Consume before awaiting API; no double-confirm race.
+    if (!accepted) return { declined: true };
+    if (request.isCurrent && !request.isCurrent()) throw new Error('Исходное сообщение изменено или удалено из памяти; нужна новая проверка');
+    if (request.action === 'delete') {
+      await this.api.deleteMessage(chatId, request.messageId); return { deleted: true };
+    }
+    return this.adminAction({ ...request, actorId });
+  }
+
+  async adminAction({ chatId, userId, actorId, action, seconds = null, category = 'review', reason, isCurrent }) {
+    this.requireAdmin(actorId);
+    if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds < 30 || seconds > 31536000)) throw new Error('Недопустимая длительность');
+    await this.assertTarget(chatId, userId);
+    if (isCurrent && !isCurrent()) throw new Error('Исходное сообщение изменено; нужна новая проверка');
+    const text = reason || REASONS[category] || REASONS.review;
+    if (action === 'warn') {
+      const expiresAt = seconds === null ? null : this.now() + seconds * 1000;
+      if (this.database.enabled(chatId)) this.database.addWarning(chatId, userId, actorId, text, expiresAt);
+      else {
+        this.prune();
+        const key = `${chatId}:${userId}`;
+        const list = this.volatileWarnings.get(key) || [];
+        this.volatileWarnings.set(key, [...list, { reason: text, expiresAt }].slice(-50));
+        while (this.volatileWarnings.size > 2000) this.volatileWarnings.delete(this.volatileWarnings.keys().next().value);
+      }
+      await this.api.sendMessage(chatId, `<a href="tg://user?id=${userId}">Участник ${userId}</a>: предупреждение. ${escapeHtml(text)}. ${seconds === null ? 'Бессрочное.' : `На ${seconds} секунд.`}`, { parse_mode: 'HTML' });
+      return { warned: true, expiresAt, persisted: this.database.enabled(chatId) };
+    }
+    if (action === 'mute') {
+      if (!Number.isInteger(seconds) || seconds < 60 || seconds > 31536000) throw new Error('Длительность мута: минимум 60 секунд');
+      await this.api.restrictChatMember(chatId, userId, { can_send_messages: false }, {
+        until_date: Math.floor(this.now() / 1000) + seconds, use_independent_chat_permissions: true,
+      });
+      return { muted: true, seconds };
+    }
+    if (action === 'ban') {
+      if (seconds !== null && (!Number.isInteger(seconds) || seconds < 60 || seconds > 31536000)) throw new Error('Длительность бана: минимум 60 секунд');
+      await this.api.banChatMember(chatId, userId, seconds === null ? {} : { until_date: Math.floor(this.now() / 1000) + seconds });
+      return { banned: true, seconds };
+    }
+    throw new Error('Неизвестное действие');
+  }
+
+  warnings(chatId, userId) {
+    this.prune();
+    return [...this.database.warnings(chatId, userId), ...(this.volatileWarnings.get(`${chatId}:${userId}`) || [])];
+  }
+
+  clearWarnings(chatId, userId, actorId) {
+    this.requireAdmin(actorId);
+    this.volatileWarnings.delete(`${chatId}:${userId}`);
+    if (this.database.enabled(chatId)) this.database.clearWarnings(chatId, userId, actorId);
+  }
+}
