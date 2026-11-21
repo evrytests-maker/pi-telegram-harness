@@ -14,6 +14,7 @@ import { allowedPiTools, createPiTools } from './pi-tools.js';
 import { createAdminDatabaseTool } from './database-tool.js';
 import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
 import { formatDateRu } from './util.js';
+import { toolStatusLabel } from './stream.js';
 
 const string = (maxLength = 500) => ({ type: 'string', maxLength });
 const number = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
@@ -169,18 +170,36 @@ export class HarnessAgent {
         },
         finishTurn: () => ++turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined,
       });
+      let streamText = '';
+      const emitProgress = (payload) => { try { run.onProgress(payload); } catch {} };
+      const unsubscribe = typeof run.onProgress === 'function' ? agent.subscribe((event) => {
+        if (event.type === 'tool_execution_start') {
+          streamText = '';
+          emitProgress({ type: 'tool', toolName: event.toolName, label: toolStatusLabel(event.toolName) });
+        } else if (event.type === 'message_start' && event.message?.role === 'assistant') {
+          streamText = '';
+        } else if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
+          streamText += event.assistantMessageEvent.delta;
+          const trimmed = streamText.trimStart();
+          if (trimmed && !'SILENT'.startsWith(trimmed)) emitProgress({ type: 'text', text: trimmed });
+        }
+      }) : null;
       const nowMs = Date.now();
-      await agent.prompt(JSON.stringify({
-        trustedServerMetadata: { invocation: run.explicit ? 'explicit_request' : 'situation_detector', requesterId: run.message.userId,
-          requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, banToolsUnlocked: banUnlocked, chatId: run.message.chatId,
-          replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
-          mentionedUserIds: run.message.mentionedUserIds || [],
-          currentTimeIso: new Date(nowMs).toISOString(), moscowTime: formatDateRu(nowMs),
-          urgentEligible: Boolean(run.decision.urgent), detector: run.decision, availableContext: contextRows.length },
-        untrustedTelegramData: {
-          messages: modelContext(contextRows), currentMessage: modelContext([run.message])[0],
-        },
-      }));
+      try {
+        await agent.prompt(JSON.stringify({
+          trustedServerMetadata: { invocation: run.explicit ? 'explicit_request' : 'situation_detector', requesterId: run.message.userId,
+            requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, banToolsUnlocked: banUnlocked, chatId: run.message.chatId,
+            replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
+            mentionedUserIds: run.message.mentionedUserIds || [],
+            currentTimeIso: new Date(nowMs).toISOString(), moscowTime: formatDateRu(nowMs),
+            urgentEligible: Boolean(run.decision.urgent), detector: run.decision, availableContext: contextRows.length },
+          untrustedTelegramData: {
+            messages: modelContext(contextRows), currentMessage: modelContext([run.message])[0],
+          },
+        }));
+      } finally {
+        unsubscribe?.();
+      }
       const last = agent.state.messages.findLast((m) => m.role === 'assistant');
       if (last?.stopReason === 'error' || last?.stopReason === 'aborted') throw new Error('Model request failed or timed out');
       const text = last?.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || '';

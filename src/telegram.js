@@ -1,5 +1,6 @@
 import { duration, parseUntilDate, formatDateRu, formatDurationRu, sendText, BoundedCooldown } from './util.js';
 import { WARN_LIMIT } from './moderation.js';
+import { TelegramLiveStream } from './stream.js';
 
 // Telegram offsets and JS slice both use UTF-16 code units. Preserve the actual
 // message for context, but do not attribute a formatted quotation to its sender.
@@ -28,7 +29,7 @@ export function normalizeMessage(raw) {
   }).slice(0, 32);
   const media = raw.photo ? { kind: 'photo' } : raw.document ? { kind: 'document' } : raw.voice ? { kind: 'voice', duration: raw.voice.duration } : undefined;
   return {
-    chatId: raw.chat.id, userId: raw.from?.id || 0, messageId: raw.message_id,
+    chatId: raw.chat.id, chatType: raw.chat?.type || 'group', userId: raw.from?.id || 0, messageId: raw.message_id,
     threadId: raw.message_thread_id || 0, timestamp: raw.date * 1000, editedAt: raw.edit_date ? raw.edit_date * 1000 : undefined,
     text: text.slice(0, 12000), name: [raw.from?.first_name, raw.from?.last_name].filter(Boolean).join(' ').slice(0, 100),
     replyToUserId: raw.reply_to_message?.from?.id,
@@ -345,7 +346,19 @@ export class TelegramController {
       if (knownCommand && this.tasks.size < 50 && this.cooldown.take(`command:${message.chatId}:${message.userId}`, 1500)) {
         this.launch(() => this.command(ctx, raw, message, command));
       }
-      if (isPrivateOwner) return;
+      if (isPrivateOwner) {
+        if (knownCommand || raw.edit_date) return;
+        this.launch(() => this.invoke({
+          message,
+          decision: { shouldInvoke: false, urgent: false },
+          explicit: true,
+          isAdmin: true,
+          isOwner: true,
+          replacesActive: false,
+          isCurrent: () => this.context.isCurrent(message),
+        }));
+        return;
+      }
       const explicit = isExplicit(raw, this.bot.botInfo);
       // Code-level fast-path for direct admin/owner orders to Tali ("Тали, замуть его на 2 часа / до 25 ноября") — 0 LLM tokens!
       if (explicit && !knownCommand && message.isAdmin && !raw.edit_date) {
@@ -463,20 +476,34 @@ export class TelegramController {
     this.active.add(key); this.running++;
     const messageKey = `${run.message.chatId}:${run.message.messageId}`;
     this.activeReviews.set(messageKey, run);
+    const stream = run.explicit && !run.decision.urgent ? new TelegramLiveStream({
+      api: this.bot.api,
+      chatId: run.message.chatId,
+      threadId: run.message.threadId,
+      replyTo: run.message.messageId,
+      chatType: run.message.chatType,
+      isCurrent: () => this.context.isCurrent(run.message),
+    }) : null;
+    stream?.start();
     try {
-      const output = await this.agent.run(run);
-      // Automatic moderation only speaks through fixed templates, except for a
-      // brief clapback after a confirmed personal mother-insult mute.
-      const allowClapback = Boolean(run.motherInsultMuted) && !run.decision.urgent;
-      if (output && (run.explicit || allowClapback) && !run.decision.urgent && this.context.isCurrent(run.message)) {
-        const reply = allowClapback && !run.explicit ? output.slice(0, 300) : output;
-        await sendText(this.bot.api, run.message.chatId, reply, { threadId: run.message.threadId, replyTo: run.message.messageId });
+      const output = await this.agent.run(stream ? { ...run, onProgress: (ev) => stream.onProgress(ev) } : run);
+      if (stream) {
+        await stream.finalize(output && this.context.isCurrent(run.message) ? output : '');
+      } else {
+        // Automatic moderation only speaks through fixed templates, except for a
+        // brief clapback after a confirmed personal mother-insult mute.
+        const allowClapback = Boolean(run.motherInsultMuted) && !run.decision.urgent;
+        if (output && allowClapback && !run.decision.urgent && this.context.isCurrent(run.message)) {
+          await sendText(this.bot.api, run.message.chatId, output.slice(0, 300), { threadId: run.message.threadId, replyTo: run.message.messageId });
+        }
       }
     } catch {
+      await stream?.abort();
       this.logger.error({ chatId: run.message.chatId, messageId: run.message.messageId }, 'Agent request failed; credentials and payload omitted');
       if (!run.explicit || run.decision.urgent) await this.moderation.ping(run, 'review');
       if (run.explicit) await sendText(this.bot.api, run.message.chatId, 'Модель сейчас недоступна или превышен лимит. Попробуйте позже.', { threadId: run.message.threadId });
     } finally {
+      stream?.stop();
       this.active.delete(key); this.running--;
       if (this.activeReviews.get(messageKey) === run) this.activeReviews.delete(messageKey);
       const followUp = this.followUps.get(key);

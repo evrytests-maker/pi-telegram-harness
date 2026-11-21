@@ -110,3 +110,60 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     assert.deepEqual(adminBanStaff.function.parameters.properties.action.enum, ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns']);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });
+
+test('HarnessAgent emits sanitized tool and text progress without emitting SILENT', async () => {
+  let reqCount = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    reqCount++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: 'stream-test', object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    if (reqCount === 1) {
+      send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'ping_admin', arguments: '{"category":"review"}' } }] });
+      send({}, 'tool_calls');
+    } else if (reqCount === 2) {
+      send({ role: 'assistant', content: 'При' });
+      send({ content: 'вет :)' });
+      send({}, 'stop');
+    } else {
+      send({ role: 'assistant', content: 'SILENT' });
+      send({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '1', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test',
+    });
+    const context = new ChatContext();
+    const msg = { chatId: -1, userId: 5, messageId: 10, text: 'тали привет', timestamp: Date.now(), revision: 1 };
+    context.add(msg);
+    const agent = new HarnessAgent({
+      config, context, database: {}, worker: {},
+      moderation: { ping: async () => ({ notified: true }) },
+    });
+    const events = [];
+    const out = await agent.run({
+      message: msg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false,
+      onProgress: (ev) => events.push(ev),
+    });
+    assert.equal(out, 'Привет :)');
+    assert(events.some((e) => e.type === 'tool' && e.toolName === 'ping_admin' && e.label === 'зову админов...'));
+    assert(events.some((e) => e.type === 'text' && e.text === 'При'));
+    assert(events.some((e) => e.type === 'text' && e.text === 'Привет :)'));
+
+    const silentEvents = [];
+    const out2 = await agent.run({
+      message: msg, decision: { shouldInvoke: true, urgent: false }, explicit: false, isAdmin: false,
+      onProgress: (ev) => silentEvents.push(ev),
+    });
+    assert.equal(out2, '');
+    assert.equal(silentEvents.some((e) => e.type === 'text' && e.text.includes('SILENT')), false);
+  } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+});
