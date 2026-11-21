@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { TelegramController, parseDirectStaffOrder } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
 
-function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {} } = {}) {
+function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {}, agentImpl, agentExtras = {}, modelManager } = {}) {
   const sent = []; const reactions = []; const runs = []; const alerts = []; const mutes = []; const linkChecks = []; const handlers = [];
   const bot = { botInfo: { id: 99, username: 'test_bot' }, api: {
     sendMessage: async (...args) => { sent.push(args); },
     setMessageReaction: async (...args) => { reactions.push(args); },
+    deleteMessage: async () => {},
   },
     on: (filter, handler) => handlers.push({ filter, handler }) };
   const config = { allowedChats: new Set([-1]), adminIds: new Set([1]), OCR_ENABLED: false,
@@ -19,26 +20,49 @@ function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false
     linkChecks.push(message);
     return typeof linkReport === 'function' ? await linkReport(message) : linkReport;
   } };
-  const controller = new TelegramController({ bot, config, context, linkSafety,
+  const controller = new TelegramController({ bot, config, context, linkSafety, modelManager,
     detector: { observe: (message) => typeof decision === 'function' ? decision(message) : decision },
-    agent: { run: async (run) => {
-      runs.push({ ...run, contextWindow: context.getAround(run.message.chatId, run.message.messageId, {
-        before: config.TRIGGER_CONTEXT_BEFORE, after: config.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
-      }) });
-      return 'MODEL_OUTPUT';
-    } },
+    agent: {
+      run: async (run) => {
+        runs.push({ ...run, contextWindow: context.getAround(run.message.chatId, run.message.messageId, {
+          before: config.TRIGGER_CONTEXT_BEFORE, after: config.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
+        }) });
+        return agentImpl ? agentImpl(run) : 'MODEL_OUTPUT';
+      },
+      ...agentExtras,
+    },
     moderation: { ping: async (...args) => alerts.push(args), deterministicMute: async (run, directive) => {
       mutes.push({ run, directive }); return { muted: true };
     } },
     logger: { warn: () => {}, error: () => {} },
   });
   controller.install();
-  const update = async (text, extra = {}) => {
+  const drain = async () => {
+    while (controller.tasks.size) await Promise.allSettled([...controller.tasks]);
+  };
+  const dispatch = async (text, extra = {}) => {
     const message = { chat: { id: -1 }, from: { id: 5, first_name: 'User' }, message_id: 10, date: Math.floor(Date.now() / 1000), text, ...extra };
     await handlers.find((h) => Array.isArray(h.filter)).handler({ message });
+  };
+  const update = async (text, extra = {}) => {
+    await dispatch(text, extra);
     await Promise.allSettled([...controller.tasks]);
   };
-  return { controller, sent, reactions, runs, alerts, mutes, linkChecks, update };
+  const callback = async (data, extra = {}) => {
+    const answers = []; const edits = [];
+    const ctx = {
+      chat: { id: -1 },
+      from: { id: 5 },
+      callbackQuery: { data, message: { message_thread_id: 0 } },
+      answerCallbackQuery: async (payload) => { answers.push(payload); },
+      editMessageText: async (...args) => { edits.push(args); },
+      editMessageReplyMarkup: async () => {},
+      ...extra,
+    };
+    await handlers.find((h) => h.filter === 'callback_query:data').handler(ctx);
+    return { answers, edits };
+  };
+  return { controller, sent, reactions, runs, alerts, mutes, linkChecks, update, dispatch, drain, callback };
 }
 
 test('no invocation on ordinary text, while explicit request gets a reply', async () => {
@@ -246,4 +270,208 @@ test('GroupAnonymousBot invokes Tali without privileges and staff cooldown caps 
   fastStaff.controller.cooldown.entries.set('request:-1:20', Date.now() - 1);
   await fastStaff.update('тали два', { message_id: 61, from: { id: 20 } });
   assert.equal(fastStaff.runs.length, 2);
+});
+
+test('per-chat FIFO queues User B quietly with 🫡 and upgrades to 😘 when A finishes', async () => {
+  let finishA;
+  const gateA = new Promise((resolve) => { finishA = resolve; });
+  const f = fixture({
+    agentImpl: async (run) => {
+      if (run.message.messageId === 101) {
+        await gateA;
+        return 'REPLY_A';
+      }
+      return 'REPLY_B';
+    },
+  });
+
+  await f.dispatch('тали вопрос от А', { message_id: 101, from: { id: 10, first_name: 'A' } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.controller.running, 1);
+  assert.deepEqual(f.reactions, [[-1, 101, [{ type: 'emoji', emoji: '😘' }]]]);
+
+  // User B calls Tali while A is running: queued silently with 🫡, ZERO busy-spam messages.
+  await f.dispatch('тали вопрос от Б', { message_id: 102, from: { id: 11, first_name: 'B' } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.controller.queue.queueDepth('-1:0'), 1);
+  assert.deepEqual(f.reactions[1], [-1, 102, [{ type: 'emoji', emoji: '🫡' }]]);
+
+  // Finish A -> B automatically starts, upgrades reaction to 😘, and replies.
+  finishA();
+  await f.drain();
+  assert.equal(f.runs.length, 2);
+  assert.deepEqual(f.runs.map((r) => r.message.messageId), [101, 102]);
+  assert.deepEqual(f.sent.map((s) => s[1]), ['REPLY_A', 'REPLY_B']);
+  assert.deepEqual(f.reactions[2], [-1, 102, [{ type: 'emoji', emoji: '😘' }]]);
+  assert.equal(f.controller.running, 0);
+  assert.equal(f.controller.queue.queueDepth('-1:0'), 0);
+});
+
+test('User B sending a second message while waiting replaces queued slot in-place', async () => {
+  let finishA;
+  const gateA = new Promise((resolve) => { finishA = resolve; });
+  const f = fixture({
+    agentImpl: async (run) => {
+      if (run.message.messageId === 201) {
+        await gateA;
+        return 'REPLY_A';
+      }
+      return `REPLY_${run.message.messageId}`;
+    },
+  });
+
+  await f.dispatch('тали первый', { message_id: 201, from: { id: 10 } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.runs.length, 1);
+
+  // User B sends two explicit messages while waiting behind A.
+  await f.dispatch('тали первый вопрос Б', { message_id: 202, from: { id: 11 } });
+  await f.dispatch('тали уточненный вопрос Б', { message_id: 203, from: { id: 11 } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.controller.queue.queueDepth('-1:0'), 1);
+  assert.equal(f.sent.length, 0);
+
+  finishA();
+  await f.drain();
+  // Only A (201) and B's latest message (203) run; 202 was replaced in-place.
+  assert.deepEqual(f.runs.map((r) => r.message.messageId), [201, 203]);
+  assert.deepEqual(f.sent.map((s) => s[1]), ['REPLY_A', 'REPLY_203']);
+  assert(f.reactions.some((r) => r[1] === 203 && r[2][0].emoji === '🫡'));
+  assert(f.reactions.some((r) => r[1] === 203 && r[2][0].emoji === '😘'));
+});
+
+test('urgent moderation jumps ahead of queued casual chat', async () => {
+  let finishA;
+  const gateA = new Promise((resolve) => { finishA = resolve; });
+  const f = fixture({
+    decision: (msg) => (msg.text.includes('убью') ? { shouldInvoke: true, urgent: true } : { shouldInvoke: false, urgent: false }),
+    agentImpl: async (run) => {
+      if (run.message.messageId === 301) await gateA;
+      return `OUT_${run.message.messageId}`;
+    },
+  });
+
+  await f.dispatch('тали расскажи про космос', { message_id: 301, from: { id: 10 } });
+  await new Promise((r) => setImmediate(r));
+  await f.dispatch('тали расскажи про погоду', { message_id: 302, from: { id: 11 } });
+  await f.dispatch('я тебя убью', { message_id: 303, from: { id: 12 } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.controller.queue.queueDepth('-1:0'), 2);
+
+  finishA();
+  await f.drain();
+  // Execution order: active A (301), then urgent C (303), then queued casual B (302).
+  assert.deepEqual(f.runs.map((r) => r.message.messageId), [301, 303, 302]);
+  assert.equal(f.runs[1].decision.urgent, true);
+  assert.deepEqual(f.sent.map((s) => s[1]), ['OUT_301', 'OUT_302']);
+});
+
+test('/context is restricted to OWNER_IDS, renders context menu, and wires session hooks', async () => {
+  const stats = { turns: 4, estimatedTokens: 2400, maxContextTokens: 12000, compactions: 1, hasSummary: true };
+  let receivedStats = null;
+  let callbackHooks = null;
+  let pendingHooks = null;
+  let compactedArgs = null;
+  let resetArgs = null;
+  let pendingActive = false;
+
+  const modelManager = {
+    getActive: () => ({ model: { provider: 'openai', id: 'gpt-4.1-mini' }, thinkingLevel: 'low' }),
+    renderContextMenu: (s) => {
+      receivedStats = s;
+      return { text: `Контекст: ${s.turns} ходов`, reply_markup: { inline_keyboard: [[{ text: 'Сжать', callback_data: 'mdl:deadbeef' }]] } };
+    },
+    handleCallback: async (tok, chatId, fromId, hooks) => {
+      callbackHooks = hooks;
+      await hooks.compactSession();
+      hooks.resetSession();
+      return { toast: 'Готово', view: { text: 'Обновлено', reply_markup: { inline_keyboard: [] } } };
+    },
+    hasPendingInput: () => pendingActive,
+    consumePendingInput: async (chatId, userId, text, hooks) => {
+      pendingActive = false;
+      pendingHooks = hooks;
+      return { sensitive: false, summary: 'Сохранено', view: { text: `Токены: ${text}`, reply_markup: { inline_keyboard: [] } } };
+    },
+  };
+
+  const f = fixture({
+    settings: { adminIds: new Set([10, 11, 12]), ownerIds: new Set([20]) },
+    modelManager,
+    agentExtras: {
+      getSessionStats: (chatId, threadId) => ({ ...stats, chatId, threadId }),
+      compactSession: async (chatId, threadId) => { compactedArgs = [chatId, threadId]; return { compacted: true }; },
+      resetSession: (chatId, threadId) => { resetArgs = [chatId, threadId]; return true; },
+    },
+  });
+
+  // Level 1 user and Level 2 admin are denied /context.
+  await f.update('/context', { from: { id: 5 }, message_id: 401 });
+  assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
+  await f.update('/context', { from: { id: 10 }, message_id: 402 });
+  assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
+
+  // Level 3 owner opens /context and receives session stats.
+  await f.update('/context', { from: { id: 20 }, message_id: 403, message_thread_id: 7 });
+  assert.equal(receivedStats.turns, 4);
+  assert.equal(receivedStats.chatId, -1);
+  assert.equal(receivedStats.threadId, 7);
+  assert.equal(f.sent.at(-1)[1], 'Контекст: 4 ходов');
+
+  // Callback passes session hooks with threadId from callback message.
+  const cb = await f.callback('mdl:deadbeef', {
+    from: { id: 20 },
+    callbackQuery: { data: 'mdl:deadbeef', message: { message_thread_id: 7 } },
+  });
+  assert.equal(cb.answers[0].text, 'Готово');
+  assert.deepEqual(compactedArgs, [-1, 7]);
+  assert.deepEqual(resetArgs, [-1, 7]);
+  assert.equal(callbackHooks.getSessionStats().turns, 4);
+
+  // Pending input passes session hooks as well.
+  pendingActive = true;
+  await f.update('16000', { from: { id: 20 }, message_id: 404, message_thread_id: 7 });
+  assert.equal(pendingHooks.getSessionStats().threadId, 7);
+  assert(f.sent.at(-1)[1].includes('Токены: 16000'));
+
+  // Admin /status includes queue depth and session stats; /help mentions /context.
+  await f.update('/status', { from: { id: 11 }, message_id: 405 });
+  assert(f.sent.at(-1)[1].includes('Очередь: 0'));
+  assert(f.sent.at(-1)[1].includes('Сессия: 4 ходов (~2400/12000 ток, сжатий: 1)'));
+  await f.update('/help', { from: { id: 12 }, message_id: 406 });
+  assert(f.sent.at(-1)[1].includes('/context'));
+});
+
+test('full chat queue drops casual explicit quietly without spam and skips stale queued messages', async () => {
+  let finishA;
+  const gateA = new Promise((resolve) => { finishA = resolve; });
+  const f = fixture({
+    settings: { CHAT_QUEUE_MAX: 2 },
+    agentImpl: async (run) => {
+      if (run.message.messageId === 501) await gateA;
+      return `OUT_${run.message.messageId}`;
+    },
+  });
+
+  await f.dispatch('тали А', { message_id: 501, from: { id: 10 } });
+  await new Promise((r) => setImmediate(r));
+  await f.dispatch('тали Б', { message_id: 502, from: { id: 11 } });
+  await f.dispatch('тали В', { message_id: 503, from: { id: 12 } });
+  // Queue is full (maxPerChat=2): User D is dropped quietly with zero spam text!
+  await f.dispatch('тали Г', { message_id: 504, from: { id: 13 } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.alerts.length, 0);
+  assert.equal(f.controller.queue.queueDepth('-1:0'), 2);
+
+  // Mark B's queued message 502 stale before A finishes; C (503) must still run cleanly!
+  f.controller.context.add({ ...f.controller.context.getMessage(-1, 502), revision: 999, text: 'отмена' });
+  finishA();
+  await f.drain();
+  assert.deepEqual(f.runs.map((r) => r.message.messageId), [501, 503]);
+  assert.deepEqual(f.sent.map((s) => s[1]), ['OUT_501', 'OUT_503']);
+  assert.equal(f.controller.running, 0);
 });

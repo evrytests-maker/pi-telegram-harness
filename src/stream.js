@@ -1,4 +1,4 @@
-import { sendText } from './util.js';
+import { formatDurationRu, sendText } from './util.js';
 
 export const TOOL_LABELS = {
   read_context: 'читаю контекст чата...',
@@ -18,13 +18,181 @@ export const TOOL_LABELS = {
   ls: 'смотрю папку...',
 };
 
-export function toolStatusLabel(name) {
-  return TOOL_LABELS[name] || 'работаю с инструментом...';
+const MODERATION_ACTION_LABELS = {
+  mute: 'мут',
+  warn: 'варн',
+  ban: 'бан',
+  unmute: 'размут',
+  unban: 'разбан',
+  clearwarns: 'снятие варнов',
+};
+
+const THINKING_PHRASES = ['думаю', 'обдумываю', 'прикидываю'];
+const SYNTHESIS_PHRASES = ['формулирую ответ', 'собираю ответ'];
+
+/**
+ * Redacts API keys, tokens, credentials, and control whitespace from text
+ * before displaying tool arguments in public or private preview messages.
+ */
+export function redactSecrets(text) {
+  if (text == null) return '';
+  let out = String(text).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!out) return '';
+  // Strip URL userinfo credentials before parameter matching so passwords with '=' are masked.
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]*@)/gi, '$1***@');
+  out = out.replace(/(^|[\s"'(\[])([^\s/:@]+:[^\s/@]+@)(?=[A-Za-z0-9.-]+)/g, '$1***@');
+  // Bearer tokens.
+  out = out.replace(/\bBearer\s+[^\s'"]+/gi, 'Bearer ***');
+  // Telegram bot tokens (e.g. 123456789:AAH... or bot123456789:AAH...).
+  out = out.replace(/\d{6,}:[\w-]{20,}/g, '***');
+  // Common provider API keys.
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '***');
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{10,}/g, '***');
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{10,}/g, '***');
+  out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}/g, '***');
+  // Query parameters and env-style key/value secrets.
+  out = out.replace(
+    /\b((?:[a-z0-9_]*_)?(?:api_?key|token|key|password|secret|auth))(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s&;,'"}\])]+)/gi,
+    '$1$2***',
+  );
+  return out;
+}
+
+function truncateText(text, maxLen) {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 1) return text.slice(0, maxLen);
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+
+function cleanField(value, maxLen) {
+  if (typeof value !== 'string') return '';
+  const safe = redactSecrets(value);
+  return safe ? truncateText(safe, maxLen) : '';
+}
+
+function formatSafeUrlHostPath(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  let hostPath = '';
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    hostPath = parsed.host ? `${parsed.host}${pathname}` : '';
+  } catch {
+    hostPath = trimmed
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+      .replace(/^[^/@?#]+@/, '')
+      .split(/[?#]/)[0]
+      .replace(/\/+$/, '');
+  }
+  return cleanField(hostPath, 55);
 }
 
 /**
- * Streams live tool status and generated text to Telegram, plus keeps the
- * native "typing" chat action alive while the agent is working.
+ * Formats a concise, secret-safe Russian status label for an active tool call.
+ */
+export function formatToolStatus(name, args) {
+  const fallback = TOOL_LABELS[name] || 'работаю с инструментом...';
+  if (!args || typeof args !== 'object') return fallback;
+
+  switch (name) {
+    case 'web_search': {
+      const q = cleanField(args.query, 55);
+      return q ? `ищу в сети: «${q}»` : fallback;
+    }
+    case 'read_web': {
+      const target = formatSafeUrlHostPath(args.url);
+      return target ? `открываю: ${target}` : fallback;
+    }
+    case 'read_context': {
+      const limit = Number(args.limit);
+      return Number.isFinite(limit) && limit > 0
+        ? `читаю контекст чата (последние ${Math.trunc(limit)} сообщ.)`
+        : fallback;
+    }
+    case 'staff_moderate': {
+      const actionKey = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+      const actionLabel = MODERATION_ACTION_LABELS[actionKey];
+      if (!actionLabel) return fallback;
+      const seconds = Number(args.seconds);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        return `модерация: ${actionLabel} на ${formatDurationRu(seconds)}`;
+      }
+      if (typeof args.untilIso === 'string' && args.untilIso.trim()) {
+        const until = redactSecrets(args.untilIso).slice(0, 16);
+        if (until) return `модерация: ${actionLabel} до ${until}`;
+      }
+      return `модерация: ${actionLabel}`;
+    }
+    case 'ping_admin': {
+      const category = cleanField(args.category, 40);
+      return category ? `зову админов (${category})` : fallback;
+    }
+    case 'request_moderation': {
+      const action = cleanField(args.action, 40);
+      return action ? `готовлю запрос админам: ${action}` : fallback;
+    }
+    case 'emergency_mute': {
+      const category = cleanField(args.category, 40);
+      return category ? `экстренный мут (${category})` : fallback;
+    }
+    case 'admin_database': {
+      const action = cleanField(args.action, 30);
+      return action ? `база данных: ${action}` : fallback;
+    }
+    case 'bash': {
+      const cmd = cleanField(args.command ?? args.cmd, 50);
+      return cmd ? `песочница: ${cmd}` : fallback;
+    }
+    case 'read': {
+      const p = cleanField(args.path ?? args.file_path, 50);
+      return p ? `читаю файл: ${p}` : fallback;
+    }
+    case 'edit': {
+      const p = cleanField(args.path ?? args.file_path, 50);
+      return p ? `редактирую файл: ${p}` : fallback;
+    }
+    case 'write': {
+      const p = cleanField(args.path ?? args.file_path, 50);
+      return p ? `записываю файл: ${p}` : fallback;
+    }
+    case 'grep': {
+      const pat = cleanField(args.pattern ?? args.query, 45);
+      return pat ? `ищу по файлам: «${pat}»` : fallback;
+    }
+    case 'find': {
+      const pat = cleanField(args.pattern ?? args.path, 45);
+      return pat ? `ищу файлы: «${pat}»` : fallback;
+    }
+    case 'ls': {
+      const p = cleanField(args.path, 45);
+      return p ? `смотрю папку: ${p}` : fallback;
+    }
+    default:
+      return fallback;
+  }
+}
+
+export function toolStatusLabel(name, args) {
+  return formatToolStatus(name, args);
+}
+
+function extractRetryAfterSec(err) {
+  const param = Number(err?.parameters?.retry_after ?? err?.error?.parameters?.retry_after);
+  if (Number.isFinite(param) && param > 0) return param;
+  const msg = String(err?.description || err?.message || '');
+  const match = /retry after (\d+(?:\.\d+)?)/i.exec(msg);
+  if (match) {
+    const sec = Number(match[1]);
+    if (Number.isFinite(sec) && sec > 0) return sec;
+  }
+  return 0;
+}
+
+/**
+ * Streams live thinking/tool status and generated text to Telegram, plus keeps
+ * the native "typing" chat action alive while the agent is working.
  * Uses Bot API `sendMessageDraft` in private chats and falls back to
  * throttled `sendMessage` + `editMessageText` in groups/supergroups.
  */
@@ -39,27 +207,35 @@ export class TelegramLiveStream {
     draftIntervalMs = 250,
     editIntervalMs = 700,
     typingIntervalMs = 4000,
+    thinkingDelayMs = 350,
+    animIntervalMs = 1200,
     logger = null,
   }) {
     Object.assign(this, {
       api, chatId, threadId, replyTo, chatType, isCurrent,
-      draftIntervalMs, editIntervalMs, typingIntervalMs, logger,
+      draftIntervalMs, editIntervalMs, typingIntervalMs,
+      thinkingDelayMs, animIntervalMs, logger,
     });
     this.useDraft = chatType === 'private' && typeof api?.sendMessageDraft === 'function';
     this.useGroupEdit = !this.useDraft && typeof api?.editMessageText === 'function';
     this.draftId = Math.floor(Math.random() * 0x7ffffffe) + 1;
-    this.actions = [];
+    this.steps = [];
     this.shownTool = false;
+    this.thinkingActive = false;
+    this.animFrame = 0;
     this.latestText = '';
     this.lastSentText = '';
     this.previewMessageId = null;
     this.stopped = false;
     this.typingTimer = null;
     this.flushTimer = null;
+    this.thinkingTimer = null;
+    this.animTimer = null;
     this.inFlight = null;
     this.pendingFlush = false;
     this.pendingImmediate = false;
     this.lastFlushAt = 0;
+    this.retryUntil = 0;
   }
 
   _threadOpts() {
@@ -70,43 +246,167 @@ export class TelegramLiveStream {
     return this.replyTo ? { reply_parameters: { message_id: this.replyTo, allow_sending_without_reply: true } } : {};
   }
 
+  _startAnimTimer() {
+    if (this.stopped || !this.isCurrent() || this.animTimer) return;
+    if (!this.useDraft && !this.useGroupEdit) return;
+    if (!Number.isFinite(this.animIntervalMs) || this.animIntervalMs <= 0) return;
+    this.animTimer = setInterval(() => {
+      if (this.stopped || !this.isCurrent() || this.latestText) {
+        this._stopAnimTimer();
+        return;
+      }
+      if (!this.thinkingActive && this.steps.length === 0) return;
+      this.animFrame += 1;
+      this._scheduleFlush(false);
+    }, this.animIntervalMs);
+    this.animTimer.unref?.();
+  }
+
+  _stopAnimTimer() {
+    if (this.animTimer) {
+      clearInterval(this.animTimer);
+      this.animTimer = null;
+    }
+  }
+
+  _clearThinkingTimer() {
+    if (this.thinkingTimer) {
+      clearTimeout(this.thinkingTimer);
+      this.thinkingTimer = null;
+    }
+  }
+
   start() {
-    if (this.stopped || typeof this.api?.sendChatAction !== 'function') return;
-    const sendTyping = () => {
-      if (this.stopped || !this.isCurrent()) return;
-      this.api.sendChatAction(this.chatId, 'typing', this._threadOpts())
-        .catch((e) => this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendChatAction failed'));
-    };
-    sendTyping();
-    this.typingTimer = setInterval(sendTyping, this.typingIntervalMs);
-    this.typingTimer.unref?.();
+    if (this.stopped) return;
+    if (typeof this.api?.sendChatAction === 'function') {
+      const sendTyping = () => {
+        if (this.stopped || !this.isCurrent()) return;
+        this.api.sendChatAction(this.chatId, 'typing', this._threadOpts())
+          .catch((e) => this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendChatAction failed'));
+      };
+      sendTyping();
+      this.typingTimer = setInterval(sendTyping, this.typingIntervalMs);
+      this.typingTimer.unref?.();
+    }
+    if ((this.useDraft || this.useGroupEdit) && Number.isFinite(this.thinkingDelayMs) && this.thinkingDelayMs >= 0) {
+      this.thinkingTimer = setTimeout(() => {
+        this.thinkingTimer = null;
+        if (this.stopped || !this.isCurrent() || this.latestText || this.steps.length > 0 || this.thinkingActive) return;
+        this.thinkingActive = true;
+        this.animFrame = 0;
+        this._startAnimTimer();
+        this._scheduleFlush(true);
+      }, this.thinkingDelayMs);
+      this.thinkingTimer.unref?.();
+    }
   }
 
   onProgress(event) {
     if (!event || this.stopped || !this.isCurrent()) return;
-    if (event.type === 'tool') {
-      const label = event.label || toolStatusLabel(event.toolName);
-      if (this.actions.at(-1) !== label) {
-        this.actions.push(label);
-        if (this.actions.length > 4) this.actions.shift();
+
+    if (event.type === 'thinking') {
+      if (this.latestText) return;
+      this._clearThinkingTimer();
+      if (this.steps.length === 0) {
+        if (!this.thinkingActive) {
+          this.thinkingActive = true;
+          this.animFrame = 0;
+          this._startAnimTimer();
+          this._scheduleFlush(true);
+        }
+      } else if (this.steps.every((s) => s.done)) {
+        this._startAnimTimer();
       }
+      return;
+    }
+
+    if (event.type === 'tool') {
+      this._clearThinkingTimer();
+      this.thinkingActive = false;
+      for (const step of this.steps) {
+        if (!step.done) step.done = true;
+      }
+      const label = event.label || formatToolStatus(event.toolName, event.args);
+      this.steps.push({ toolName: event.toolName || '', label, done: false, error: false });
+      if (this.steps.length > 4) this.steps.shift();
       this.shownTool = true;
       this.latestText = '';
+      this.animFrame = 0;
+      this._startAnimTimer();
       this._scheduleFlush(true);
       return;
     }
+
+    if (event.type === 'tool_end') {
+      let target = null;
+      for (let i = this.steps.length - 1; i >= 0; i -= 1) {
+        if (!this.steps[i].done && (!event.toolName || this.steps[i].toolName === event.toolName)) {
+          target = this.steps[i];
+          break;
+        }
+      }
+      if (!target) {
+        for (let i = this.steps.length - 1; i >= 0; i -= 1) {
+          if (!this.steps[i].done) {
+            target = this.steps[i];
+            break;
+          }
+        }
+      }
+      if (!target) return;
+      target.done = true;
+      target.error = Boolean(event.isError);
+      if (!this.latestText && this.steps.every((s) => s.done)) {
+        this.animFrame = 0;
+        this._startAnimTimer();
+      }
+      this._scheduleFlush(false);
+      return;
+    }
+
     if (event.type === 'text') {
-      this.latestText = String(event.text || '');
+      const nextText = String(event.text || '');
+      if (!nextText) return;
+      this._clearThinkingTimer();
+      this.thinkingActive = false;
+      this._stopAnimTimer();
+      this.latestText = nextText;
       this._scheduleFlush(false);
     }
   }
 
   _renderPreview() {
     if (this.latestText) {
-      if (!this.useDraft && !this.previewMessageId && !this.shownTool && this.latestText.length < 12) return '';
+      if (!this.useDraft && !this.previewMessageId && !this.shownTool && !this.thinkingActive && this.latestText.length < 12) {
+        return '';
+      }
       return this.latestText;
     }
-    if (this.actions.length) return this.actions.map((a) => `> ${a}`).join('\n');
+    if (this.steps.length > 0) {
+      const lines = [];
+      let hasRunning = false;
+      for (const step of this.steps) {
+        if (step.done) {
+          lines.push(`${step.error ? '×' : '✓'} ${step.label}`);
+        } else {
+          hasRunning = true;
+          const base = step.label.replace(/\.+$/, '');
+          const dots = this.animFrame === 0 ? '...' : '.'.repeat(((this.animFrame - 1) % 3) + 1);
+          lines.push(`> ${base}${dots}`);
+        }
+      }
+      if (!hasRunning) {
+        const phrase = SYNTHESIS_PHRASES[Math.floor(this.animFrame / 3) % SYNTHESIS_PHRASES.length];
+        const dots = '.'.repeat((this.animFrame % 3) + 1);
+        lines.push(`> ${phrase}${dots}`);
+      }
+      return lines.join('\n');
+    }
+    if (this.thinkingActive) {
+      const phrase = THINKING_PHRASES[Math.floor(this.animFrame / 3) % THINKING_PHRASES.length];
+      const dots = '.'.repeat((this.animFrame % 3) + 1);
+      return `> ${phrase}${dots}`;
+    }
     return '';
   }
 
@@ -118,28 +418,39 @@ export class TelegramLiveStream {
       if (immediate) this.pendingImmediate = true;
       return;
     }
+    const now = Date.now();
     const interval = this.useDraft ? this.draftIntervalMs : this.editIntervalMs;
+    const rateBackoff = Math.max(0, this.retryUntil - now);
+
     if (this.flushTimer) {
-      if (!immediate) return;
+      if (!immediate || rateBackoff > 0) return;
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
       this._runFlush();
       return;
     }
-    const elapsed = Date.now() - this.lastFlushAt;
-    if (immediate || this.lastFlushAt === 0 || elapsed >= interval) {
+
+    const elapsed = now - this.lastFlushAt;
+    const intervalDelay = (immediate || this.lastFlushAt === 0 || elapsed >= interval) ? 0 : (interval - elapsed);
+    const delay = Math.max(rateBackoff, intervalDelay);
+
+    if (delay === 0) {
       this._runFlush();
       return;
     }
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       this._runFlush();
-    }, interval - elapsed);
+    }, delay);
     this.flushTimer.unref?.();
   }
 
   _runFlush() {
     if (this.stopped || !this.isCurrent()) return;
+    if (Date.now() < this.retryUntil) {
+      this._scheduleFlush(false);
+      return;
+    }
     const text = this._renderPreview();
     if (!text) return;
     this.pendingFlush = false;
@@ -155,8 +466,17 @@ export class TelegramLiveStream {
     });
   }
 
+  _recordRateLimit(err, method) {
+    const retrySec = extractRetryAfterSec(err);
+    if (retrySec <= 0) return false;
+    this.retryUntil = Math.max(this.retryUntil, Date.now() + retrySec * 1000);
+    this.logger?.warn?.({ chatId: this.chatId, retryAfter: retrySec, method }, 'Telegram preview rate-limited; backing off');
+    return true;
+  }
+
   async _doSendPreview(text) {
     if (this.stopped || !this.isCurrent()) return;
+    if (Date.now() < this.retryUntil) return;
     if (this.useDraft) {
       const slice = text.slice(0, 4096);
       if (slice === this.lastSentText) return;
@@ -166,6 +486,7 @@ export class TelegramLiveStream {
         this.lastFlushAt = Date.now();
         return;
       } catch (e) {
+        if (this._recordRateLimit(e, 'sendMessageDraft')) return;
         this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendMessageDraft failed; falling back to message edits');
         this.useDraft = false;
         this.useGroupEdit = typeof this.api?.editMessageText === 'function';
@@ -185,7 +506,9 @@ export class TelegramLiveStream {
         this.lastSentText = slice;
         this.lastFlushAt = Date.now();
       } catch (e) {
-        this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'Preview sendMessage failed');
+        if (!this._recordRateLimit(e, 'sendMessage')) {
+          this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'Preview sendMessage failed');
+        }
       }
       return;
     }
@@ -197,6 +520,7 @@ export class TelegramLiveStream {
         this.lastSentText = slice;
         this.lastFlushAt = Date.now();
       } catch (e) {
+        if (this._recordRateLimit(e, 'editMessageText')) return;
         const msg = String(e?.description || e?.message || '');
         if (!/message is not modified/i.test(msg)) {
           this.logger?.warn?.({ chatId: this.chatId, messageId: this.previewMessageId, err: msg }, 'Preview editMessageText failed');
@@ -217,12 +541,14 @@ export class TelegramLiveStream {
     this.stopped = true;
     if (this.typingTimer) { clearInterval(this.typingTimer); this.typingTimer = null; }
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+    this._clearThinkingTimer();
+    this._stopAnimTimer();
   }
 
   async finalize(finalText) {
     this.stop();
     if (this.inFlight) await this.inFlight.catch(() => {});
-    if (!finalText || !this.isCurrent()) {
+    if (!finalText || !String(finalText).trim() || !this.isCurrent()) {
       await this._deletePreview();
       return false;
     }

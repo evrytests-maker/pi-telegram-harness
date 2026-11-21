@@ -140,6 +140,14 @@ export function loadConfig(env = process.env) {
     DATABASE_PATH: z.string().default('/data/moderation.sqlite'),
     PI_AGENT_DIR: z.string().default(''),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+    SESSION_MAX_CONTEXT_TOKENS: integer(12000, 2000, 200000),
+    SESSION_MAX_TURNS: integer(14, 2, 60),
+    SESSION_AUTO_COMPACT: bool(true),
+    SESSION_COMPACT_THRESHOLD_PCT: integer(80, 50, 95),
+    SESSION_COMPACT_KEEP_TURNS: integer(4, 1, 20),
+    SESSION_COMPACT_MODE: z.enum(['llm', 'trim']).default('llm'),
+    SESSION_IDLE_RESET_MIN: integer(30, 0, 1440),
+    CHAT_QUEUE_MAX: integer(5, 1, 20),
   });
   const parsed = schema.safeParse(env);
   if (!parsed.success) {

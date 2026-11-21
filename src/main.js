@@ -58,6 +58,7 @@ await bot.api.setMyCommands([
   { command: 'report', description: 'Позвать администраторов (лучше ответом)' },
   { command: 'status', description: 'Профиль, права, варны и статистика' },
   { command: 'models', description: 'Модели и провайдеры Pi (владелец)' },
+  { command: 'context', description: 'Контекст сессии и автокомпакт (владелец)' },
 ]).catch(() => {});
 if (bot.botInfo.can_read_all_group_messages === false) logger.warn('Bot privacy mode enabled: disable via BotFather /setprivacy to observe group context');
 if (config.LLM_PROVIDER === 'opencode-go') logger.warn('OpenCode Go targets coding-agent traffic; verify plan suitability for Telegram moderation');

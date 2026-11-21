@@ -1,6 +1,7 @@
 import { duration, parseUntilDate, formatDateRu, formatDurationRu, sendText, BoundedCooldown } from './util.js';
 import { WARN_LIMIT } from './moderation.js';
 import { TelegramLiveStream } from './stream.js';
+import { ChatRunQueue } from './chat-queue.js';
 
 // Telegram offsets and JS slice both use UTF-16 code units. Preserve the actual
 // message for context, but do not attribute a formatted quotation to its sender.
@@ -186,11 +187,24 @@ export class TelegramController {
   constructor({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger }) {
     Object.assign(this, { bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger });
     this.cooldown = new BoundedCooldown();
+    this.queue = new ChatRunQueue({
+      maxPerChat: config.CHAT_QUEUE_MAX ?? 5,
+      maxConcurrent: config.MAX_CONCURRENT_RUNS ?? 2,
+    });
     this.active = new Set(); this.running = 0; this.ocrPending = 0; this.linkPending = 0;
     this.activeReviews = new Map(); this.followUps = new Map();
+    this.reacted = new Map();
     this.tasks = new Set(); this.stopping = false;
     this.pendingContext = new Map();
     this.sequence = 0;
+  }
+
+  _sessionHooks(chatId, threadId = 0) {
+    return {
+      getSessionStats: () => this.agent?.getSessionStats?.(chatId, threadId) || null,
+      compactSession: async () => this.agent?.compactSession?.(chatId, threadId),
+      resetSession: () => this.agent?.resetSession?.(chatId, threadId),
+    };
   }
 
   launch(task) {
@@ -200,11 +214,15 @@ export class TelegramController {
     promise.finally(() => this.tasks.delete(promise));
   }
 
-  reactTriggered(message) {
+  reactTriggered(message, emoji = '😘') {
     if (!message || typeof this.bot?.api?.setMessageReaction !== 'function') return;
-    const key = `react:${message.chatId}:${message.messageId}`;
-    if (!this.cooldown.take(key, 600000)) return;
-    this.bot.api.setMessageReaction(message.chatId, message.messageId, [{ type: 'emoji', emoji: '😘' }])
+    const key = `${message.chatId}:${message.messageId}`;
+    const prev = this.reacted.get(key);
+    if (prev === emoji || (prev === '😘' && emoji === '🫡')) return;
+    this.reacted.delete(key);
+    this.reacted.set(key, emoji);
+    while (this.reacted.size > 2000) this.reacted.delete(this.reacted.keys().next().value);
+    this.bot.api.setMessageReaction(message.chatId, message.messageId, [{ type: 'emoji', emoji }])
       .catch((e) => this.logger.warn?.({ chatId: message.chatId, messageId: message.messageId, err: e?.description || e?.message }, 'Reaction failed'));
   }
 
@@ -286,7 +304,9 @@ export class TelegramController {
         if (!isOwner) return ctx.answerCallbackQuery({ text: 'Только владелец бота (OWNER_IDS)', show_alert: true });
         if (!this.modelManager) return ctx.answerCallbackQuery({ text: 'Менеджер моделей не подключён', show_alert: true });
         try {
-          const { toast, view } = await this.modelManager.handleCallback(mdlMatch[1], chatId, fromId);
+          const threadId = ctx.callbackQuery?.message?.message_thread_id || 0;
+          const hooks = this._sessionHooks(chatId, threadId);
+          const { toast, view } = await this.modelManager.handleCallback(mdlMatch[1], chatId, fromId, hooks);
           await ctx.answerCallbackQuery({ text: toast });
           if (view) await ctx.editMessageText(view.text, { reply_markup: view.reply_markup }).catch(() => {});
         } catch (error) {
@@ -318,7 +338,8 @@ export class TelegramController {
       if (message.isOwner && !raw.edit_date && this.modelManager?.hasPendingInput?.(message.chatId, message.userId) && !message.text.startsWith('/')) {
         this.launch(async () => {
           try {
-            const res = await this.modelManager.consumePendingInput(message.chatId, message.userId, message.text);
+            const hooks = this._sessionHooks(message.chatId, message.threadId);
+            const res = await this.modelManager.consumePendingInput(message.chatId, message.userId, message.text, hooks);
             if (res?.sensitive) await this.bot.api.deleteMessage(message.chatId, message.messageId).catch(() => {});
             if (res?.view) {
               await this.bot.api.sendMessage(message.chatId, `${res.summary}\n\n${res.view.text}`, {
@@ -358,7 +379,7 @@ export class TelegramController {
       const previousActive = this.activeReviews.get(messageKey);
       const command = commandOf(raw, this.bot.botInfo);
       this.context.add(message);
-      const knownCommand = command && ['start', 'help', 'report', 'ping', 'status', 'models', 'db', 'marks'].includes(command.name);
+      const knownCommand = command && ['start', 'help', 'report', 'ping', 'status', 'models', 'context', 'db', 'marks'].includes(command.name);
       if (knownCommand && this.tasks.size < 50 && this.cooldown.take(`command:${message.chatId}:${message.userId}`, 1500)) {
         this.launch(() => this.command(ctx, raw, message, command));
       }
@@ -476,41 +497,78 @@ export class TelegramController {
       this.scheduleTriggerContext(run);
       return;
     }
+    const chatKey = `${run.message.chatId}:${run.message.threadId || 0}`;
+    const messageKey = `${run.message.chatId}:${run.message.messageId}`;
     const explicitCooldownMs = (run.isAdmin || run.isOwner) ? Math.min(c.EXPLICIT_COOLDOWN_MS, 2000) : c.EXPLICIT_COOLDOWN_MS;
-    if (run.explicit && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, explicitCooldownMs)) {
+    const canReplaceQueued = run.explicit && !run.decision.urgent && this.queue.hasQueuedExplicit(chatKey, run.message.userId);
+    if (run.explicit && !canReplaceQueued && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, explicitCooldownMs)) {
       this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, cooldownMs: explicitCooldownMs }, 'Explicit request skipped by cooldown');
       return;
     }
-    this.reactTriggered(run.message);
-    const key = `${run.message.chatId}:${run.message.threadId}:${run.message.userId}`;
-    if (this.active.has(key) || this.running >= c.MAX_CONCURRENT_RUNS) {
-      if (this.active.has(key) && run.decision.shouldInvoke
-        && (run.replacesActive || this.activeReviews.has(`${run.message.chatId}:${run.message.messageId}`))) {
-        this.followUps.set(key, run); // At most one latest replacement per active run.
-        return;
-      }
-      if (!run.explicit || run.decision.urgent) await this.moderation.ping(run, 'review');
-      else if (run.explicit) await sendText(this.bot.api, run.message.chatId, 'Сейчас обрабатываю другие запросы. Повторите чуть позже.', { threadId: run.message.threadId });
+    if (this.queue.isActive(chatKey) && run.decision.shouldInvoke
+      && (run.replacesActive || this.activeReviews.has(messageKey))) {
+      this.followUps.set(messageKey, { ...run, explicit: false, replacesActive: false });
       return;
     }
-    this.active.add(key); this.running++;
-    const messageKey = `${run.message.chatId}:${run.message.messageId}`;
-    this.activeReviews.set(messageKey, run);
-    const stream = run.explicit && !run.decision.urgent ? new TelegramLiveStream({
-      api: this.bot.api,
-      chatId: run.message.chatId,
-      threadId: run.message.threadId,
-      replyTo: run.message.messageId,
-      chatType: run.message.chatType,
-      isCurrent: () => this.context.isCurrent(run.message),
-      logger: this.logger,
-    }) : null;
-    if (run.explicit) {
-      this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, chatType: run.message.chatType, isOwner: Boolean(run.isOwner), isAdmin: Boolean(run.isAdmin) }, 'Explicit run started');
+    const enq = this.queue.enqueue(chatKey, {
+      userId: run.message.userId,
+      messageId: run.message.messageId,
+      urgent: Boolean(run.decision.urgent),
+      explicit: Boolean(run.explicit),
+      isFollowUp: false,
+      payload: run,
+    });
+    this.running = this.queue.runningCount();
+    if (enq.status === 'run_now') {
+      this.reactTriggered(run.message, '😘');
+      await this._executeRun(chatKey, run);
+      return;
     }
-    const startedAt = Date.now();
-    stream?.start();
+    if (enq.status === 'queued') {
+      if (enq.evicted && !enq.evicted.explicit && enq.evicted.payload) {
+        await this.moderation.ping(enq.evicted.payload, 'review').catch(() => {});
+      }
+      if (run.explicit && !run.decision.urgent) {
+        this.reactTriggered(run.message, '🫡');
+      }
+      this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, position: enq.position }, 'Run queued');
+      return;
+    }
+    if (enq.status === 'replaced') {
+      if (run.explicit && !run.decision.urgent) {
+        this.reactTriggered(run.message, '🫡');
+      }
+      this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, position: enq.position }, 'Queued run replaced');
+      return;
+    }
+    if (!run.explicit || run.decision.urgent) {
+      await this.moderation.ping(run, 'review');
+    } else if (run.explicit && !run.decision.urgent) {
+      this.logger.warn({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, reason: enq.reason }, 'Explicit request dropped: chat queue full or overloaded');
+    }
+  }
+
+  async _executeRun(chatKey, run) {
+    const messageKey = `${run.message.chatId}:${run.message.messageId}`;
+    let stream = null;
     try {
+      if (this.stopping || !this.context.isCurrent(run.message)) return;
+      this.reactTriggered(run.message, '😘');
+      this.activeReviews.set(messageKey, run);
+      stream = run.explicit && !run.decision.urgent ? new TelegramLiveStream({
+        api: this.bot.api,
+        chatId: run.message.chatId,
+        threadId: run.message.threadId,
+        replyTo: run.message.messageId,
+        chatType: run.message.chatType,
+        isCurrent: () => this.context.isCurrent(run.message),
+        logger: this.logger,
+      }) : null;
+      if (run.explicit) {
+        this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, chatType: run.message.chatType, isOwner: Boolean(run.isOwner), isAdmin: Boolean(run.isAdmin) }, 'Explicit run started');
+      }
+      const startedAt = Date.now();
+      stream?.start();
       const output = await this.agent.run(stream ? { ...run, onProgress: (ev) => stream.onProgress(ev) } : run);
       if (stream) {
         const published = await stream.finalize(output && this.context.isCurrent(run.message) ? output : '');
@@ -530,11 +588,29 @@ export class TelegramController {
       if (run.explicit) await sendText(this.bot.api, run.message.chatId, 'Модель сейчас недоступна или превышен лимит. Попробуйте позже.', { threadId: run.message.threadId });
     } finally {
       stream?.stop();
-      this.active.delete(key); this.running--;
       if (this.activeReviews.get(messageKey) === run) this.activeReviews.delete(messageKey);
-      const followUp = this.followUps.get(key);
-      this.followUps.delete(key);
-      if (followUp) this.launch(() => this.invoke({ ...followUp, explicit: false, replacesActive: false }));
+      const followUp = this.followUps.get(messageKey);
+      if (followUp) this.followUps.delete(messageKey);
+      if (followUp && !this.stopping && this.context.isCurrent(followUp.message)) {
+        const enqFollowUp = this.queue.enqueue(chatKey, {
+          userId: followUp.message.userId,
+          messageId: followUp.message.messageId,
+          urgent: Boolean(followUp.decision?.urgent),
+          explicit: false,
+          isFollowUp: true,
+          payload: followUp,
+        });
+        if (enqFollowUp.status === 'rejected') {
+          this.launch(() => this.moderation.ping(followUp, 'review'));
+        }
+      }
+      const nextList = this.queue.complete(chatKey);
+      this.running = this.queue.runningCount();
+      if (!this.stopping) {
+        for (const next of nextList) {
+          this.launch(() => this._executeRun(next.chatKey, next.item.payload));
+        }
+      }
     }
   }
 
@@ -544,7 +620,7 @@ export class TelegramController {
       return {
         level: 3,
         title: 'Уровень 3 — Владелец бота',
-        rights: 'полный доступ (модерация через Тали, /models, /db, sandbox-инструменты, иммунитет от детектора и санкций)',
+        rights: 'полный доступ (модерация через Тали, /models, /context, /db, sandbox-инструменты, иммунитет от детектора и санкций)',
       };
     }
     if (this.config.adminIds.has(userId)) {
@@ -614,7 +690,7 @@ export class TelegramController {
         '/status — ваш профиль, права, активные варны (лимит 3/3 -> автомут 24 ч) и статистика',
         '',
         'Администраторам: /status [реплай/@user/ID] и приказы Тали обычным текстом ответом на сообщение («Тали, замуть его на 2 часа», «Тали, замуть до 25 ноября», «Тали, дай варн на 3 дня», «размуть», «сними варны», «забань»).',
-        'Владельцу: /models — выбор модели и effort кнопками прямо в чате, редактирование провайдеров Pi (ключи лучше вводить в ЛС с ботом).',
+        'Владельцу: /models — выбор модели, effort и провайдеров Pi; /context — лимит контекста сессии, автокомпакт и сброс (ключи лучше вводить в ЛС с ботом).',
       ].join('\n'));
     }
     if (name === 'report' || name === 'ping') {
@@ -626,6 +702,18 @@ export class TelegramController {
       if (!message.isOwner) return reply('Управление моделями доступно только владельцу бота (OWNER_IDS).');
       if (!this.modelManager) return reply('Менеджер моделей Pi не инициализирован.');
       const view = await this.modelManager.renderHome();
+      return this.bot.api.sendMessage(message.chatId, view.text, {
+        ...(message.threadId ? { message_thread_id: message.threadId } : {}),
+        reply_markup: view.reply_markup,
+      });
+    }
+    if (name === 'context') {
+      if (!message.isOwner) return reply('Настройки контекста и автокомпакта доступны только владельцу бота (OWNER_IDS).');
+      if (!this.modelManager || typeof this.modelManager.renderContextMenu !== 'function') {
+        return reply('Меню контекста недоступно.');
+      }
+      const stats = this.agent?.getSessionStats?.(message.chatId, message.threadId) || null;
+      const view = await this.modelManager.renderContextMenu(stats);
       return this.bot.api.sendMessage(message.chatId, view.text, {
         ...(message.threadId ? { message_thread_id: message.threadId } : {}),
         reply_markup: view.reply_markup,
@@ -657,11 +745,17 @@ export class TelegramController {
       }
       let out = this.formatUserStatus(message.chatId, targetId, fallback);
       if (message.isAdmin && !wantsOther) {
+        const chatKey = `${message.chatId}:${message.threadId || 0}`;
         const tracked = typeof this.database?.countTrackedUsers === 'function' ? this.database.countTrackedUsers(message.chatId) : 0;
         const sqlEnabled = typeof this.database?.enabled === 'function' ? this.database.enabled(message.chatId) : false;
         const activeInfo = this.modelManager?.getActive();
         const activeModel = activeInfo ? `${activeInfo.model.provider}/${activeInfo.model.id} (effort: ${activeInfo.thinkingLevel})` : (this.config.LLM_MODEL || this.config.LLM_PROVIDER);
-        out += `\n\nБот: готов. Задач: ${this.running}. Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.`;
+        const queueDepth = this.queue.queueDepth(chatKey);
+        const stats = this.agent?.getSessionStats?.(message.chatId, message.threadId) || null;
+        const sessionPart = stats
+          ? ` Сессия: ${stats.turns} ходов (~${stats.estimatedTokens}/${stats.maxContextTokens} ток, сжатий: ${stats.compactions}).`
+          : '';
+        out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.`;
       }
       return reply(out);
     }
@@ -688,6 +782,8 @@ export class TelegramController {
     this.stopping = true;
     for (const pending of this.pendingContext.values()) clearTimeout(pending.timer);
     this.pendingContext.clear();
+    this.queue.clear();
+    this.running = this.queue.runningCount();
     await Promise.allSettled([...this.tasks]);
   }
 }

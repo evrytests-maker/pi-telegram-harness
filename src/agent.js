@@ -1,6 +1,6 @@
 import { Agent } from '@earendil-works/pi-agent-core';
 import { get_encoding } from 'tiktoken';
-import { createModels, createProvider, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { createModels, createProvider, getSupportedThinkingLevels, normalizeContext } from '@earendil-works/pi-ai';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
@@ -15,6 +15,7 @@ import { createAdminDatabaseTool } from './database-tool.js';
 import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
 import { formatDateRu } from './util.js';
 import { toolStatusLabel } from './stream.js';
+import { ChatSessionManager, estimateTokens } from './chat-session.js';
 
 const string = (maxLength = 500) => ({ type: 'string', maxLength });
 const number = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
@@ -56,10 +57,98 @@ export function createModelRuntime(config) {
   return { models, model };
 }
 
+function extractReadablePromptSnippet(msg) {
+  const raw = Array.isArray(msg?.content)
+    ? msg.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+    : String(msg?.content || '');
+  if (msg?.role !== 'user') return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    const meta = parsed?.trustedServerMetadata;
+    const rows = parsed?.untrustedTelegramData?.messages || [];
+    const cur = parsed?.untrustedTelegramData?.currentMessage;
+    const lines = rows.map((m) => `${m.name || m.username || m.userId}: ${m.text || ''}`);
+    if (cur && !rows.some((m) => m.messageId === cur.messageId)) {
+      lines.push(`${cur.name || cur.username || cur.userId}: ${cur.text || ''}`);
+    }
+    const roleTag = meta?.requesterRole ? `[${meta.requesterRole}] ` : '';
+    return `${roleTag}${lines.join('\n')}`.trim() || raw;
+  } catch {
+    return raw;
+  }
+}
+
 export class HarnessAgent {
-  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager }) {
+  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager, chatSessions }) {
     Object.assign(this, { config, prompt, context, moderation, worker, database, modelManager });
     this.runtime = runtime || (modelManager ? null : createModelRuntime(config));
+    this.chatSessions = chatSessions || new ChatSessionManager({
+      config,
+      getSettings: () => this.modelManager?.getSessionSettings?.(),
+      summarizeFn: (params) => this._summarizeSession(params),
+    });
+  }
+
+  _getActiveRuntime() {
+    return this.modelManager
+      ? this.modelManager.getActive()
+      : { ...this.runtime, thinkingLevel: this.config.LLM_THINKING_LEVEL || 'off', isPiManaged: false };
+  }
+
+  _budgetContext() {
+    const c = this.config;
+    const { model } = this._getActiveRuntime();
+    const contextLimit = Math.min(c.LLM_CONTEXT_WINDOW, model?.contextWindow || c.LLM_CONTEXT_WINDOW);
+    const maxOut = Math.min(c.LLM_MAX_OUTPUT_TOKENS, model?.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
+    return { model, contextLimit, maxOut };
+  }
+
+  getSessionStats(chatId, threadId = 0) {
+    return this.chatSessions.getSessionStats(chatId, threadId, this._budgetContext());
+  }
+
+  async compactSession(chatId, threadId = 0) {
+    return this.chatSessions.compactSession(chatId, threadId, this._budgetContext());
+  }
+
+  resetSession(chatId, threadId = 0) {
+    return this.chatSessions.resetSession(chatId, threadId);
+  }
+
+  async _summarizeSession({ existingSummary, messages, model, maxTokens = 400, signal }) {
+    const active = this._getActiveRuntime();
+    const targetModel = model || active.model;
+    const models = active.models;
+    if (!models?.streamSimple || !targetModel) {
+      throw new Error('Model runtime unavailable for compaction');
+    }
+    const parts = [];
+    if (existingSummary) parts.push(`Предыдущая сводка:\n${existingSummary}`);
+    const transcript = (messages || [])
+      .map((m) => `${m.role === 'assistant' ? 'Тали' : 'Чат'}: ${extractReadablePromptSnippet(m)}`)
+      .join('\n\n');
+    if (transcript) parts.push(`Новые реплики для сжатия:\n${transcript}`);
+    const systemPrompt = 'Сожми историю диалога чата в краткую сводку на русском языке (строго до 400 токенов). Сохрани факты, участников, темы, договорённости и текущий контекст. Не включай HTML, JSON и технические метаданные. Отвечай только текстом сводки.';
+    const ctx = normalizeContext({
+      systemPrompt,
+      messages: [{ role: 'user', content: [{ type: 'text', text: parts.join('\n\n') }], timestamp: Date.now() }],
+    });
+    const stream = models.streamSimple(targetModel, ctx, {
+      ...(active.isPiManaged ? {} : { apiKey: this.config.LLM_API_KEY }),
+      maxTokens,
+      signal,
+    });
+    const result = await stream.result();
+    if (result?.stopReason === 'error' || result?.stopReason === 'aborted') {
+      throw new Error(result.errorMessage || 'Compaction summary failed');
+    }
+    const text = (result?.content || [])
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (!text) throw new Error('Empty compaction summary');
+    return text;
   }
 
   async run(run) {
@@ -67,17 +156,11 @@ export class HarnessAgent {
     const prompt = buildPrompt(c);
     const toolInstructions = loadToolInstructions(c);
     const tool = (...args) => defineTool(toolInstructions, ...args);
-    const active = this.modelManager ? this.modelManager.getActive() : { ...this.runtime, thinkingLevel: c.LLM_THINKING_LEVEL || 'off', isPiManaged: false };
+    const active = this._getActiveRuntime();
     const { models, model, thinkingLevel, isPiManaged } = active;
-    const contextRows = run.explicit
-      ? this.context.get(run.message.chatId, { limit: c.CONTEXT_MESSAGES, through: run.message.messageId, threadId: run.message.threadId })
-      : this.context.getAround(run.message.chatId, run.message.messageId, {
-        before: c.TRIGGER_CONTEXT_BEFORE, after: c.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
-      });
+    const contextLimit = Math.min(c.LLM_CONTEXT_WINDOW, model.contextWindow || c.LLM_CONTEXT_WINDOW);
+    const maxOut = Math.min(c.LLM_MAX_OUTPUT_TOKENS, model.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
     run.isCurrent = () => this.context.isCurrent(run.message);
-    run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
-    if (Number.isSafeInteger(run.message.replyToUserId)) run.visibleUserIds.add(run.message.replyToUserId);
-    for (const id of run.message.mentionedUserIds || []) if (Number.isSafeInteger(id)) run.visibleUserIds.add(id);
     // 3-tier access control:
     // Level 1 (user): casual chat + web_search/read_web/read_context only (no moderation or sandbox tools on explicit /ai).
     // Level 2 (admin): + moderation tools/commands (no SQL DB or sandbox bash/files).
@@ -140,18 +223,78 @@ export class HarnessAgent {
     // Sandbox workspace task tools (bash/files) are restricted strictly to explicit owner requests.
     const pi = await createPiTools({ worker: this.worker, instructions: toolInstructions, allowed: (run.explicit && isOwner) ? allowedPiTools(c) : [] });
     if (pi) tools.push(...pi.tools);
+
+    const nowMs = Date.now();
+    const buildPayload = (rows) => JSON.stringify({
+      trustedServerMetadata: {
+        invocation: run.explicit ? 'explicit_request' : 'situation_detector',
+        requesterId: run.message.userId,
+        requesterRole,
+        requesterIsConfiguredAdmin: isAdmin,
+        requesterIsOwner: isOwner,
+        banToolsUnlocked: banUnlocked,
+        chatId: run.message.chatId,
+        replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
+        mentionedUserIds: run.message.mentionedUserIds || [],
+        currentTimeIso: new Date(nowMs).toISOString(),
+        moscowTime: formatDateRu(nowMs),
+        urgentEligible: Boolean(run.decision.urgent),
+        detector: run.decision,
+        availableContext: rows.length,
+      },
+      untrustedTelegramData: {
+        messages: modelContext(rows),
+        currentMessage: modelContext([run.message])[0],
+      },
+    });
+
+    let sessionMessages = [];
+    let userPromptText = '';
+    let maxSeenMessageId = 0;
+
+    if (run.explicit) {
+      const toolsTokens = estimateTokens(tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })));
+      const prepared = await this.chatSessions.prepareTurn({
+        chatId: run.message.chatId,
+        threadId: run.message.threadId || 0,
+        model,
+        systemPrompt: prompt.text,
+        promptTokens: prompt.tokens,
+        toolsTokens,
+        context: this.context,
+        currentMessage: run.message,
+        contextLimit,
+        maxOut,
+        buildUserPrompt: ({ deltaRows }) => buildPayload(deltaRows),
+      });
+      run.visibleUserIds = prepared.visibleUserIds;
+      sessionMessages = prepared.sessionMessages;
+      userPromptText = prepared.userPromptText;
+      maxSeenMessageId = prepared.maxSeenMessageId;
+    } else {
+      const contextRows = this.context.getAround(run.message.chatId, run.message.messageId, {
+        before: c.TRIGGER_CONTEXT_BEFORE, after: c.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
+      });
+      run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
+      if (Number.isSafeInteger(run.message.replyToUserId)) run.visibleUserIds.add(run.message.replyToUserId);
+      for (const id of run.message.mentionedUserIds || []) if (Number.isSafeInteger(id)) run.visibleUserIds.add(id);
+      userPromptText = buildPayload(contextRows);
+    }
+
     let agent;
     const timer = setTimeout(() => agent?.abort(), c.LLM_TIMEOUT_MS);
     try {
       agent = new Agent({
         initialState: {
-          systemPrompt: prompt.text, model, thinkingLevel, tools,
+          systemPrompt: prompt.text,
+          model,
+          thinkingLevel,
+          tools,
+          ...(sessionMessages.length ? { messages: sessionMessages } : {}),
         },
         sessionId: `telegram:${run.message.chatId}:${run.message.threadId || 0}`,
         getApiKey: async () => (isPiManaged ? undefined : c.LLM_API_KEY),
         streamFn: (m, ctx, options) => {
-          const contextLimit = Math.min(c.LLM_CONTEXT_WINDOW, model.contextWindow || c.LLM_CONTEXT_WINDOW);
-          const maxOut = Math.min(c.LLM_MAX_OUTPUT_TOKENS, model.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
           const size = encoder.encode(JSON.stringify(ctx)).length;
           if (size > contextLimit - maxOut - CONTEXT_OUTPUT_RESERVE_TOKENS) {
             throw new Error('Context token budget exceeded; ask for less context');
@@ -171,39 +314,64 @@ export class HarnessAgent {
         finishTurn: () => ++turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined,
       });
       let streamText = '';
+      let thinkingEmitted = false;
       const emitProgress = (payload) => { try { run.onProgress(payload); } catch {} };
       const unsubscribe = typeof run.onProgress === 'function' ? agent.subscribe((event) => {
         if (event.type === 'tool_execution_start') {
           streamText = '';
-          emitProgress({ type: 'tool', toolName: event.toolName, label: toolStatusLabel(event.toolName) });
+          emitProgress({
+            type: 'tool',
+            toolName: event.toolName,
+            args: event.args,
+            label: toolStatusLabel(event.toolName, event.args),
+          });
+        } else if (event.type === 'tool_execution_end') {
+          emitProgress({
+            type: 'tool_end',
+            toolName: event.toolName,
+            isError: Boolean(event.isError),
+          });
         } else if (event.type === 'message_start' && event.message?.role === 'assistant') {
           streamText = '';
-        } else if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
-          streamText += event.assistantMessageEvent.delta;
-          const trimmed = streamText.trimStart();
-          if (trimmed && !'SILENT'.startsWith(trimmed)) emitProgress({ type: 'text', text: trimmed });
+          thinkingEmitted = false;
+        } else if (event.type === 'message_update') {
+          const ame = event.assistantMessageEvent;
+          if (ame?.type === 'thinking_start' || ame?.type === 'thinking_delta') {
+            if (!thinkingEmitted) {
+              thinkingEmitted = true;
+              emitProgress({ type: 'thinking' });
+            }
+          } else if (ame?.type === 'text_delta') {
+            streamText += ame.delta;
+            const trimmed = streamText.trimStart();
+            if (trimmed && !'SILENT'.startsWith(trimmed)) emitProgress({ type: 'text', text: trimmed });
+          }
         }
       }) : null;
-      const nowMs = Date.now();
       try {
-        await agent.prompt(JSON.stringify({
-          trustedServerMetadata: { invocation: run.explicit ? 'explicit_request' : 'situation_detector', requesterId: run.message.userId,
-            requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, banToolsUnlocked: banUnlocked, chatId: run.message.chatId,
-            replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
-            mentionedUserIds: run.message.mentionedUserIds || [],
-            currentTimeIso: new Date(nowMs).toISOString(), moscowTime: formatDateRu(nowMs),
-            urgentEligible: Boolean(run.decision.urgent), detector: run.decision, availableContext: contextRows.length },
-          untrustedTelegramData: {
-            messages: modelContext(contextRows), currentMessage: modelContext([run.message])[0],
-          },
-        }));
+        await agent.prompt(userPromptText);
       } finally {
         unsubscribe?.();
       }
       const last = agent.state.messages.findLast((m) => m.role === 'assistant');
       if (last?.stopReason === 'error' || last?.stopReason === 'aborted') throw new Error('Model request failed or timed out');
       const text = last?.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || '';
-      return text === 'SILENT' ? '' : text;
+      const reply = text === 'SILENT' ? '' : text;
+      if (run.explicit && reply) {
+        await this.chatSessions.recordTurn({
+          chatId: run.message.chatId,
+          threadId: run.message.threadId || 0,
+          model,
+          systemPrompt: prompt.text,
+          userPromptText,
+          assistantMessage: last,
+          lastSeenMessageId: maxSeenMessageId,
+          visibleUserIds: run.visibleUserIds,
+          contextLimit,
+          maxOut,
+        });
+      }
+      return reply;
     } finally {
       clearTimeout(timer); encoder.free();
       if (pi) await pi.close().catch(() => {});

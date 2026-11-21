@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
@@ -6,6 +6,19 @@ import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { createModelRuntime } from './agent.js';
 
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+
+export const DEFAULT_SESSION_SETTINGS = {
+  maxContextTokens: 12000,      // integer 2000..200000, or 0 for 'auto'
+  maxTurns: 14,                 // integer 2..60
+  autoCompactEnabled: true,     // boolean
+  compactThresholdPct: 80,      // integer 50..95
+  compactKeepTurns: 4,          // integer 1..20
+  compactMode: 'llm',           // 'llm' | 'trim'
+  stripOldToolResults: true,    // boolean
+  idleResetMinutes: 30,         // integer 0..1440 (0 = off)
+};
+
+const SESSION_SETTING_FIELDS = Object.keys(DEFAULT_SESSION_SETTINGS);
 
 export function normalizeBaseUrl(url, api = 'openai-completions') {
   const trimmed = String(url || '').trim().replace(/\/+$/u, '');
@@ -19,10 +32,20 @@ export function normalizeBaseUrl(url, api = 'openai-completions') {
  * and active model/thinking selection in settings.json.
  */
 export class PiModelManager {
-  constructor({ config, dir, modelsPath, authPath, runtime, settings, fallback }) {
-    Object.assign(this, { config, dir, modelsPath, authPath, runtime, settings, fallback });
+  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, runtime, settings, fallback }) {
+    Object.assign(this, {
+      config,
+      dir,
+      modelsPath,
+      authPath,
+      sessionSettingsPath: sessionSettingsPath || (dir ? join(dir, 'session-settings.json') : null),
+      runtime,
+      settings,
+      fallback,
+    });
     this.tokens = new Map();
     this.pendingInputs = new Map();
+    this._sessionSettings = null;
   }
 
   _tok(payload) {
@@ -105,7 +128,155 @@ export class PiModelManager {
   async refresh() {
     await this.runtime.refresh();
     await this.settings.reload();
+    this._sessionSettings = null;
+    this.getSessionSettings();
     await this._registerEnvFallback();
+  }
+
+  _configSessionDefaults() {
+    const c = this.config || {};
+    const parseIntOpt = (val, min, max, fallback, allowZero = false) => {
+      if (val === undefined || val === null || val === '') return fallback;
+      const n = typeof val === 'number' ? val : Number(String(val).trim());
+      if (!Number.isSafeInteger(n)) return fallback;
+      if (allowZero && n === 0) return 0;
+      return n >= min && n <= max ? n : fallback;
+    };
+    const parseBoolOpt = (val, fallback) => {
+      if (typeof val === 'boolean') return val;
+      if (val === 'true') return true;
+      if (val === 'false') return false;
+      return fallback;
+    };
+    const maxContextTokens = parseIntOpt(c.SESSION_MAX_CONTEXT_TOKENS, 2000, 200000, DEFAULT_SESSION_SETTINGS.maxContextTokens, true);
+    const maxTurns = parseIntOpt(c.SESSION_MAX_TURNS, 2, 60, DEFAULT_SESSION_SETTINGS.maxTurns);
+    const autoCompactEnabled = parseBoolOpt(c.SESSION_AUTO_COMPACT, DEFAULT_SESSION_SETTINGS.autoCompactEnabled);
+    const compactThresholdPct = parseIntOpt(c.SESSION_COMPACT_THRESHOLD_PCT, 50, 95, DEFAULT_SESSION_SETTINGS.compactThresholdPct);
+    const compactKeepTurnsRaw = parseIntOpt(c.SESSION_COMPACT_KEEP_TURNS, 1, 20, DEFAULT_SESSION_SETTINGS.compactKeepTurns);
+    const compactMode = c.SESSION_COMPACT_MODE === 'llm' || c.SESSION_COMPACT_MODE === 'trim'
+      ? c.SESSION_COMPACT_MODE
+      : DEFAULT_SESSION_SETTINGS.compactMode;
+    const stripOldToolResults = parseBoolOpt(c.SESSION_STRIP_OLD_TOOL_RESULTS, DEFAULT_SESSION_SETTINGS.stripOldToolResults);
+    const idleResetMinutes = parseIntOpt(c.SESSION_IDLE_RESET_MIN, 0, 1440, DEFAULT_SESSION_SETTINGS.idleResetMinutes);
+    return {
+      maxContextTokens,
+      maxTurns,
+      autoCompactEnabled,
+      compactThresholdPct,
+      compactKeepTurns: Math.min(compactKeepTurnsRaw, maxTurns),
+      compactMode,
+      stripOldToolResults,
+      idleResetMinutes,
+    };
+  }
+
+  _validateSessionField(key, value) {
+    switch (key) {
+      case 'maxContextTokens':
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value !== 0 && (value < 2000 || value > 200000))) {
+          throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 200000 (или 0 для «авто»).');
+        }
+        return value;
+      case 'maxTurns':
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 2 || value > 60) {
+          throw new Error('Макс. ходов (maxTurns): целое число от 2 до 60.');
+        }
+        return value;
+      case 'autoCompactEnabled':
+        if (typeof value !== 'boolean') {
+          throw new Error('Автокомпакт (autoCompactEnabled): ожидается true или false.');
+        }
+        return value;
+      case 'compactThresholdPct':
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 50 || value > 95) {
+          throw new Error('Порог автокомпакта (compactThresholdPct): целое число от 50 до 95 (%).');
+        }
+        return value;
+      case 'compactKeepTurns':
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 20) {
+          throw new Error('Оставлять свежих ходов (compactKeepTurns): целое число от 1 до 20.');
+        }
+        return value;
+      case 'compactMode':
+        if (value !== 'llm' && value !== 'trim') {
+          throw new Error('Режим сжатия (compactMode): допустимы только "llm" или "trim".');
+        }
+        return value;
+      case 'stripOldToolResults':
+        if (typeof value !== 'boolean') {
+          throw new Error('Очистка старых tool-ответов (stripOldToolResults): ожидается true или false.');
+        }
+        return value;
+      case 'idleResetMinutes':
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 1440) {
+          throw new Error('Сброс при простое (idleResetMinutes): целое число от 0 до 1440 минут (0 — выкл).');
+        }
+        return value;
+      default:
+        throw new Error(`Неизвестный параметр сессии: ${key}`);
+    }
+  }
+
+  _readSessionSettingsJson() {
+    if (!this.sessionSettingsPath || !existsSync(this.sessionSettingsPath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(this.sessionSettingsPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const clean = {};
+      for (const key of SESSION_SETTING_FIELDS) {
+        if (key in parsed && parsed[key] !== undefined) {
+          try {
+            clean[key] = this._validateSessionField(key, parsed[key]);
+          } catch {
+            // Ignore single corrupted persisted field and fall back to config default.
+          }
+        }
+      }
+      return clean;
+    } catch {
+      return {};
+    }
+  }
+
+  getSessionSettings() {
+    if (!this._sessionSettings) {
+      const merged = { ...this._configSessionDefaults(), ...this._readSessionSettingsJson() };
+      merged.compactKeepTurns = Math.min(merged.compactKeepTurns, merged.maxTurns);
+      this._sessionSettings = merged;
+    }
+    return { ...this._sessionSettings };
+  }
+
+  updateSessionSettings(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('Некорректный формат настроек сессии.');
+    }
+    const validated = {};
+    for (const key of SESSION_SETTING_FIELDS) {
+      if (key in patch && patch[key] !== undefined) {
+        validated[key] = this._validateSessionField(key, patch[key]);
+      }
+    }
+    const next = { ...this.getSessionSettings(), ...validated };
+    next.compactKeepTurns = Math.min(next.compactKeepTurns, next.maxTurns);
+    if (this.sessionSettingsPath) {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(this.sessionSettingsPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+      chmodSync(this.sessionSettingsPath, 0o600);
+    }
+    this._sessionSettings = next;
+    return { ...next };
+  }
+
+  _formatTokens(tokens) {
+    if (tokens === 0) return 'авто';
+    return tokens % 1000 === 0 ? `${tokens / 1000}k` : String(tokens);
+  }
+
+  _cycleValue(list, current) {
+    const idx = list.indexOf(current);
+    if (idx >= 0) return list[(idx + 1) % list.length];
+    return list.find((v) => v > current) ?? list[0];
   }
 
   getActive() {
@@ -315,11 +486,17 @@ export class PiModelManager {
   async renderHome() {
     const { model, thinkingLevel } = this.getActive();
     const providers = await this.listProviders();
+    const session = this.getSessionSettings();
+    const tokSummary = session.maxContextTokens === 0 ? 'авто' : `${this._formatTokens(session.maxContextTokens)} ток`;
+    const compactSummary = session.autoCompactEnabled
+      ? `вкл (${session.compactThresholdPct}%, ${session.compactMode})`
+      : 'выкл';
     const text = [
       'Модели и effort (Pi ModelRuntime)',
       `Активная: ${model.provider} / ${model.id}`,
       `Effort: ${thinkingLevel} | API: ${model.api}`,
       `Контекст: ${model.contextWindow} | MaxOut: ${model.maxTokens}`,
+      `Сессия: лимит ${tokSummary} / ${session.maxTurns} ходов | автокомпакт: ${compactSummary}`,
     ].join('\n');
     const keyboard = [];
     const effortRow = this._effortRow('home');
@@ -345,11 +522,75 @@ export class PiModelManager {
         callback_data: this._tok({ op: 'prov', p: p.id }),
       })));
     }
+    keyboard.push([{ text: '⚙ Контекст и компакт', callback_data: this._tok({ op: 'ctx_menu' }) }]);
     keyboard.push([
       { text: '+ Добавить модель', callback_data: this._tok({ op: 'ask', field: 'add_model' }) },
       { text: 'Обновить', callback_data: this._tok({ op: 'refresh' }) },
     ]);
     return { text, reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  renderContextMenu(stats = null) {
+    const s = this.getSessionSettings();
+    const tokLabel = s.maxContextTokens === 0 ? 'авто' : `${this._formatTokens(s.maxContextTokens)} токенов`;
+    const modeLabel = s.compactMode === 'llm' ? 'LLM-сжатие' : 'обрезка';
+    const idleLabel = s.idleResetMinutes === 0 ? 'выкл' : `${s.idleResetMinutes} мин`;
+    const lines = [
+      'Настройки контекста и автокомпакта',
+      `Лимит контекста: ${tokLabel}`,
+      `Макс. ходов в окне: ${s.maxTurns}`,
+      `Автокомпакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'} | Порог: ${s.compactThresholdPct}% | Оставить: ${s.compactKeepTurns} ходов | Режим: ${modeLabel}`,
+      `Очистка старых tool-ответов: ${s.stripOldToolResults ? 'вкл' : 'выкл'}`,
+      `Сброс при простое: ${idleLabel}`,
+    ];
+    if (stats && typeof stats === 'object') {
+      const turns = stats.turns ?? 0;
+      const est = stats.estimatedTokens ?? 0;
+      const maxTok = stats.maxContextTokens ?? (s.maxContextTokens || 'авто');
+      const comp = stats.compactions ?? 0;
+      lines.push(`Текущий чат: ${turns} ходов, ~${est} / ${maxTok} ток, сжатий: ${comp}${stats.hasSummary ? ' (есть память)' : ''}`);
+    }
+    const tokenPresets = [
+      { label: '8k', value: 8000 },
+      { label: '12k', value: 12000 },
+      { label: '16k', value: 16000 },
+      { label: '32k', value: 32000 },
+      { label: 'авто', value: 0 },
+    ];
+    const keyboard = [
+      [
+        { text: `Автокомпакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_auto' }) },
+        { text: `Режим: ${s.compactMode === 'llm' ? 'LLM' : 'обрезка'}`, callback_data: this._tok({ op: 'ctx_toggle_mode' }) },
+      ],
+      [
+        ...tokenPresets.map((p) => ({
+          text: s.maxContextTokens === p.value ? `✅ ${p.label}` : p.label,
+          callback_data: this._tok({ op: 'ctx_set_tokens', tokens: p.value }),
+        })),
+        { text: 'Ввести...', callback_data: this._tok({ op: 'ask', field: 'ctx_tokens' }) },
+      ],
+      [
+        { text: `Ходы: ${s.maxTurns}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }) },
+        { text: `Порог: ${s.compactThresholdPct}%`, callback_data: this._tok({ op: 'ctx_cycle_thresh' }) },
+        { text: `Оставлять: ${s.compactKeepTurns}`, callback_data: this._tok({ op: 'ctx_cycle_keep' }) },
+      ],
+      [
+        { text: `Простой: ${s.idleResetMinutes === 0 ? 'выкл' : `${s.idleResetMinutes}м`}`, callback_data: this._tok({ op: 'ctx_cycle_idle' }) },
+        { text: `Очистка tools: ${s.stripOldToolResults ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_strip' }) },
+      ],
+      [
+        { text: 'Задать ходы', callback_data: this._tok({ op: 'ask', field: 'ctx_turns' }) },
+        { text: 'Задать простой', callback_data: this._tok({ op: 'ask', field: 'ctx_idle' }) },
+      ],
+      [
+        { text: 'Сжать сейчас', callback_data: this._tok({ op: 'ctx_compact' }) },
+        { text: 'Сбросить сессию', callback_data: this._tok({ op: 'ctx_reset' }) },
+      ],
+      [
+        { text: 'Назад к моделям', callback_data: this._tok({ op: 'home' }) },
+      ],
+    ];
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
   async renderProvider(providerId) {
@@ -434,12 +675,69 @@ export class PiModelManager {
     return { text, reply_markup: { inline_keyboard: keyboard } };
   }
 
-  async handleCallback(tokenId, chatId, userId) {
+  async handleCallback(tokenId, chatId, userId, hooks = {}) {
     const action = this._resolveTok(tokenId);
     if (!action) throw new Error('Кнопка устарела — вызовите /models заново.');
     const key = `${chatId}:${userId}`;
+    const getStats = () => hooks?.getSessionStats?.() ?? null;
     if (action.op === 'home') return { toast: 'Ок', view: await this.renderHome() };
     if (action.op === 'refresh') { await this.refresh(); return { toast: 'models.json обновлён', view: await this.renderHome() }; }
+    if (action.op === 'ctx_menu') return { toast: 'Контекст и компакт', view: this.renderContextMenu(getStats()) };
+    if (action.op === 'ctx_toggle_auto') {
+      const cur = this.getSessionSettings();
+      const next = this.updateSessionSettings({ autoCompactEnabled: !cur.autoCompactEnabled });
+      return { toast: `Автокомпакт: ${next.autoCompactEnabled ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_toggle_mode') {
+      const cur = this.getSessionSettings();
+      const next = this.updateSessionSettings({ compactMode: cur.compactMode === 'llm' ? 'trim' : 'llm' });
+      return { toast: `Режим: ${next.compactMode === 'llm' ? 'LLM-сжатие' : 'обрезка'}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_set_tokens') {
+      const next = this.updateSessionSettings({ maxContextTokens: action.tokens });
+      const lbl = next.maxContextTokens === 0 ? 'авто' : `${this._formatTokens(next.maxContextTokens)} ток`;
+      return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_cycle_turns') {
+      const cur = this.getSessionSettings();
+      const next = this.updateSessionSettings({ maxTurns: this._cycleValue([8, 12, 14, 20, 30], cur.maxTurns) });
+      return { toast: `Макс. ходов: ${next.maxTurns}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_cycle_thresh') {
+      const cur = this.getSessionSettings();
+      const next = this.updateSessionSettings({ compactThresholdPct: this._cycleValue([70, 80, 85, 90], cur.compactThresholdPct) });
+      return { toast: `Порог: ${next.compactThresholdPct}%`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_cycle_keep') {
+      const cur = this.getSessionSettings();
+      const candidates = [2, 4, 6, 8].filter((v) => v <= cur.maxTurns);
+      const next = this.updateSessionSettings({ compactKeepTurns: this._cycleValue(candidates.length ? candidates : [1], cur.compactKeepTurns) });
+      return { toast: `Оставлять: ${next.compactKeepTurns}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_cycle_idle') {
+      const cur = this.getSessionSettings();
+      const next = this.updateSessionSettings({ idleResetMinutes: this._cycleValue([15, 30, 60, 120, 0], cur.idleResetMinutes) });
+      return { toast: `Простой: ${next.idleResetMinutes === 0 ? 'выкл' : `${next.idleResetMinutes} мин`}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_toggle_strip') {
+      const cur = this.getSessionSettings();
+      const next = this.updateSessionSettings({ stripOldToolResults: !cur.stripOldToolResults });
+      return { toast: `Очистка tools: ${next.stripOldToolResults ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_compact') {
+      const res = await hooks?.compactSession?.();
+      let toast = 'Сжатие недоступно';
+      if (res && typeof res === 'object') {
+        toast = res.compacted
+          ? `Сжато: ${res.beforeTokens} -> ${res.afterTokens} ток`
+          : 'Сжимать пока нечего';
+      }
+      return { toast, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_reset') {
+      await hooks?.resetSession?.();
+      return { toast: 'Сессия чата сброшена', view: this.renderContextMenu(getStats()) };
+    }
     if (action.op === 'prov') return { toast: action.p, view: await this.renderProvider(action.p) };
     if (action.op === 'edit_m') return { toast: action.m, view: await this.renderModelEdit(action.p, action.m) };
     if (action.op === 'think_menu') return { toast: 'Thinking', view: this.renderThinkingMenu() };
@@ -491,6 +789,9 @@ export class PiModelManager {
     }
     if (action.op === 'cancel_input') {
       this.pendingInputs.delete(key);
+      if (action.ret === 'ctx') {
+        return { toast: 'Отменено', view: this.renderContextMenu(getStats()) };
+      }
       return { toast: 'Отменено', view: await this.renderHome() };
     }
     if (action.op === 'ask') {
@@ -503,12 +804,16 @@ export class PiModelManager {
         m_ctx: `Отправьте новый contextWindow для ${action.p}/${action.m} (число 4096..2000000):`,
         m_max: `Отправьте новый maxTokens для ${action.p}/${action.m} (число 128..65536):`,
         m_name: `Отправьте новое отображаемое имя для ${action.p}/${action.m}:`,
+        ctx_tokens: 'Отправьте лимит контекста сессии в токенах (целое число 2000..200000, либо 0 / «авто»):',
+        ctx_turns: 'Отправьте макс. число ходов в окне сессии (целое число 2..60):',
+        ctx_idle: 'Отправьте таймаут сброса при простое в минутах (целое число 0..1440, где 0 — выкл):',
       };
+      const ret = action.field?.startsWith('ctx_') ? 'ctx' : 'home';
       return {
         toast: 'Жду ввод',
         view: {
           text: prompts[action.field] || 'Отправьте новое значение:',
-          reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: this._tok({ op: 'cancel_input' }) }]] },
+          reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: this._tok({ op: 'cancel_input', ret }) }]] },
         },
       };
     }
@@ -523,13 +828,14 @@ export class PiModelManager {
     return true;
   }
 
-  async consumePendingInput(chatId, userId, text) {
+  async consumePendingInput(chatId, userId, text, hooks = {}) {
     const key = `${chatId}:${userId}`;
     const entry = this.pendingInputs.get(key);
     if (!entry || entry.expires <= Date.now()) { this.pendingInputs.delete(key); return null; }
     this.pendingInputs.delete(key);
     const val = String(text || '').trim();
     const sensitive = entry.field === 'add_model' || entry.field === 'prov_key';
+    const getStats = () => hooks?.getSessionStats?.() ?? null;
     if (entry.field === 'add_model') {
       const parts = val.split('|').map((s) => s.trim());
       if (parts.length < 3) throw new Error('Формат: provider | model_id | https://endpoint/v1 | api_key');
@@ -570,6 +876,42 @@ export class PiModelManager {
     if (entry.field === 'm_name') {
       await this.upsertModel(entry.p, entry.m, { name: val });
       return { sensitive: false, view: await this.renderModelEdit(entry.p, entry.m), summary: `Обновлено имя` };
+    }
+    if (entry.field === 'ctx_tokens') {
+      const lower = val.toLowerCase();
+      let tokens;
+      if (lower === 'авто' || lower === 'auto') tokens = 0;
+      else if (/^\d+$/.test(val)) tokens = Number(val);
+      else if (/^(\d+)\s*[kк]$/iu.test(val)) tokens = Number(val.match(/^(\d+)\s*[kк]$/iu)[1]) * 1000;
+      else throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 200000 (или 0 / «авто»).');
+      const updated = this.updateSessionSettings({ maxContextTokens: tokens });
+      return {
+        sensitive: false,
+        view: this.renderContextMenu(getStats()),
+        summary: `Обновлён лимит контекста: ${updated.maxContextTokens === 0 ? 'авто' : updated.maxContextTokens}`,
+      };
+    }
+    if (entry.field === 'ctx_turns') {
+      if (!/^\d+$/.test(val)) throw new Error('Макс. ходов (maxTurns): целое число от 2 до 60.');
+      const updated = this.updateSessionSettings({ maxTurns: Number(val) });
+      return {
+        sensitive: false,
+        view: this.renderContextMenu(getStats()),
+        summary: `Обновлён лимит ходов: ${updated.maxTurns}`,
+      };
+    }
+    if (entry.field === 'ctx_idle') {
+      const lower = val.toLowerCase();
+      let minutes;
+      if (lower === 'выкл' || lower === 'off') minutes = 0;
+      else if (/^\d+$/.test(val)) minutes = Number(val);
+      else throw new Error('Сброс при простое (idleResetMinutes): целое число от 0 до 1440 минут (0 — выкл).');
+      const updated = this.updateSessionSettings({ idleResetMinutes: minutes });
+      return {
+        sensitive: false,
+        view: this.renderContextMenu(getStats()),
+        summary: `Обновлён таймер простоя: ${updated.idleResetMinutes === 0 ? 'выкл' : `${updated.idleResetMinutes} мин`}`,
+      };
     }
     return null;
   }

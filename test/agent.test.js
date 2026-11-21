@@ -154,7 +154,7 @@ test('HarnessAgent emits sanitized tool and text progress without emitting SILEN
       onProgress: (ev) => events.push(ev),
     });
     assert.equal(out, 'Привет :)');
-    assert(events.some((e) => e.type === 'tool' && e.toolName === 'ping_admin' && e.label === 'зову админов...'));
+    assert(events.some((e) => e.type === 'tool' && e.toolName === 'ping_admin' && e.label === 'зову админов (review)'));
     assert(events.some((e) => e.type === 'text' && e.text === 'При'));
     assert(events.some((e) => e.type === 'text' && e.text === 'Привет :)'));
 
@@ -165,5 +165,76 @@ test('HarnessAgent emits sanitized tool and text progress without emitting SILEN
     });
     assert.equal(out2, '');
     assert.equal(silentEvents.some((e) => e.type === 'text' && e.text.includes('SILENT')), false);
+  } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+});
+
+test('HarnessAgent emits thinking once per assistant turn, tool args, tool_end, and integrates modelManager session settings', async () => {
+  let reqCount = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    reqCount++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: 'progress-test', object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    if (reqCount === 1) {
+      send({ role: 'assistant', reasoning_content: 'Думаю шаг 1... ' });
+      send({ reasoning_content: 'Думаю шаг 2...' });
+      send({ tool_calls: [{ index: 0, id: 'call_ctx', type: 'function', function: { name: 'read_context', arguments: '{"limit":2}' } }] });
+      send({}, 'tool_calls');
+    } else {
+      send({ role: 'assistant', reasoning_content: 'Проверяю ответ...' });
+      send({ content: 'Готово!' });
+      send({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '1', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test',
+      LLM_CUSTOM_REASONING: 'true', LLM_THINKING_LEVEL: 'high',
+    });
+    const context = new ChatContext();
+    const msg = { chatId: -1, userId: 5, messageId: 10, text: 'тали проверь чат', timestamp: Date.now(), revision: 1 };
+    context.add(msg);
+    let liveMaxTokens = 6000;
+    const baseAgent = new HarnessAgent({ config, context, database: {}, worker: {}, moderation: {} });
+    const modelManager = {
+      getActive: () => ({ ...baseAgent.runtime, thinkingLevel: 'high', isPiManaged: false }),
+      getSessionSettings: () => ({
+        maxContextTokens: liveMaxTokens,
+        maxTurns: 10,
+        autoCompactEnabled: true,
+        compactThresholdPct: 80,
+        compactKeepTurns: 4,
+        compactMode: 'trim',
+        stripOldToolResults: true,
+        idleResetMinutes: 30,
+      }),
+    };
+    const agent = new HarnessAgent({
+      config, context, database: {}, worker: {}, moderation: {}, modelManager,
+    });
+    const events = [];
+    const out = await agent.run({
+      message: msg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false,
+      onProgress: (ev) => events.push(ev),
+    });
+    assert.equal(out, 'Готово!');
+    assert.equal(events.filter((e) => e.type === 'thinking').length, 2); // once per assistant turn (pre-tool + post-tool)
+    const toolStart = events.find((e) => e.type === 'tool');
+    assert.equal(toolStart.toolName, 'read_context');
+    assert.deepEqual(toolStart.args, { limit: 2 });
+    assert.equal(events.some((e) => e.type === 'tool_end' && e.toolName === 'read_context' && e.isError === false), true);
+    assert.equal(agent.getSessionStats(-1, 0).maxContextTokens, 6000);
+    assert.equal(agent.getSessionStats(-1, 0).turns, 1);
+    liveMaxTokens = 9000;
+    assert.equal(agent.getSessionStats(-1, 0).maxContextTokens, 9000);
+    assert.equal(agent.resetSession(-1, 0), true);
+    assert.equal(agent.getSessionStats(-1, 0).turns, 0);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });
