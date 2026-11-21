@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TelegramController } from '../src/telegram.js';
+import { TelegramController, parseDirectStaffOrder } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
 
 function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {} } = {}) {
@@ -150,13 +150,20 @@ test('3-tier command access restricts /db and notes to OWNER_IDS while /status w
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/marks', { from: { id: 7 }, message_id: 112 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
-  // Level 2 admin (id=10/11/12) can view target /status, but is blocked from /db on and /notes
+  // Level 2 admin (id=10/11/12) can view target /status, but is blocked from /db on and /models
   await f.update('/status', { from: { id: 10 }, message_id: 113, reply_to_message: { from: { id: 5, first_name: 'Oleg', username: 'oleg' } } });
   assert(f.sent.at(-1)[1].includes('ID: 5'));
   await f.update('/db on', { from: { id: 11 }, message_id: 12 });
   assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
-  await f.update('/notes', { from: { id: 12 }, message_id: 13 });
+  await f.update('/models', { from: { id: 12 }, message_id: 13 });
   assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
+  // /report pings admins and cites replied-to message ID
+  await f.update('/report', { from: { id: 8 }, message_id: 16, reply_to_message: { message_id: 777, from: { id: 5 } } });
+  assert.equal(f.alerts.length, 1);
+  assert.deepEqual(f.alerts[0][0].decision.evidenceMessageIds, [777]);
+  // /help explains calling Tali via Тали/Tali/@username and minimal commands
+  await f.update('/help', { from: { id: 9 }, message_id: 17 });
+  assert(f.sent.at(-1)[1].includes('/report') && f.sent.at(-1)[1].includes('Тали'));
   // Level 3 owner (id=30, not in adminIds) gets both isAdmin=true and isOwner=true
   await f.update('/ai hi', { from: { id: 30 }, message_id: 14 });
   assert.equal(f.runs.at(-1).isAdmin, true);
@@ -165,4 +172,24 @@ test('3-tier command access restricts /db and notes to OWNER_IDS while /status w
   await f.update('/ai hi', { from: { id: 10 }, message_id: 15 });
   assert.equal(f.runs.at(-1).isAdmin, true);
   assert.equal(f.runs.at(-1).isOwner, false);
+});
+
+test('parseDirectStaffOrder parses Russian natural-language mute/warn/unmute orders in pure code', () => {
+  const now = Date.parse('2026-11-21T18:00:00Z'); // 21:00 MSK
+  const rel = parseDirectStaffOrder('Тали, замуть этого пидрилу на 2 часа за спам', { targetId: 50, now });
+  assert.deepEqual(rel, { action: 'mute', userId: 50, seconds: 7200, reason: 'спам' });
+
+  const untilMonth = parseDirectStaffOrder('тали замуть его до 25 ноября 18:00', { targetId: 50, now });
+  assert.equal(untilMonth.action, 'mute');
+  assert.equal(untilMonth.userId, 50);
+  assert.equal(untilMonth.seconds, Math.round((Date.parse('2026-11-25T18:00:00+03:00') - now) / 1000));
+
+  const warn = parseDirectStaffOrder('Тали, выдай варн на 3 дня за оффтоп', { targetId: 50, now });
+  assert.deepEqual(warn, { action: 'warn', userId: 50, seconds: 259200, reason: 'оффтоп' });
+
+  const unmute = parseDirectStaffOrder('Тали, размуть его', { targetId: 50, now });
+  assert.equal(unmute.action, 'unmute');
+
+  // Ambiguous phrasing returns null so LLM handles it via staff_moderate
+  assert.equal(parseDirectStaffOrder('Тали, замуть его до следующей пятницы', { targetId: 50, now }), null);
 });

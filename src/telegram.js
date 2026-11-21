@@ -96,9 +96,80 @@ export async function downloadImage(api, token, raw, maxBytes) {
   return Buffer.concat(chunks);
 }
 
+const RU_MONTHS = {
+  январ: 1, феврал: 2, март: 3, апрел: 4, ма: 5, июн: 6, июл: 7, август: 8, сентябр: 9, октябр: 10, ноябр: 11, декабр: 12,
+};
+
+/**
+ * Deterministic code fast-path for direct admin/owner moderation orders to Tali
+ * (e.g. "Тали, замуть этого пидрилу на 2 часа / до 25 ноября / до 25.11.2026 18:00").
+ * Returns null if phrasing is complex/ambiguous so the LLM handles it via staff_moderate.
+ */
+export function parseDirectStaffOrder(text, { targetId, now = Date.now(), tzOffsetMinutes = 180 } = {}) {
+  if (!Number.isSafeInteger(targetId) || targetId <= 0) return null;
+  const s = String(text || '').trim();
+  const body = s.replace(/^\s*(?:(?:привет|эй|слушай|hey|hi)[\s,!:—-]+)?(?:тали|tali|@[a-z0-9_]+)[\s,!:—-]*/iu, '').trim();
+  if (!body) return null;
+  let action = null;
+  if (/(?:^|\s)(?:сними|очисти|убери)\s+варн/iu.test(body)) action = 'clearwarns';
+  else if (/(?:^|\s)(?:размуть|размутить|анмут|сними\s+мут)(?=$|[\s,.!?])/iu.test(body)) action = 'unmute';
+  else if (/(?:^|\s)(?:разбань|разбанить|анбан)(?=$|[\s,.!?])/iu.test(body)) action = 'unban';
+  else if (/(?:^|\s)(?:замуть|замутить|муть|мут|заткни)(?=$|[\s,.!?])/iu.test(body)) action = 'mute';
+  else if (/(?:^|\s)(?:варн|пред|предупреждение|заварн\p{L}*)(?=$|[\s,.!?])/iu.test(body)) action = 'warn';
+  else if (/(?:^|\s)(?:забань|забанить|бан)(?=$|[\s,.!?])/iu.test(body)) action = 'ban';
+  if (!action) return null;
+
+  if (['clearwarns', 'unmute', 'unban'].includes(action)) {
+    return { action, userId: targetId, seconds: null, reason: 'По решению администратора' };
+  }
+
+  let seconds = null;
+  const reasonMatch = /(?:^|\s)за\s+([^,.!?\n]{2,120})/iu.exec(body);
+  const reason = reasonMatch ? reasonMatch[1].trim() : 'По решению администратора';
+
+  const relRu = /(?:^|\s)(?:на\s+)?(\d+)\s*(сек\p{L}*|мин\p{L}*|час\p{L}*|ч\.?|дн\p{L}*|ден\p{L}*|сут\p{L}*|недел\p{L}*)/iu.exec(body);
+  const relShort = /(?:^|\s)(\d+)(s|m|h|d)(?=$|[\s,.!?])/i.exec(body);
+  const untilNum = /(?:^|\s)до\s+(\d{1,2}\.\d{1,2}(?:\.\d{2,4})?(?:\s+\d{1,2}:\d{2})?)/iu.exec(body);
+  const untilRuMonth = /(?:^|\s)до\s+(\d{1,2})\s+(январ\p{L}*|феврал\p{L}*|март\p{L}*|апрел\p{L}*|ма[яй]\p{L}*|июн\p{L}*|июл\p{L}*|август\p{L}*|сентябр\p{L}*|октябр\p{L}*|ноябр\p{L}*|декабр\p{L}*)(?:\s+(\d{4}))?(?:\s+(?:в\s+)?(\d{1,2}):(\d{2}))?/iu.exec(body);
+  const untilTomorrow = /(?:^|\s)до\s+завтра(?:\s+(?:в\s+|до\s+)?(\d{1,2}):(\d{2}))?/iu.exec(body);
+
+  try {
+    if (untilNum) {
+      seconds = parseUntilDate(untilNum[1], { now, minimum: action === 'warn' ? 30 : 60, tzOffsetMinutes }).seconds;
+    } else if (untilRuMonth) {
+      const day = Number(untilRuMonth[1]);
+      const monthWord = untilRuMonth[2].toLowerCase();
+      const month = Object.entries(RU_MONTHS).find(([stem]) => monthWord.startsWith(stem))?.[1];
+      if (!month) return null;
+      const dateStr = `${day}.${month}${untilRuMonth[3] ? `.${untilRuMonth[3]}` : ''}${untilRuMonth[4] ? ` ${untilRuMonth[4]}:${untilRuMonth[5]}` : ''}`;
+      seconds = parseUntilDate(dateStr, { now, minimum: action === 'warn' ? 30 : 60, tzOffsetMinutes }).seconds;
+    } else if (untilTomorrow) {
+      const localTomorrow = new Date(now + tzOffsetMinutes * 60000 + 86400000);
+      const y = localTomorrow.getUTCFullYear();
+      const mo = localTomorrow.getUTCMonth() + 1;
+      const d = localTomorrow.getUTCDate();
+      const time = untilTomorrow[1] ? ` ${untilTomorrow[1]}:${untilTomorrow[2]}` : ' 00:00';
+      seconds = parseUntilDate(`${d}.${mo}.${y}${time}`, { now, minimum: action === 'warn' ? 30 : 60, tzOffsetMinutes }).seconds;
+    } else if (relRu) {
+      const n = Number(relRu[1]);
+      const u = relRu[2].toLowerCase();
+      const mult = u.startsWith('сек') ? 1 : u.startsWith('мин') ? 60 : u.startsWith('ч') ? 3600 : u.startsWith('недел') ? 604800 : 86400;
+      seconds = n * mult;
+    } else if (relShort) {
+      seconds = duration(`${relShort[1]}${relShort[2]}`);
+    } else if (action === 'mute') {
+      return null; // Let LLM handle ambiguous mute phrasing like "до следующей пятницы"
+    }
+  } catch {
+    return null;
+  }
+  if (action === 'mute' && (!Number.isInteger(seconds) || seconds < 60 || seconds > 31536000)) return null;
+  return { action, userId: targetId, seconds, reason };
+}
+
 export class TelegramController {
-  constructor({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, logger }) {
-    Object.assign(this, { bot, config, detector, context, agent, moderation, database, worker, linkSafety, logger });
+  constructor({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger }) {
+    Object.assign(this, { bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger });
     this.cooldown = new BoundedCooldown();
     this.active = new Set(); this.running = 0; this.ocrPending = 0; this.linkPending = 0;
     this.activeReviews = new Map(); this.followUps = new Map();
@@ -183,23 +254,60 @@ export class TelegramController {
 
   install() {
     this.bot.on('callback_query:data', async (ctx) => {
-      if (!this.config.allowedChats.has(ctx.chat?.id)) return ctx.answerCallbackQuery({ text: 'Чат не разрешён' });
+      const chatId = ctx.chat?.id;
+      const fromId = ctx.from?.id;
+      const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
+      const isOwner = Boolean(fromId && effectiveOwners.has(fromId));
+      const mdlMatch = /^mdl:([a-f0-9]{8})$/.exec(ctx.callbackQuery.data);
+      if (mdlMatch) {
+        if (!isOwner) return ctx.answerCallbackQuery({ text: 'Только владелец бота (OWNER_IDS)', show_alert: true });
+        if (!this.modelManager) return ctx.answerCallbackQuery({ text: 'Менеджер моделей не подключён', show_alert: true });
+        try {
+          const { toast, view } = await this.modelManager.handleCallback(mdlMatch[1], chatId, fromId);
+          await ctx.answerCallbackQuery({ text: toast });
+          if (view) await ctx.editMessageText(view.text, { reply_markup: view.reply_markup }).catch(() => {});
+        } catch (error) {
+          await ctx.answerCallbackQuery({ text: String(error.message || 'Ошибка').slice(0, 180), show_alert: true });
+        }
+        return;
+      }
+      if (!this.config.allowedChats.has(chatId)) return ctx.answerCallbackQuery({ text: 'Чат не разрешён' });
       const match = /^mod:(yes|no):([a-f0-9]{24})$/.exec(ctx.callbackQuery.data);
       if (!match) return ctx.answerCallbackQuery();
       try {
-        const result = await this.moderation.confirm({ id: match[2], accepted: match[1] === 'yes', actorId: ctx.from.id, chatId: ctx.chat.id });
+        const result = await this.moderation.confirm({ id: match[2], accepted: match[1] === 'yes', actorId: fromId, chatId });
         await ctx.answerCallbackQuery({ text: result.declined ? 'Отклонено' : 'Выполнено' });
         await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
       } catch { await ctx.answerCallbackQuery({ text: 'Нет прав, запрос истёк или действие недоступно', show_alert: true }); }
     });
     this.bot.on(['message', 'edited_message'], async (ctx) => {
       const raw = ctx.message || ctx.editedMessage;
-      if (!this.config.allowedChats.has(raw.chat.id) || !raw.from || raw.from.is_bot) return;
+      if (!raw.from || raw.from.is_bot) return;
+      const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
+      const isPrivateOwner = raw.chat.type === 'private' && !raw.sender_chat && effectiveOwners.has(raw.from.id);
+      if (!this.config.allowedChats.has(raw.chat.id) && !isPrivateOwner) return;
       const message = normalizeMessage(raw);
       message.revision = ++this.sequence;
-      const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
       message.isOwner = !message.anonymous && effectiveOwners.has(message.userId);
       message.isAdmin = !message.anonymous && (message.isOwner || this.config.adminIds.has(message.userId));
+      // Owner pending input for /models inline editor (works safely in private DM or group; auto-deletes secrets).
+      if (message.isOwner && !raw.edit_date && this.modelManager?.hasPendingInput?.(message.chatId, message.userId) && !message.text.startsWith('/')) {
+        this.launch(async () => {
+          try {
+            const res = await this.modelManager.consumePendingInput(message.chatId, message.userId, message.text);
+            if (res?.sensitive) await this.bot.api.deleteMessage(message.chatId, message.messageId).catch(() => {});
+            if (res?.view) {
+              await this.bot.api.sendMessage(message.chatId, `${res.summary}\n\n${res.view.text}`, {
+                ...(message.threadId ? { message_thread_id: message.threadId } : {}),
+                reply_markup: res.view.reply_markup,
+              });
+            }
+          } catch (error) {
+            await sendText(this.bot.api, message.chatId, `Ошибка: ${error.message}`, { threadId: message.threadId });
+          }
+        });
+        return;
+      }
       if (!message.anonymous && Number.isSafeInteger(message.userId) && message.userId > 0) {
         try {
           this.database?.recordUserActivity?.(message.chatId, {
@@ -226,11 +334,39 @@ export class TelegramController {
       const previousActive = this.activeReviews.get(messageKey);
       const command = commandOf(raw, this.bot.botInfo);
       this.context.add(message);
-      const knownCommand = command && ['start', 'help', 'ping', 'status', 'marks', 'db', 'remember', 'notes', 'forget', 'warn', 'unwarn', 'mute', 'ban', 'unmute', 'unban', 'warnings', 'clearwarns'].includes(command.name);
+      const knownCommand = command && ['start', 'help', 'report', 'ping', 'status', 'models', 'db', 'marks'].includes(command.name);
       if (knownCommand && this.tasks.size < 50 && this.cooldown.take(`command:${message.chatId}:${message.userId}`, 1500)) {
         this.launch(() => this.command(ctx, raw, message, command));
       }
+      if (isPrivateOwner) return;
       const explicit = isExplicit(raw, this.bot.botInfo);
+      // Code-level fast-path for direct admin/owner orders to Tali ("Тали, замуть его на 2 часа / до 25 ноября") — 0 LLM tokens!
+      if (explicit && !knownCommand && message.isAdmin && !raw.edit_date) {
+        const directTarget = Number.isSafeInteger(message.replyToUserId) && message.replyToUserId !== message.userId
+          ? message.replyToUserId
+          : (message.mentionedUserIds.length === 1 ? message.mentionedUserIds[0] : null);
+        const directOrder = parseDirectStaffOrder(message.text, { targetId: directTarget });
+        if (directOrder && typeof this.moderation?.staffModerate === 'function') {
+          this.launch(async () => {
+            try {
+              const runObj = { message, explicit: true, isAdmin: true, isOwner: message.isOwner,
+                visibleUserIds: new Set([directTarget]), isCurrent: () => this.context.isCurrent(message) };
+              const res = await this.moderation.staffModerate(runObj, directOrder);
+              const reply = (txt) => sendText(this.bot.api, message.chatId, txt, { threadId: message.threadId, replyTo: message.messageId });
+              if (directOrder.action === 'mute') return reply(`Готово, мут на ${formatDurationRu(res.seconds)} (до ${res.untilFormatted}) :)`);
+              if (directOrder.action === 'unmute') return reply('Размутила, пусть живёт :)');
+              if (directOrder.action === 'warn') return reply(`Варн${res.warningId ? ` #${res.warningId}` : ''} выдан (${res.activeWarnings}/${res.warnLimit})${res.autoMuted ? ' — лимит достигнут, автомут на 24 ч!' : ' :)'}`);
+              if (directOrder.action === 'clearwarns') return reply(`Сняла варнов: ${res.count} :)`);
+              if (directOrder.action === 'ban') return reply(`Забанен${res.seconds ? ` на ${formatDurationRu(res.seconds)}` : ' навсегда'} :)`);
+              if (directOrder.action === 'unban') return reply('Разбанила :)');
+            } catch (error) {
+              const safe = error.constructor === Error && !/https?:|token|Bearer/i.test(error.message) ? error.message : 'Не удалось выполнить команду модерации.';
+              await sendText(this.bot.api, message.chatId, safe, { threadId: message.threadId, replyTo: message.messageId });
+            }
+          });
+          return;
+        }
+      }
       const decision = preservePendingReview(previousPending?.decision || previousActive?.decision,
         this.detector.observe(message), message.messageId, message.timestamp);
       const run = { message, decision, explicit: explicit && !knownCommand, isAdmin: message.isAdmin, isOwner: message.isOwner,
@@ -338,39 +474,26 @@ export class TelegramController {
     }
   }
 
-  parseSanctionTimeAndReason(args, { permanent = false, minimum = 60 } = {}) {
-    const trimmed = String(args || '').trim();
-    if (!trimmed) throw new Error('Укажите срок: 5m, 2h, 3d или «до ДД.ММ.ГГГГ [ЧЧ:ММ]».');
-    const untilMatch = /^до\s+(\d{1,2}\.\d{1,2}(?:\.\d{2,4})?(?:\s+\d{1,2}:\d{2})?|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?)(?:\s+([\s\S]*))?$/i.exec(trimmed);
-    if (untilMatch) {
-      const { seconds } = parseUntilDate(untilMatch[1], { minimum });
-      return { seconds, reason: (untilMatch[2] || '').trim().slice(0, 500) || 'По решению администратора' };
-    }
-    const [time, ...words] = trimmed.split(/\s+/);
-    const seconds = duration(time, { permanent });
-    return { seconds, reason: words.join(' ').slice(0, 500) || 'По решению администратора' };
-  }
-
   roleInfo(userId) {
     const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
     if (effectiveOwners.has(userId)) {
       return {
         level: 3,
         title: 'Уровень 3 — Владелец бота',
-        rights: 'полный доступ (модерация, прямые команды Тали, SQL БД, заметки, sandbox-инструменты, иммунитет от детектора и санкций)',
+        rights: 'полный доступ (модерация через Тали, /models, /db, sandbox-инструменты, иммунитет от детектора и санкций)',
       };
     }
     if (this.config.adminIds.has(userId)) {
       return {
         level: 2,
         title: 'Уровень 2 — Администратор',
-        rights: 'модерация участников (/warn, /mute, /ban, /unmute, /unban, /unwarn, /clearwarns, приказы Тали), подтверждение санкций, /marks, защита от автомутов',
+        rights: 'модерация участников через Тали (мут/варн/бан/размут), подтверждение санкций, /status, /marks, защита от автомутов',
       };
     }
     return {
       level: 1,
       title: 'Уровень 1 — Обычный участник',
-      rights: 'общение с Тали (/ai, веб-поиск), /status (свой профиль), /ping',
+      rights: 'общение с Тали (Тали/Tali/@username/реплай), /status (свой профиль), /report, /help',
     };
   }
 
@@ -416,10 +539,33 @@ export class TelegramController {
 
   async command(ctx, raw, message, { name, args }) {
     const reply = (text) => sendText(this.bot.api, message.chatId, text, { threadId: message.threadId, replyTo: message.messageId });
-    if (['start', 'help'].includes(name)) return reply('Позвать: «Тали, что такое ChatGPT?», /ai вопрос, @упоминание или ответ на сообщение бота.\n/status — ваш профиль, права и варны; /ping — позвать администратора.\nАдминам (ADMIN_IDS): /status [реплай/@user/ID], /marks (ответом), /warn, /unwarn ID, /mute, /ban (срок: 5m/2h/3d, «до ДД.ММ.ГГГГ ЧЧ:ММ» или permanent), /unmute, /unban ID, /warnings, /clearwarns, а также приказы Тали обычным текстом («Тали, замуть его на 2 часа / до 25 ноября»).\nВладельцу (OWNER_IDS): /db on|off|status, /remember текст, /notes, /forget ID и sandbox-инструменты.');
-    if (name === 'ping') {
+    if (['start', 'help'].includes(name)) {
+      const uname = this.bot.botInfo?.username ? `@${this.bot.botInfo.username}` : '@username';
+      return reply([
+        `Как позвать Тали: напишите «Тали, ...», «Tali, ...», упомяните ${uname} или ответьте на её сообщение.`,
+        '',
+        'Команды:',
+        '/help — эта справка',
+        '/report — позвать администраторов (лучше ответом на нарушение)',
+        '/status — ваш профиль, права, активные варны (лимит 3/3 -> автомут 24 ч) и статистика',
+        '',
+        'Администраторам: /status [реплай/@user/ID] и приказы Тали обычным текстом ответом на сообщение («Тали, замуть его на 2 часа», «Тали, замуть до 25 ноября», «Тали, дай варн на 3 дня», «размуть», «сними варны», «забань»).',
+        'Владельцу: /models — выбор и редактирование моделей/провайдеров Pi кнопками (удобно и безопасно делать в ЛС с ботом).',
+      ].join('\n'));
+    }
+    if (name === 'report' || name === 'ping') {
       if (!this.cooldown.take(`ping:${message.chatId}:${message.userId}`, 60000)) return;
-      return this.moderation.ping({ message, decision: {} }, 'review');
+      const reportedId = raw.reply_to_message?.message_id || message.messageId;
+      return this.moderation.ping({ message, decision: { evidenceMessageIds: [reportedId] } }, 'review');
+    }
+    if (name === 'models') {
+      if (!message.isOwner) return reply('Управление моделями доступно только владельцу бота (OWNER_IDS).');
+      if (!this.modelManager) return reply('Менеджер моделей Pi не инициализирован.');
+      const view = await this.modelManager.renderHome();
+      return this.bot.api.sendMessage(message.chatId, view.text, {
+        ...(message.threadId ? { message_thread_id: message.threadId } : {}),
+        reply_markup: view.reply_markup,
+      });
     }
     if (name === 'status') {
       let targetId = message.userId;
@@ -449,15 +595,13 @@ export class TelegramController {
       if (message.isAdmin && !wantsOther) {
         const tracked = typeof this.database?.countTrackedUsers === 'function' ? this.database.countTrackedUsers(message.chatId) : 0;
         const sqlEnabled = typeof this.database?.enabled === 'function' ? this.database.enabled(message.chatId) : false;
-        out += `\n\nБот: готов. Задач: ${this.running}. Пользователей в базе чата: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${this.config.LLM_MODEL || this.config.LLM_PROVIDER}.`;
+        const activeModel = this.modelManager ? `${this.modelManager.getActive().model.provider}/${this.modelManager.getActive().model.id}` : (this.config.LLM_MODEL || this.config.LLM_PROVIDER);
+        out += `\n\nБот: готов. Задач: ${this.running}. Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.`;
       }
       return reply(out);
     }
     if (!message.isAdmin) return reply('Эта команда доступна только администраторам (ADMIN_IDS) и владельцу (OWNER_IDS).');
-    const ownerOnlyCommands = new Set(['db', 'remember', 'notes', 'forget']);
-    if (ownerOnlyCommands.has(name) && !message.isOwner) {
-      return reply('Эта команда доступна только владельцу бота (OWNER_IDS).');
-    }
+    if (name === 'db' && !message.isOwner) return reply('Эта команда доступна только владельцу бота (OWNER_IDS).');
     try {
       if (name === 'marks') {
         const userId = raw.reply_to_message?.from?.id || message.userId;
@@ -468,46 +612,8 @@ export class TelegramController {
         if (args !== 'status') this.database.setEnabled(message.chatId, message.userId, args === 'on');
         return reply(`SQL-заметки: ${this.database.enabled(message.chatId) ? 'включены' : 'выключены'}. Профили и варны сохраняются постоянно.`);
       }
-      if (name === 'remember') return reply(`Сохранена заметка #${this.database.remember(message.chatId, message.userId, args)}`);
-      if (name === 'notes') return reply(JSON.stringify(this.database.notes(message.chatId, message.userId), null, 2));
-      if (name === 'forget') {
-        if (!/^\d+$/.test(args)) return reply('/forget ID');
-        return reply(`Удалено: ${this.database.forget(message.chatId, message.userId, Number(args))}`);
-      }
-      if (name === 'unban') {
-        if (!/^\d+$/.test(args)) return reply('/unban ID');
-        const id = Number(args);
-        await this.moderation.adminAction({ chatId: message.chatId, userId: id, actorId: message.userId, action: 'unban', threadId: message.threadId });
-        return reply('Участник разблокирован.');
-      }
-      if (name === 'unwarn') {
-        if (!/^\d+$/.test(args.trim())) return reply('/unwarn ID_варна');
-        const targetId = raw.reply_to_message?.from?.id || null;
-        const removed = this.moderation.removeWarning(message.chatId, targetId, Number(args.trim()), message.userId);
-        return reply(removed ? `Варн #${args.trim()} снят.` : `Варн #${args.trim()} не найден.`);
-      }
-      const target = raw.reply_to_message?.from;
-      if (!target || raw.reply_to_message.sender_chat) return reply('Выполните эту команду ответом на сообщение участника.');
-      if (name === 'warnings') return reply(this.formatUserStatus(message.chatId, target.id, { name: [target.first_name, target.last_name].filter(Boolean).join(' '), username: target.username }));
-      if (name === 'clearwarns') {
-        const count = this.moderation.clearWarnings(message.chatId, target.id, message.userId);
-        return reply(`Снято активных варнов: ${count}.`);
-      }
-      if (name === 'unmute') {
-        await this.moderation.adminAction({ chatId: message.chatId, userId: target.id, actorId: message.userId, action: 'unmute', threadId: message.threadId });
-        return reply('Мут снят; восстановлены стандартные права чата.');
-      }
-      if (['warn', 'mute', 'ban'].includes(name)) {
-        const { seconds, reason } = this.parseSanctionTimeAndReason(args, { permanent: name !== 'mute', minimum: name === 'warn' ? 30 : 60 });
-        const outcome = await this.moderation.adminAction({
-          chatId: message.chatId, userId: target.id, actorId: message.userId,
-          action: name, seconds, reason, threadId: message.threadId,
-        });
-        return reply(`Выполнено: ${JSON.stringify(outcome)}`);
-      }
       return reply('Неизвестная команда. /help');
     } catch (error) {
-      // Known application validation errors contain no tokens; API errors may contain request data.
       const safe = error.constructor === Error && !/https?:|token|Bearer/i.test(error.message) ? error.message : 'Действие не выполнено. Проверьте права бота и параметры команды.';
       return reply(safe);
     }

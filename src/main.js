@@ -8,6 +8,7 @@ import { AdminDatabase } from './database.js';
 import { SituationDetector } from './triggers/index.js';
 import { Moderation } from './moderation.js';
 import { HarnessAgent } from './agent.js';
+import { PiModelManager } from './model-manager.js';
 import { WorkerClient } from './worker-client.js';
 import { TelegramController } from './telegram.js';
 import { LinkSafetyChecker, createGoogleSafeBrowsingProvider, createUrlhausProvider } from './link-safety.js';
@@ -35,9 +36,10 @@ const linkSafety = linkProviders.length ? new LinkSafetyChecker({ providers: lin
   timeoutMs: config.LINK_CHECK_TIMEOUT_MS, maxUrls: config.LINK_CHECK_MAX_URLS,
   maxResponseBytes: config.LINK_CHECK_MAX_RESPONSE_BYTES, minConfirmations: config.LINK_CHECK_MIN_CONFIRMATIONS }) : null;
 const worker = new WorkerClient(config);
+const modelManager = await PiModelManager.create(config);
 const moderation = new Moderation({ config, api: bot.api, database });
-const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database });
-const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, logger });
+const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database, modelManager });
+const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger });
 controller.install();
 bot.catch(() => logger.error('Telegram update failed; sensitive payload omitted'));
 let stopping = false;
@@ -51,6 +53,12 @@ await bot.init();
 if (bot.botInfo.first_name !== 'tali') {
   await bot.api.setMyName('tali').catch(() => logger.warn('Could not update Telegram display name to tali'));
 }
+await bot.api.setMyCommands([
+  { command: 'help', description: 'Справка по Тали и возможностям' },
+  { command: 'report', description: 'Позвать администраторов (лучше ответом)' },
+  { command: 'status', description: 'Профиль, права, варны и статистика' },
+  { command: 'models', description: 'Модели и провайдеры Pi (владелец)' },
+]).catch(() => {});
 if (bot.botInfo.can_read_all_group_messages === false) logger.warn('Bot privacy mode enabled: disable via BotFather /setprivacy to observe group context');
 if (config.LLM_PROVIDER === 'opencode-go') logger.warn('OpenCode Go targets coding-agent traffic; verify plan suitability for Telegram moderation');
 if (!config.LINK_CHECK_ENABLED) logger.warn('Link reputation checks disabled; no phishing protection is claimed');

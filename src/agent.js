@@ -56,9 +56,9 @@ export function createModelRuntime(config) {
 }
 
 export class HarnessAgent {
-  constructor({ config, prompt, context, moderation, worker, database, runtime }) {
-    Object.assign(this, { config, prompt, context, moderation, worker, database });
-    this.runtime = runtime || createModelRuntime(config);
+  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager }) {
+    Object.assign(this, { config, prompt, context, moderation, worker, database, modelManager });
+    this.runtime = runtime || (modelManager ? null : createModelRuntime(config));
   }
 
   async run(run) {
@@ -66,7 +66,8 @@ export class HarnessAgent {
     const prompt = buildPrompt(c);
     const toolInstructions = loadToolInstructions(c);
     const tool = (...args) => defineTool(toolInstructions, ...args);
-    const { models, model } = this.runtime;
+    const active = this.modelManager ? this.modelManager.getActive() : { ...this.runtime, thinkingLevel: c.LLM_THINKING_LEVEL || 'off', isPiManaged: false };
+    const { models, model, thinkingLevel, isPiManaged } = active;
     const contextRows = run.explicit
       ? this.context.get(run.message.chatId, { limit: c.CONTEXT_MESSAGES, through: run.message.messageId, threadId: run.message.threadId })
       : this.context.getAround(run.message.chatId, run.message.messageId, {
@@ -137,18 +138,22 @@ export class HarnessAgent {
     try {
       agent = new Agent({
         initialState: {
-          systemPrompt: prompt.text, model, thinkingLevel: c.LLM_THINKING_LEVEL || 'off', tools,
+          systemPrompt: prompt.text, model, thinkingLevel, tools,
         },
         sessionId: `telegram:${run.message.chatId}:${run.message.threadId || 0}`,
-        getApiKey: async () => c.LLM_API_KEY,
+        getApiKey: async () => (isPiManaged ? undefined : c.LLM_API_KEY),
         streamFn: (m, ctx, options) => {
+          const contextLimit = Math.min(c.LLM_CONTEXT_WINDOW, model.contextWindow || c.LLM_CONTEXT_WINDOW);
+          const maxOut = Math.min(c.LLM_MAX_OUTPUT_TOKENS, model.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
           const size = encoder.encode(JSON.stringify(ctx)).length;
-          if (size > Math.min(c.LLM_CONTEXT_WINDOW, model.contextWindow) - c.LLM_MAX_OUTPUT_TOKENS - CONTEXT_OUTPUT_RESERVE_TOKENS) {
+          if (size > contextLimit - maxOut - CONTEXT_OUTPUT_RESERVE_TOKENS) {
             throw new Error('Context token budget exceeded; ask for less context');
           }
           return models.streamSimple(m, ctx, {
-            ...options, apiKey: c.LLM_API_KEY, maxTokens: c.LLM_MAX_OUTPUT_TOKENS,
-            headers: c.LLM_PROVIDER === 'opencode-go' ? { 'x-opencode-session': `telegram:${run.message.chatId}:${run.message.threadId || 0}` } : undefined,
+            ...options,
+            ...(isPiManaged ? {} : { apiKey: c.LLM_API_KEY }),
+            maxTokens: maxOut,
+            headers: (model.provider === 'opencode-go' || c.LLM_PROVIDER === 'opencode-go') ? { 'x-opencode-session': `telegram:${run.message.chatId}:${run.message.threadId || 0}` } : undefined,
           });
         },
         toolExecution: 'sequential',

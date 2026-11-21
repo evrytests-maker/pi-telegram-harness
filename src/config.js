@@ -138,6 +138,7 @@ export function loadConfig(env = process.env) {
     EMERGENCY_MUTE_SECONDS: integer(300, 60, 900),
     ADMIN_PING_COOLDOWN_MS: integer(300000, 10000, 3600000),
     DATABASE_PATH: z.string().default('/data/moderation.sqlite'),
+    PI_AGENT_DIR: z.string().default(''),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   });
   const parsed = schema.safeParse(env);
