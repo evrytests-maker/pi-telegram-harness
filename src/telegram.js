@@ -550,7 +550,7 @@ export class TelegramController {
         '/status — ваш профиль, права, активные варны (лимит 3/3 -> автомут 24 ч) и статистика',
         '',
         'Администраторам: /status [реплай/@user/ID] и приказы Тали обычным текстом ответом на сообщение («Тали, замуть его на 2 часа», «Тали, замуть до 25 ноября», «Тали, дай варн на 3 дня», «размуть», «сними варны», «забань»).',
-        'Владельцу: /models — выбор и редактирование моделей/провайдеров Pi кнопками (удобно и безопасно делать в ЛС с ботом).',
+        'Владельцу: /models — выбор модели и effort кнопками прямо в чате, редактирование провайдеров Pi (ключи лучше вводить в ЛС с ботом).',
       ].join('\n'));
     }
     if (name === 'report' || name === 'ping') {
@@ -595,7 +595,8 @@ export class TelegramController {
       if (message.isAdmin && !wantsOther) {
         const tracked = typeof this.database?.countTrackedUsers === 'function' ? this.database.countTrackedUsers(message.chatId) : 0;
         const sqlEnabled = typeof this.database?.enabled === 'function' ? this.database.enabled(message.chatId) : false;
-        const activeModel = this.modelManager ? `${this.modelManager.getActive().model.provider}/${this.modelManager.getActive().model.id}` : (this.config.LLM_MODEL || this.config.LLM_PROVIDER);
+        const activeInfo = this.modelManager?.getActive();
+        const activeModel = activeInfo ? `${activeInfo.model.provider}/${activeInfo.model.id} (effort: ${activeInfo.thinkingLevel})` : (this.config.LLM_MODEL || this.config.LLM_PROVIDER);
         out += `\n\nБот: готов. Задач: ${this.running}. Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.`;
       }
       return reply(out);

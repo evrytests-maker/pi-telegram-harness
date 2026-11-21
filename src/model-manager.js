@@ -55,9 +55,19 @@ export class PiModelManager {
     const c = this.config;
     const raw = this.readModelsJson();
     if (c.LLM_BASE_URL) {
-      if (!raw.providers?.custom) {
+      const envUrl = normalizeBaseUrl(c.LLM_BASE_URL, c.LLM_API);
+      let matchedProviderWithModel = false;
+      for (const [pid, prov] of Object.entries(raw.providers || {})) {
+        if (normalizeBaseUrl(prov?.baseUrl, prov?.api || c.LLM_API) === envUrl) {
+          if (!prov.apiKey && c.LLM_API_KEY) {
+            await this.runtime.setRuntimeApiKey(pid, c.LLM_API_KEY).catch(() => {});
+          }
+          if (this.runtime.getModel(pid, c.LLM_MODEL)) matchedProviderWithModel = true;
+        }
+      }
+      if (!raw.providers?.custom && !matchedProviderWithModel) {
         this.runtime.registerProvider('custom', {
-          baseUrl: normalizeBaseUrl(c.LLM_BASE_URL, c.LLM_API),
+          baseUrl: envUrl,
           apiKey: c.LLM_API_KEY,
           api: c.LLM_API,
           models: [{
@@ -102,8 +112,8 @@ export class PiModelManager {
     const providerId = this.settings.getDefaultProvider();
     const modelId = this.settings.getDefaultModel();
     const selected = providerId && modelId ? this.runtime.getModel(providerId, modelId) : undefined;
+    const requested = this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
     if (selected) {
-      const requested = this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
       return {
         models: this.runtime,
         model: selected,
@@ -111,7 +121,23 @@ export class PiModelManager {
         isPiManaged: true,
       };
     }
-    const requested = this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
+    if (this.config.LLM_BASE_URL) {
+      const envUrl = normalizeBaseUrl(this.config.LLM_BASE_URL, this.config.LLM_API);
+      const raw = this.readModelsJson();
+      for (const [pid, prov] of Object.entries(raw.providers || {})) {
+        if (normalizeBaseUrl(prov?.baseUrl, prov?.api || this.config.LLM_API) === envUrl) {
+          const matched = this.runtime.getModel(pid, this.config.LLM_MODEL);
+          if (matched && (prov.apiKey || this.runtime.hasConfiguredAuth(pid))) {
+            return {
+              models: this.runtime,
+              model: matched,
+              thinkingLevel: clampThinkingLevel(matched, requested),
+              isPiManaged: true,
+            };
+          }
+        }
+      }
+    }
     return {
       models: this.fallback.models,
       model: this.fallback.model,
@@ -212,7 +238,13 @@ export class PiModelManager {
       const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : 'openai-completions';
       const baseUrl = normalizeBaseUrl(patch.baseUrl || '', api);
       if (!/^https?:\/\/.+/.test(baseUrl)) throw new Error('Для нового провайдера нужен корректный baseUrl.');
-      data.providers[pid] = { baseUrl, api, ...(patch.apiKey ? { apiKey: String(patch.apiKey).trim() } : {}), models: [] };
+      data.providers[pid] = {
+        baseUrl,
+        api,
+        ...(api === 'openai-completions' ? { compat: { supportsDeveloperRole: false, supportsStore: false, supportsReasoningEffort: true } } : {}),
+        ...(patch.apiKey ? { apiKey: String(patch.apiKey).trim() } : {}),
+        models: [],
+      };
     } else if (patch.baseUrl || patch.apiKey) {
       const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : (data.providers[pid].api || 'openai-completions');
       if (patch.baseUrl) data.providers[pid].baseUrl = normalizeBaseUrl(patch.baseUrl, api);
@@ -221,7 +253,7 @@ export class PiModelManager {
     const provider = data.providers[pid];
     provider.models ||= [];
     const idx = provider.models.findIndex((m) => m.id === mid);
-    const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: false, input: ['text'], contextWindow: 32768, maxTokens: 4096 };
+    const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 };
     const nextApi = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : current.api;
     const updated = {
       ...current,
@@ -264,28 +296,59 @@ export class PiModelManager {
     return true;
   }
 
+  _effortRow(retView = 'home', retProv = null) {
+    const { model, thinkingLevel } = this.getActive();
+    const levels = getSupportedThinkingLevels(model);
+    if (levels.length > 1) {
+      return levels.map((lvl) => ({
+        text: lvl === thinkingLevel ? `✅ ${lvl}` : lvl,
+        callback_data: this._tok({ op: 'set_think', level: lvl, ret: retView, rp: retProv }),
+      }));
+    }
+    const editable = this.listModels(model.provider).some((m) => m.id === model.id && m.editable);
+    if (editable) {
+      return [{ text: 'Вкл. effort (reasoning)', callback_data: this._tok({ op: 'enable_effort', p: model.provider, m: model.id, ret: retView, rp: retProv }) }];
+    }
+    return [];
+  }
+
   async renderHome() {
     const { model, thinkingLevel } = this.getActive();
     const providers = await this.listProviders();
     const text = [
-      'Модели и провайдеры (Pi ModelRuntime)',
+      'Модели и effort (Pi ModelRuntime)',
       `Активная: ${model.provider} / ${model.id}`,
-      `API: ${model.api} | Thinking: ${thinkingLevel} | Reasoning: ${model.reasoning ? 'да' : 'нет'}`,
+      `Effort: ${thinkingLevel} | API: ${model.api}`,
       `Контекст: ${model.contextWindow} | MaxOut: ${model.maxTokens}`,
-      `Файл: ${this.modelsPath}`,
     ].join('\n');
     const keyboard = [];
+    const effortRow = this._effortRow('home');
+    if (effortRow.length) keyboard.push(effortRow);
+    const quickModels = [];
+    for (const p of providers) {
+      if (!p.editable) continue;
+      for (const m of this.listModels(p.id)) {
+        if (!m.editable) continue;
+        quickModels.push({ provider: p.id, model: m, hasApiKey: p.hasApiKey });
+      }
+    }
+    for (const item of quickModels.slice(0, 12)) {
+      const prefix = item.model.active ? '✅ ' : (item.hasApiKey ? '' : '🔑 ');
+      keyboard.push([{
+        text: `${prefix}${item.provider} / ${item.model.id}`.slice(0, 52),
+        callback_data: this._tok({ op: 'use_home', p: item.provider, m: item.model.id }),
+      }]);
+    }
     for (let i = 0; i < providers.length; i += 2) {
       keyboard.push(providers.slice(i, i + 2).map((p) => ({
-        text: `${p.id === model.provider ? '✅ ' : ''}${p.id} (${p.count})`,
+        text: `⚙ ${p.id} (${p.count})${p.hasApiKey ? '' : ' 🔑'}`,
         callback_data: this._tok({ op: 'prov', p: p.id }),
       })));
     }
     keyboard.push([
-      { text: `Thinking: ${thinkingLevel}`, callback_data: this._tok({ op: 'think_menu' }) },
       { text: '+ Добавить модель', callback_data: this._tok({ op: 'ask', field: 'add_model' }) },
+      { text: 'Обновить', callback_data: this._tok({ op: 'refresh' }) },
     ]);
-    keyboard.push([{ text: 'Обновить models.json', callback_data: this._tok({ op: 'refresh' }) }]);
     return { text, reply_markup: { inline_keyboard: keyboard } };
   }
 
@@ -293,12 +356,13 @@ export class PiModelManager {
     const providers = await this.listProviders();
     const info = providers.find((p) => p.id === providerId);
     if (!info) return this.renderHome();
+    const { model: activeModel, thinkingLevel } = this.getActive();
     const models = this.listModels(providerId);
     const text = [
       `Провайдер: ${providerId}${info.editable ? ' (models.json)' : ' (встроенный / .env)'}`,
       `URL: ${info.baseUrl || 'по умолчанию Pi'}`,
       `API: ${info.api} | Ключ: ${info.hasApiKey ? 'задан' : 'нет'}`,
-      'Нажмите модель для переключения:',
+      `Активная: ${activeModel.provider} / ${activeModel.id} | Effort: ${thinkingLevel}`,
     ].join('\n');
     const keyboard = models.slice(0, 16).map((m) => {
       const row = [{
@@ -310,6 +374,8 @@ export class PiModelManager {
       }
       return row;
     });
+    const effortRow = this._effortRow('prov', providerId);
+    if (effortRow.length) keyboard.push(effortRow);
     if (info.editable) {
       keyboard.push([
         { text: '+ Модель', callback_data: this._tok({ op: 'ask', field: 'add_to_prov', p: providerId }) },
@@ -379,11 +445,21 @@ export class PiModelManager {
     if (action.op === 'think_menu') return { toast: 'Thinking', view: this.renderThinkingMenu() };
     if (action.op === 'set_think') {
       const lvl = await this.setThinkingLevel(action.level);
-      return { toast: `Thinking: ${lvl}`, view: await this.renderHome() };
+      const view = action.ret === 'prov' && action.rp ? await this.renderProvider(action.rp) : await this.renderHome();
+      return { toast: `Effort: ${lvl}`, view };
+    }
+    if (action.op === 'enable_effort') {
+      await this.upsertModel(action.p, action.m, { reasoning: true });
+      const view = action.ret === 'prov' && action.rp ? await this.renderProvider(action.rp) : await this.renderHome();
+      return { toast: 'Effort включён', view };
+    }
+    if (action.op === 'use_home') {
+      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
+      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderHome() };
     }
     if (action.op === 'use') {
-      const { model } = await this.selectModel(action.p, action.m);
-      return { toast: `Выбрана ${model.provider}/${model.id}`, view: await this.renderProvider(action.p) };
+      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
+      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderProvider(action.p) };
     }
     if (action.op === 'toggle_r') {
       const m = this.listModels(action.p).find((item) => item.id === action.m);
@@ -421,7 +497,7 @@ export class PiModelManager {
       this.pendingInputs.set(key, { ...action, expires: Date.now() + 300000 });
       const prompts = {
         add_model: 'Отправьте одной строкой:\nprovider | model_id | https://endpoint/v1 | api_key\n(сообщение с ключом бот сразу попытается удалить; /chat/completions подставится автоматически)',
-        add_to_prov: `Отправьте ID новой модели для провайдера "${action.p}" (или "model_id | contextWindow | maxTokens"):`,
+        add_to_prov: `Отправьте ID модели (или несколько через запятую / с новой строки) для "${action.p}", либо "model_id | contextWindow | maxTokens":`,
         prov_url: `Отправьте новый baseUrl для "${action.p}" (https://.../v1):`,
         prov_key: `Отправьте новый API-ключ для "${action.p}" (сообщение бот сразу удалит):`,
         m_ctx: `Отправьте новый contextWindow для ${action.p}/${action.m} (число 4096..2000000):`,
@@ -462,6 +538,12 @@ export class PiModelManager {
       return { sensitive, view: await this.renderProvider(pid.toLowerCase()), summary: `Добавлена модель ${pid.toLowerCase()}/${mid}` };
     }
     if (entry.field === 'add_to_prov') {
+      if (!val.includes('|') && /[,\n]/.test(val)) {
+        const ids = [...new Set(val.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean))];
+        if (!ids.length) throw new Error('Укажите хотя бы один ID модели.');
+        for (const mid of ids) await this.upsertModel(entry.p, mid);
+        return { sensitive: false, view: await this.renderProvider(entry.p), summary: `Добавлены модели (${ids.length}): ${ids.join(', ')}` };
+      }
       const [mid, ctxStr, maxStr] = val.split('|').map((s) => s.trim());
       await this.upsertModel(entry.p, mid, {
         ...(ctxStr ? { contextWindow: Number(ctxStr) } : {}),
