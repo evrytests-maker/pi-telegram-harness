@@ -475,3 +475,25 @@ test('full chat queue drops casual explicit quietly without spam and skips stale
   assert.deepEqual(f.sent.map((s) => s[1]), ['OUT_501', 'OUT_503']);
   assert.equal(f.controller.running, 0);
 });
+
+test('explicit empty non-SILENT response posts fallback unless files were sent', async () => {
+  const emptyLength = fixture({
+    agentImpl: async (run) => {
+      run.meta = { provider: 'sekret', model: 'deepseek', thinkingLevel: 'high', stopReason: 'length', turns: 1, toolCalls: 0, explicitSilent: false, filesSent: 0 };
+      return '';
+    },
+  });
+  await emptyLength.update('тали объясни', { message_id: 601 });
+  assert.equal(emptyLength.sent.length, 1);
+  assert(emptyLength.sent[0][1].includes('лимит ответа'));
+
+  const fileOnly = fixture({
+    agentImpl: async (run) => {
+      run.filesSent = 1;
+      run.meta = { provider: 'sekret', model: 'deepseek', thinkingLevel: 'high', stopReason: 'stop', turns: 1, toolCalls: 1, explicitSilent: false, filesSent: 1 };
+      return '';
+    },
+  });
+  await fileOnly.update('тали скинь файл', { message_id: 602 });
+  assert.equal(fileOnly.sent.length, 0);
+});

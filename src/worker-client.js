@@ -20,12 +20,13 @@ export class WorkerClient {
     try { return await task; } finally { this.pending--; }
   }
 
-  createPiSession(allowed) {
+  createPiSession(allowed, sessionId) {
     if (!this.config.SANDBOX_ENABLED) throw new Error('Sandbox выключен');
-    return this.request('/pi/session', { allowed });
+    return this.request('/pi/session', sessionId ? { allowed, sessionId } : { allowed });
   }
 
   executePiTool(id, name, args, signal) { return this.request('/pi/tool', { id, name, args }, { signal }); }
+  readPiFile(id, path, signal) { return this.request('/pi/read-file', { id, path }, { signal }); }
   closePiSession(id) { return this.request('/pi/close', { id }); }
   ocr(buffer, signal) { return this.request('/ocr', buffer, { binary: true, signal }); }
 }

@@ -38,7 +38,7 @@ const linkSafety = linkProviders.length ? new LinkSafetyChecker({ providers: lin
 const worker = new WorkerClient(config);
 const modelManager = await PiModelManager.create(config);
 const moderation = new Moderation({ config, api: bot.api, database });
-const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database, modelManager });
+const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database, modelManager, api: bot.api, logger });
 const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger });
 controller.install();
 bot.catch(() => logger.error('Telegram update failed; sensitive payload omitted'));

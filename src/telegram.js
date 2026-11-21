@@ -1,6 +1,6 @@
 import { duration, parseUntilDate, formatDateRu, formatDurationRu, sendText, BoundedCooldown } from './util.js';
 import { WARN_LIMIT } from './moderation.js';
-import { TelegramLiveStream } from './stream.js';
+import { TelegramLiveStream, redactSecrets } from './stream.js';
 import { ChatRunQueue } from './chat-queue.js';
 
 // Telegram offsets and JS slice both use UTF-16 code units. Preserve the actual
@@ -194,6 +194,7 @@ export class TelegramController {
     this.active = new Set(); this.running = 0; this.ocrPending = 0; this.linkPending = 0;
     this.activeReviews = new Map(); this.followUps = new Map();
     this.reacted = new Map();
+    this.rateLimits = new Map();
     this.tasks = new Set(); this.stopping = false;
     this.pendingContext = new Map();
     this.sequence = 0;
@@ -209,7 +210,10 @@ export class TelegramController {
 
   launch(task) {
     if (this.stopping) return;
-    const promise = Promise.resolve().then(task).catch(() => this.logger.warn('Background task failed; sensitive details omitted'));
+    const promise = Promise.resolve().then(task).catch((err) => this.logger.warn(
+      { err: redactSecrets(err?.description || err?.message || String(err)).slice(0, 240) },
+      'Background task failed; sensitive details omitted',
+    ));
     this.tasks.add(promise);
     promise.finally(() => this.tasks.delete(promise));
   }
@@ -562,17 +566,62 @@ export class TelegramController {
         replyTo: run.message.messageId,
         chatType: run.message.chatType,
         isCurrent: () => this.context.isCurrent(run.message),
+        rateLimits: this.rateLimits,
         logger: this.logger,
       }) : null;
+      const activeInfo = this.modelManager?.getActive?.();
       if (run.explicit) {
-        this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, chatType: run.message.chatType, isOwner: Boolean(run.isOwner), isAdmin: Boolean(run.isAdmin) }, 'Explicit run started');
+        this.logger.info?.({
+          chatId: run.message.chatId,
+          messageId: run.message.messageId,
+          userId: run.message.userId,
+          chatType: run.message.chatType,
+          isOwner: Boolean(run.isOwner),
+          isAdmin: Boolean(run.isAdmin),
+          ...(activeInfo ? { model: `${activeInfo.model.provider}/${activeInfo.model.id}`, thinkingLevel: activeInfo.thinkingLevel } : {}),
+        }, 'Explicit run started');
       }
       const startedAt = Date.now();
       stream?.start();
-      const output = await this.agent.run(stream ? { ...run, onProgress: (ev) => stream.onProgress(ev) } : run);
+      const agentRun = stream ? { ...run, onProgress: (ev) => stream.onProgress(ev) } : run;
+      const output = await this.agent.run(agentRun);
+      const meta = agentRun.meta || run.meta || null;
+      const filesSent = agentRun.filesSent || meta?.filesSent || 0;
       if (stream) {
-        const published = await stream.finalize(output && this.context.isCurrent(run.message) ? output : '');
-        this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, ms: Date.now() - startedAt, outputLen: output?.length || 0, published }, 'Explicit run finished');
+        let finalText = output && this.context.isCurrent(run.message) ? output : '';
+        if (!finalText && this.context.isCurrent(run.message) && meta && !meta.explicitSilent && filesSent === 0) {
+          this.logger.warn?.({
+            chatId: run.message.chatId,
+            messageId: run.message.messageId,
+            ms: Date.now() - startedAt,
+            stopReason: meta.stopReason,
+            model: `${meta.provider}/${meta.model}`,
+            thinkingLevel: meta.thinkingLevel,
+            turns: meta.turns,
+            toolCalls: meta.toolCalls,
+            contentTypes: meta.contentTypes,
+          }, 'Explicit run produced empty text without SILENT or files');
+          finalText = meta.stopReason === 'length'
+            ? 'Ой, я слишком долго думала и не уложилась в лимит ответа — спроси ещё раз или чуть короче :)'
+            : 'Модель вернула пустой ответ — попробуй переспросить :(';
+        }
+        const published = await stream.finalize(finalText);
+        this.logger.info?.({
+          chatId: run.message.chatId,
+          messageId: run.message.messageId,
+          ms: Date.now() - startedAt,
+          outputLen: finalText.length,
+          filesSent,
+          published,
+          ...(meta ? {
+            model: `${meta.provider}/${meta.model}`,
+            thinkingLevel: meta.thinkingLevel,
+            stopReason: meta.stopReason,
+            turns: meta.turns,
+            toolCalls: meta.toolCalls,
+            ...(meta.usage ? { usage: meta.usage } : {}),
+          } : {}),
+        }, 'Explicit run finished');
       } else {
         // Automatic moderation only speaks through fixed templates, except for a
         // brief clapback after a confirmed personal mother-insult mute.
@@ -581,11 +630,28 @@ export class TelegramController {
           await sendText(this.bot.api, run.message.chatId, output.slice(0, 300), { threadId: run.message.threadId, replyTo: run.message.messageId });
         }
       }
-    } catch {
+    } catch (error) {
       await stream?.abort();
-      this.logger.error({ chatId: run.message.chatId, messageId: run.message.messageId }, 'Agent request failed; credentials and payload omitted');
+      const errMsg = redactSecrets(error?.description || error?.message || String(error)).slice(0, 300);
+      this.logger.error({
+        chatId: run.message.chatId,
+        messageId: run.message.messageId,
+        err: errMsg,
+        ...(error?.stopReason ? { stopReason: error.stopReason } : {}),
+      }, 'Agent request failed; credentials and payload omitted');
       if (!run.explicit || run.decision.urgent) await this.moderation.ping(run, 'review');
-      if (run.explicit) await sendText(this.bot.api, run.message.chatId, 'Модель сейчас недоступна или превышен лимит. Попробуйте позже.', { threadId: run.message.threadId });
+      if (run.explicit) {
+        await sendText(this.bot.api, run.message.chatId, 'Модель сейчас недоступна или превышен лимит. Попробуйте позже.', {
+          threadId: run.message.threadId,
+          replyTo: run.message.messageId,
+        }).catch((sendErr) => {
+          this.logger.warn({
+            chatId: run.message.chatId,
+            messageId: run.message.messageId,
+            err: redactSecrets(sendErr?.description || sendErr?.message || String(sendErr)).slice(0, 200),
+          }, 'Failed to deliver error notice to Telegram');
+        });
+      }
     } finally {
       stream?.stop();
       if (this.activeReviews.get(messageKey) === run) this.activeReviews.delete(messageKey);
@@ -785,5 +851,8 @@ export class TelegramController {
     this.queue.clear();
     this.running = this.queue.runningCount();
     await Promise.allSettled([...this.tasks]);
+    if (typeof this.agent?.close === 'function') {
+      await this.agent.close().catch(() => {});
+    }
   }
 }

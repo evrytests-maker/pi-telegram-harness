@@ -74,16 +74,40 @@ export function formatDurationRu(seconds) {
   return parts.join(' ') || `${seconds} сек`;
 }
 
-export async function sendText(api, chatId, text, { threadId = 0, replyTo, ...options } = {}) {
+export function extractRetryAfterSec(err) {
+  const param = Number(err?.parameters?.retry_after ?? err?.error?.parameters?.retry_after);
+  if (Number.isFinite(param) && param > 0) return param;
+  const msg = String(err?.description || err?.message || '');
+  const match = /retry after (\d+(?:\.\d+)?)/i.exec(msg);
+  if (match) {
+    const sec = Number(match[1]);
+    if (Number.isFinite(sec) && sec > 0) return sec;
+  }
+  return 0;
+}
+
+export async function sendText(api, chatId, text, { threadId = 0, replyTo, maxRetryAfterSec = 35, ...options } = {}) {
   const input = String(text).slice(0, 12000);
   const sent = [];
   for (let offset = 0; offset < input.length; offset += 3500) {
-    sent.push(await api.sendMessage(chatId, input.slice(offset, offset + 3500), {
+    const chunk = input.slice(offset, offset + 3500);
+    const params = {
       ...(threadId ? { message_thread_id: threadId } : {}),
       ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
       link_preview_options: { is_disabled: true },
       ...options,
-    }));
+    };
+    try {
+      sent.push(await api.sendMessage(chatId, chunk, params));
+    } catch (err) {
+      const retrySec = extractRetryAfterSec(err);
+      if (retrySec > 0 && retrySec <= maxRetryAfterSec) {
+        await new Promise((r) => setTimeout(r, Math.ceil((retrySec + 0.5) * 1000)));
+        sent.push(await api.sendMessage(chatId, chunk, params));
+      } else {
+        throw err;
+      }
+    }
   }
   return sent;
 }

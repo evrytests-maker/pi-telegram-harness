@@ -113,10 +113,19 @@
   },
   "ls": {
     "label": "List a sandbox directory",
-    "description": "Standard Pi ls: list a directory only inside the temporary sandbox session, including dotfiles. The workspace is deleted when the run finishes.",
+    "description": "Standard Pi ls: list a directory only inside the temporary sandbox session, including dotfiles. Files persist across messages in the same chat until the sandbox session expires from inactivity or is reset.",
     "parameters": {
       "path": "Optional directory inside the sandbox; defaults to the temporary session root.",
       "limit": "Optional maximum number of entries."
+    }
+  },
+  "send_file": {
+    "label": "Send a sandbox file to Telegram",
+    "description": "Available only for explicit requests from a configured bot owner when the sandbox is enabled. Reads a regular file from the current chat's sandbox workspace and sends it to the current Telegram chat/topic as a document. Files stay in the sandbox workspace across messages until idle expiration or session reset.",
+    "parameters": {
+      "path": "Relative path to an existing regular file inside the sandbox workspace (e.g. report.pdf or out/chart.png).",
+      "caption": "Optional short caption sent with the file (up to 1024 characters).",
+      "filename": "Optional display filename for Telegram (defaults to the file's basename)."
     }
   },
   "admin_database": {

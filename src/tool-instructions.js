@@ -19,6 +19,7 @@ const definitions = {
   grep: ['pattern', 'path', 'glob', 'ignoreCase', 'literal', 'context', 'limit'],
   find: ['pattern', 'path', 'limit'],
   ls: ['path', 'limit'],
+  send_file: ['path', 'caption', 'filename'],
   admin_database: ['action', 'noteId', 'text'],
 };
 const schema = z.strictObject(Object.fromEntries(Object.entries(definitions).map(([name, parameters]) => [name,

@@ -69,6 +69,9 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     assert.equal(requests.length, 3);
     assert(requests[2].tools.some((t) => t.function.name === 'admin_database'));
     for (const name of ['read', 'write', 'edit', 'bash']) assert(requests[2].tools.some((t) => t.function.name === name));
+    // Sandbox session stays alive across turns until explicit reset/shutdown.
+    assert.equal(closed, 0);
+    await agent.close();
     assert.equal(closed, 1);
 
     // 3-tier RBAC: user (L1) gets web/context only; admin (L2) gets moderation but no DB/sandbox; owner (L3) gets everything.
@@ -236,5 +239,90 @@ test('HarnessAgent emits thinking once per assistant turn, tool args, tool_end, 
     assert.equal(agent.getSessionStats(-1, 0).maxContextTokens, 9000);
     assert.equal(agent.resetSession(-1, 0), true);
     assert.equal(agent.getSessionStats(-1, 0).turns, 0);
+  } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+});
+
+test('owner send_file delivers sandbox files to Telegram and sandbox session persists across turns until reset', async () => {
+  let reqCount = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    reqCount++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: 'send-file-test', object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    if (reqCount === 1) {
+      send({
+        role: 'assistant',
+        tool_calls: [{
+          index: 0,
+          id: 'call_send',
+          type: 'function',
+          function: { name: 'send_file', arguments: '{"path":"out/report.txt","caption":"Вот отчёт :)"}' },
+        }],
+      });
+      send({}, 'tool_calls');
+    } else {
+      send({ role: 'assistant', content: 'Отправила файл :)' });
+      send({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '10', OWNER_IDS: '20', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test', SANDBOX_ENABLED: 'true',
+    });
+    const context = new ChatContext();
+    const createCalls = [];
+    const closedIds = [];
+    const sentDocs = [];
+    const worker = {
+      createPiSession: async (allowed, sessionId) => {
+        createCalls.push(sessionId || null);
+        return { id: sessionId || 'sess-1', tools: allowed, reused: Boolean(sessionId) };
+      },
+      executePiTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+      readPiFile: async (id, path) => {
+        assert.equal(id, 'sess-1');
+        assert.equal(path, 'out/report.txt');
+        return { filename: 'report.txt', size: 11, contentBase64: Buffer.from('hello world').toString('base64') };
+      },
+      closePiSession: async (id) => { closedIds.push(id); return { closed: true }; },
+    };
+    const api = {
+      sendDocument: async (chatId, inputFile, opts) => {
+        sentDocs.push({ chatId, inputFile, opts });
+        return { message_id: 777 };
+      },
+    };
+    const agent = new HarnessAgent({ config, context, worker, database: {}, moderation: {}, api });
+
+    const msg1 = { chatId: -1, userId: 20, messageId: 100, threadId: 3, text: 'тали отправь report.txt', timestamp: Date.now(), revision: 1 };
+    context.add(msg1);
+    const run1 = { message: msg1, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true };
+    const out1 = await agent.run(run1);
+    assert.equal(out1, 'Отправила файл :)');
+    assert.equal(run1.filesSent, 1);
+    assert.equal(sentDocs.length, 1);
+    assert.equal(sentDocs[0].chatId, -1);
+    assert.equal(sentDocs[0].inputFile.filename, 'report.txt');
+    assert.equal(sentDocs[0].opts.caption, 'Вот отчёт :)');
+    assert.equal(sentDocs[0].opts.message_thread_id, 3);
+    assert.equal(closedIds.length, 0);
+
+    // Second turn in the same chat+thread reuses the same sandbox session ID!
+    const msg2 = { chatId: -1, userId: 20, messageId: 101, threadId: 3, text: 'тали проверь ещё раз', timestamp: Date.now(), revision: 2 };
+    context.add(msg2);
+    await agent.run({ message: msg2, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true });
+    assert.deepEqual(createCalls, [null, 'sess-1']);
+
+    // Resetting session closes the persistent sandbox session.
+    agent.resetSession(-1, 3);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(closedIds, ['sess-1']);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });

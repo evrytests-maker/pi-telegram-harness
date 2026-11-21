@@ -1,3 +1,5 @@
+import { basename } from 'node:path';
+import { InputFile } from 'grammy';
 import { Agent } from '@earendil-works/pi-agent-core';
 import { get_encoding } from 'tiktoken';
 import { createModels, createProvider, getSupportedThinkingLevels, normalizeContext } from '@earendil-works/pi-ai';
@@ -13,13 +15,18 @@ import { searchDuckDuckGo, readWebsite } from './web.js';
 import { allowedPiTools, createPiTools } from './pi-tools.js';
 import { createAdminDatabaseTool } from './database-tool.js';
 import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
-import { formatDateRu } from './util.js';
-import { toolStatusLabel } from './stream.js';
+import { extractRetryAfterSec, formatDateRu } from './util.js';
+import { redactSecrets, toolStatusLabel } from './stream.js';
 import { ChatSessionManager, estimateTokens } from './chat-session.js';
 
 const string = (maxLength = 500) => ({ type: 'string', maxLength });
 const number = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const category = { type: 'string', enum: Object.keys(REASONS) };
+
+function sanitizeTelegramFilename(name, fallback = 'file') {
+  const base = basename(String(name || '').replace(/\\/g, '/')).replace(/[\r\n\0/\\]+/g, '_').trim();
+  return (base && base !== '.' && base !== '..' ? base : fallback).slice(0, 128);
+}
 
 export function createModelRuntime(config) {
   const identity = { userAgent: { custom: 'pi-telegram-harness/1.0' }, attribution: { name: 'pi-telegram-harness', url: 'https://pi.dev' } };
@@ -79,9 +86,10 @@ function extractReadablePromptSnippet(msg) {
 }
 
 export class HarnessAgent {
-  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager, chatSessions }) {
-    Object.assign(this, { config, prompt, context, moderation, worker, database, modelManager });
+  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager, chatSessions, api, logger }) {
+    Object.assign(this, { config, prompt, context, moderation, worker, database, modelManager, api, logger });
     this.runtime = runtime || (modelManager ? null : createModelRuntime(config));
+    this.piSessions = new Map();
     this.chatSessions = chatSessions || new ChatSessionManager({
       config,
       getSettings: () => this.modelManager?.getSessionSettings?.(),
@@ -112,7 +120,26 @@ export class HarnessAgent {
   }
 
   resetSession(chatId, threadId = 0) {
+    this.closePiSession(chatId, threadId).catch(() => {});
     return this.chatSessions.resetSession(chatId, threadId);
+  }
+
+  async closePiSession(chatId, threadId = 0) {
+    const chatKey = `${chatId}:${threadId || 0}`;
+    const id = this.piSessions.get(chatKey);
+    if (!id) return;
+    this.piSessions.delete(chatKey);
+    if (typeof this.worker?.closePiSession === 'function') {
+      await this.worker.closePiSession(id).catch(() => {});
+    }
+  }
+
+  async close() {
+    const ids = [...this.piSessions.values()];
+    this.piSessions.clear();
+    if (typeof this.worker?.closePiSession === 'function') {
+      await Promise.allSettled(ids.map((id) => this.worker.closePiSession(id)));
+    }
   }
 
   async _summarizeSession({ existingSummary, messages, model, maxTokens = 400, signal }) {
@@ -221,8 +248,64 @@ export class HarnessAgent {
     }
     const encoder = get_encoding('cl100k_base');
     // Sandbox workspace task tools (bash/files) are restricted strictly to explicit owner requests.
-    const pi = await createPiTools({ worker: this.worker, instructions: toolInstructions, allowed: (run.explicit && isOwner) ? allowedPiTools(c) : [] });
-    if (pi) tools.push(...pi.tools);
+    // Sessions persist across turns in the same chat until idle timeout or explicit reset.
+    const chatKey = `${run.message.chatId}:${run.message.threadId || 0}`;
+    const allowedPi = (run.explicit && isOwner) ? allowedPiTools(c) : [];
+    const cachedPiSessionId = allowedPi.length ? this.piSessions.get(chatKey) : undefined;
+    const pi = await createPiTools({
+      worker: this.worker,
+      instructions: toolInstructions,
+      allowed: allowedPi,
+      sessionId: cachedPiSessionId,
+    });
+    if (pi) {
+      this.piSessions.set(chatKey, pi.sessionId);
+      while (this.piSessions.size > 32) this.piSessions.delete(this.piSessions.keys().next().value);
+      tools.push(...pi.tools);
+      if (this.api && typeof this.api.sendDocument === 'function' && typeof this.worker?.readPiFile === 'function') {
+        tools.push(tool('send_file', {
+          path: string(500),
+          caption: string(1024),
+          filename: string(128),
+        }, ['path'], async ({ path: filePath, caption, filename }, signal) => {
+          const file = await pi.readFile(filePath, signal);
+          const buffer = Buffer.from(file.contentBase64, 'base64');
+          const safeName = sanitizeTelegramFilename(filename || file.filename, file.filename || 'file');
+          const params = {
+            ...(run.message.threadId ? { message_thread_id: run.message.threadId } : {}),
+            ...(run.message.messageId ? { reply_parameters: { message_id: run.message.messageId, allow_sending_without_reply: true } } : {}),
+            ...(caption ? { caption: String(caption).slice(0, 1024) } : {}),
+          };
+          let sentMsg;
+          try {
+            sentMsg = await this.api.sendDocument(run.message.chatId, new InputFile(buffer, safeName), params);
+          } catch (err) {
+            const retrySec = extractRetryAfterSec(err);
+            if (retrySec > 0 && retrySec <= 35) {
+              this.logger?.warn?.({ chatId: run.message.chatId, retryAfter: retrySec, method: 'sendDocument' }, 'sendDocument rate-limited; retrying');
+              await new Promise((r) => setTimeout(r, Math.ceil((retrySec + 0.5) * 1000)));
+              sentMsg = await this.api.sendDocument(run.message.chatId, new InputFile(buffer, safeName), params);
+            } else {
+              throw err;
+            }
+          }
+          run.filesSent = (run.filesSent || 0) + 1;
+          this.logger?.info?.({
+            chatId: run.message.chatId,
+            messageId: run.message.messageId,
+            filename: safeName,
+            size: file.size,
+            sentMessageId: sentMsg?.message_id ?? null,
+          }, 'Sandbox file sent to Telegram');
+          return {
+            sent: true,
+            filename: safeName,
+            size: file.size,
+            messageId: sentMsg?.message_id ?? null,
+          };
+        }));
+      }
+    }
 
     const nowMs = Date.now();
     const buildPayload = (rows) => JSON.stringify({
@@ -315,18 +398,41 @@ export class HarnessAgent {
       });
       let streamText = '';
       let thinkingEmitted = false;
-      const emitProgress = (payload) => { try { run.onProgress(payload); } catch {} };
-      const unsubscribe = typeof run.onProgress === 'function' ? agent.subscribe((event) => {
+      let hadThinking = false;
+      const toolStartedAt = new Map();
+      const emitProgress = typeof run.onProgress === 'function'
+        ? (payload) => { try { run.onProgress(payload); } catch {} }
+        : null;
+      const unsubscribe = (emitProgress || this.logger) ? agent.subscribe((event) => {
         if (event.type === 'tool_execution_start') {
           streamText = '';
-          emitProgress({
+          const key = event.toolCallId || event.toolName;
+          toolStartedAt.set(key, Date.now());
+          const label = toolStatusLabel(event.toolName, event.args);
+          this.logger?.info?.({
+            chatId: run.message.chatId,
+            messageId: run.message.messageId,
+            tool: event.toolName,
+            label,
+          }, 'Tool execution started');
+          emitProgress?.({
             type: 'tool',
             toolName: event.toolName,
             args: event.args,
-            label: toolStatusLabel(event.toolName, event.args),
+            label,
           });
         } else if (event.type === 'tool_execution_end') {
-          emitProgress({
+          const key = event.toolCallId || event.toolName;
+          const ms = toolStartedAt.has(key) ? Date.now() - toolStartedAt.get(key) : undefined;
+          toolStartedAt.delete(key);
+          this.logger?.info?.({
+            chatId: run.message.chatId,
+            messageId: run.message.messageId,
+            tool: event.toolName,
+            isError: Boolean(event.isError),
+            ms,
+          }, 'Tool execution finished');
+          emitProgress?.({
             type: 'tool_end',
             toolName: event.toolName,
             isError: Boolean(event.isError),
@@ -337,14 +443,15 @@ export class HarnessAgent {
         } else if (event.type === 'message_update') {
           const ame = event.assistantMessageEvent;
           if (ame?.type === 'thinking_start' || ame?.type === 'thinking_delta') {
+            hadThinking = true;
             if (!thinkingEmitted) {
               thinkingEmitted = true;
-              emitProgress({ type: 'thinking' });
+              emitProgress?.({ type: 'thinking' });
             }
           } else if (ame?.type === 'text_delta') {
             streamText += ame.delta;
             const trimmed = streamText.trimStart();
-            if (trimmed && !'SILENT'.startsWith(trimmed)) emitProgress({ type: 'text', text: trimmed });
+            if (trimmed && !'SILENT'.startsWith(trimmed)) emitProgress?.({ type: 'text', text: trimmed });
           }
         }
       }) : null;
@@ -354,9 +461,28 @@ export class HarnessAgent {
         unsubscribe?.();
       }
       const last = agent.state.messages.findLast((m) => m.role === 'assistant');
-      if (last?.stopReason === 'error' || last?.stopReason === 'aborted') throw new Error('Model request failed or timed out');
-      const text = last?.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || '';
+      const blocks = Array.isArray(last?.content) ? last.content : [];
+      const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || '';
       const reply = text === 'SILENT' ? '' : text;
+      run.meta = {
+        provider: model.provider,
+        model: model.id,
+        thinkingLevel,
+        stopReason: last?.stopReason || 'none',
+        turns,
+        toolCalls: calls,
+        hadThinking: hadThinking || blocks.some((b) => b.type === 'thinking'),
+        explicitSilent: text === 'SILENT',
+        filesSent: run.filesSent || 0,
+        contentTypes: [...new Set(blocks.map((b) => b.type))],
+        ...(last?.usage ? { usage: { input: last.usage.input, output: last.usage.output, total: last.usage.totalTokens } } : {}),
+      };
+      if (last?.stopReason === 'error' || last?.stopReason === 'aborted') {
+        const reason = redactSecrets(last.errorMessage || (last.stopReason === 'aborted' ? 'Model request timed out or aborted' : 'Model request failed')).slice(0, 300);
+        const err = new Error(`Model ${last.stopReason}: ${reason}`);
+        err.stopReason = last.stopReason;
+        throw err;
+      }
       if (run.explicit && reply) {
         await this.chatSessions.recordTurn({
           chatId: run.message.chatId,
@@ -374,7 +500,6 @@ export class HarnessAgent {
       return reply;
     } finally {
       clearTimeout(timer); encoder.free();
-      if (pi) await pi.close().catch(() => {});
     }
   }
 }

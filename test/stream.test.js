@@ -163,11 +163,42 @@ test('formatToolStatus formats concrete, secret-safe Russian labels for all tool
   assert.equal(formatToolStatus('ls', { path: 'src/' }), 'смотрю папку: src/');
 });
 
-test('TelegramLiveStream uses default thinkingDelayMs=350 and animIntervalMs=1200', () => {
+test('TelegramLiveStream uses rate-limit-friendly defaults in groups and draft animation in private chats', () => {
   const { api } = mockApi();
-  const stream = new TelegramLiveStream({ api, chatId: 1 });
-  assert.equal(stream.thinkingDelayMs, 350);
-  assert.equal(stream.animIntervalMs, 1200);
+  const groupStream = new TelegramLiveStream({ api, chatId: -1001, chatType: 'supergroup' });
+  assert.equal(groupStream.thinkingDelayMs, 400);
+  assert.equal(groupStream.editIntervalMs, 2500);
+  assert.equal(groupStream.animIntervalMs, 0);
+  assert.equal(groupStream.animEnabled, false);
+
+  const privateStream = new TelegramLiveStream({ api, chatId: 777, chatType: 'private' });
+  assert.equal(privateStream.useDraft, true);
+  assert.equal(privateStream.draftIntervalMs, 350);
+  assert.equal(privateStream.animIntervalMs, 1200);
+  assert.equal(privateStream.animEnabled, true);
+});
+
+test('group stream with default static status sends thinking once without dot-cycling spam', async () => {
+  const { api, calls } = mockApi();
+  const stream = new TelegramLiveStream({
+    api, chatId: -1001, replyTo: 88, chatType: 'supergroup',
+    editIntervalMs: 0, typingIntervalMs: 60000, thinkingDelayMs: 15,
+  });
+  stream.start();
+  await new Promise((r) => setTimeout(r, 80));
+  const sentBeforeFinal = calls.filter((c) => c.m === 'sendMessage');
+  const editsBeforeFinal = calls.filter((c) => c.m === 'editMessageText');
+  assert.equal(sentBeforeFinal.length, 1);
+  assert.equal(sentBeforeFinal[0].text, '> думаю...');
+  assert.equal(editsBeforeFinal.length, 0);
+  await stream.finalize('Готовый ответ!');
+  assert.equal(calls.filter((c) => c.m === 'editMessageText').at(-1).text, 'Готовый ответ!');
+});
+
+test('formatToolStatus supports send_file', () => {
+  assert.equal(formatToolStatus('send_file', { path: 'out/result.pdf' }), 'отправляю файл: out/result.pdf');
+  assert.equal(formatToolStatus('send_file', { path: 'out/a.bin', filename: 'report.pdf' }), 'отправляю файл: report.pdf');
+  assert.equal(formatToolStatus('send_file', {}), 'отправляю файл...');
 });
 
 test('private chat uses native sendChatAction typing + Bot API sendMessageDraft streaming and finalizes via sendMessage', async () => {

@@ -1,8 +1,9 @@
 import { chmod, chown, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { runPiTool } from './pi-tool-process.js';
 import { killJobProcesses } from './job-processes.js';
+import { inside, secureReadFile } from './safe-files.js';
 
 export const PI_TOOL_NAMES = Object.freeze(['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls']);
 const FIRST_SESSION_UID = 20000;
@@ -107,6 +108,21 @@ export class PiSession {
     }
   }
 
+  async readFile(path) {
+    if (this.closed) throw new Error('Pi session is closed');
+    if (this.active) throw new Error('Pi session is busy');
+    if (typeof path !== 'string' || !path.trim()) throw new Error('Invalid sandbox file path');
+    this.lastUsed = Date.now();
+    const target = inside(this.root, path);
+    const data = await secureReadFile(this.root, path, this.maxFileBytes);
+    this.lastUsed = Date.now();
+    return {
+      filename: basename(target) || 'file',
+      size: data.length,
+      contentBase64: data.toString('base64'),
+    };
+  }
+
   close() {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
@@ -160,17 +176,30 @@ export class PiSessionManager {
     throw new Error('No unique Pi session UID is available');
   }
 
-  async create(allowed) {
+  async create(allowed, sessionId) {
     await this.prune();
-    if (this.sessions.size >= this.maxSessions) throw new Error('Pi session limit reached');
     if (!Array.isArray(allowed)) throw new Error('Invalid Pi tool allowlist');
     const selected = [...new Set(allowed)].filter((name) => this.serverAllowed.has(name));
+    if (typeof sessionId === 'string' && sessionId) {
+      const existing = this.sessions.get(sessionId);
+      if (existing && !existing.closed && !existing.tainted && selected.every((name) => existing.allowed.has(name))) {
+        existing.lastUsed = Date.now();
+        return { id: existing.id, tools: [...existing.allowed], reused: true };
+      }
+    }
+    if (this.sessions.size >= this.maxSessions) {
+      const oldestIdle = [...this.sessions.values()]
+        .filter((s) => !s.active)
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0];
+      if (oldestIdle) await this.close(oldestIdle.id);
+    }
+    if (this.sessions.size >= this.maxSessions) throw new Error('Pi session limit reached');
     const shared = this.options.allowSharedUidForTests === true;
     const uid = shared ? process.getuid() : this.allocateUid();
     const gid = shared ? process.getgid() : uid;
     const session = await PiSession.create({ ...this.options, allowed: selected, uid, gid });
     this.sessions.set(session.id, session);
-    return { id: session.id, tools: [...session.allowed] };
+    return { id: session.id, tools: [...session.allowed], reused: false };
   }
 
   get(id) {

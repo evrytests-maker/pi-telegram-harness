@@ -13,10 +13,10 @@ const ocrLangPath = process.env.OCR_LANG_PATH || '/opt/tessdata';
 const maxBytes = Number(process.env.OCR_MAX_BYTES || 6000000);
 const ocrTimeout = Number(process.env.OCR_TIMEOUT_MS || 25000);
 const sandboxTimeout = Number(process.env.SANDBOX_TIMEOUT_MS || 8000);
-const piMaxFileBytes = Number(process.env.PI_MAX_FILE_BYTES || 1048576);
+const piMaxFileBytes = Number(process.env.PI_MAX_FILE_BYTES || 4194304);
 const configuredTools = (process.env.PI_WORKER_TOOLS || PI_TOOL_NAMES.join(',')).split(',').map((name) => name.trim()).filter(Boolean);
 if (![maxBytes, ocrTimeout, sandboxTimeout, piMaxFileBytes].every((value) => Number.isSafeInteger(value) && value > 0)
-  || maxBytes > 15000000 || ocrTimeout > 60000 || sandboxTimeout > 15000 || piMaxFileBytes > 4194304) {
+  || maxBytes > 15000000 || ocrTimeout > 60000 || sandboxTimeout > 15000 || piMaxFileBytes > 10485760) {
   throw new Error('Invalid worker byte/time limits');
 }
 if (!configuredTools.length || new Set(configuredTools).size !== configuredTools.length
@@ -24,7 +24,7 @@ if (!configuredTools.length || new Set(configuredTools).size !== configuredTools
 const piSessions = new PiSessionManager({
   serverAllowed: configuredTools,
   maxSessions: Number(process.env.PI_SESSION_MAX || 4),
-  idleMs: Number(process.env.PI_SESSION_IDLE_MS || 120000),
+  idleMs: Number(process.env.PI_SESSION_IDLE_MS || 1800000),
   maxFileBytes: piMaxFileBytes,
   defaultTimeoutMs: sandboxTimeout,
   maxTimeoutMs: Math.max(1000, Math.min(sandboxTimeout, 15000)),
@@ -85,7 +85,7 @@ const server = createServer(async (req, res) => {
   if (req.url === '/health' && req.method === 'GET') return reply(200, { ok: true });
   const authorization = Buffer.from(req.headers.authorization || '');
   if (authorization.length !== expected.length || !timingSafeEqual(authorization, expected)) return reply(401, { error: 'Unauthorized' });
-  if (req.method !== 'POST' || !['/ocr', '/pi/session', '/pi/tool', '/pi/close'].includes(req.url)) return reply(404, { error: 'Not found' });
+  if (req.method !== 'POST' || !['/ocr', '/pi/session', '/pi/tool', '/pi/read-file', '/pi/close'].includes(req.url)) return reply(404, { error: 'Not found' });
   if (busy) return reply(429, { error: 'Worker busy' });
   busy = true;
   const controller = new AbortController();
@@ -98,9 +98,13 @@ const server = createServer(async (req, res) => {
   try {
     if (req.url === '/ocr') return reply(200, await recognize(await body(req, maxBytes, controller.signal), controller.signal));
     const request = JSON.parse((await body(req, piMaxFileBytes * 2 + 50000, controller.signal)).toString('utf8'));
-    if (req.url === '/pi/session') return reply(200, await piSessions.create(request.allowed));
+    if (req.url === '/pi/session') return reply(200, await piSessions.create(request.allowed, request.sessionId));
     if (typeof request.id !== 'string') throw new Error('Invalid Pi session ID');
     if (req.url === '/pi/close') return reply(200, { closed: await piSessions.close(request.id) });
+    if (req.url === '/pi/read-file') {
+      if (typeof request.path !== 'string') throw new Error('Invalid Pi file path');
+      return reply(200, await piSessions.get(request.id).readFile(request.path));
+    }
     if (typeof request.name !== 'string') throw new Error('Invalid Pi tool name');
     reply(200, await piSessions.get(request.id).execute(request.name, request.args, controller.signal));
   } catch {

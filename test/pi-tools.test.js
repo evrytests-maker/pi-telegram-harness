@@ -218,6 +218,39 @@ test('child group guard accepts only empty/expected groups and rejects inherited
   assert.throws(() => assertOnlyExpectedGroups(Number.NaN, []), /unexpected supplementary groups/);
 });
 
+test('PiSession readFile reads binary files safely, rejects escapes/symlinks, and manager reuses sessions across turns', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-readfile-test-'));
+  const manager = new PiSessionManager({ root, serverAllowed: PI_TOOL_NAMES, maxSessions: 1, allowSharedUidForTests: true });
+  try {
+    const first = await manager.create(PI_TOOL_NAMES);
+    assert.equal(first.reused, false);
+    const session = manager.get(first.id);
+    await session.execute('bash', { command: 'printf "\\x89PNG\\r\\n\\x1a\\nhello" > image.png', timeout: 2 });
+
+    // Reusing the same session ID keeps files intact across turns.
+    const reused = await manager.create(PI_TOOL_NAMES, first.id);
+    assert.equal(reused.id, first.id);
+    assert.equal(reused.reused, true);
+
+    const file = await session.readFile('image.png');
+    assert.equal(file.filename, 'image.png');
+    assert.equal(file.size, 13);
+    assert.deepEqual(Buffer.from(file.contentBase64, 'base64'), Buffer.from('\x89PNG\r\n\x1a\nhello', 'binary'));
+
+    await assert.rejects(session.readFile('../outside.txt'), /escapes sandbox/);
+    await symlink('/etc/passwd', join(session.root, 'sym'));
+    await assert.rejects(session.readFile('sym'), /Symbolic links/);
+
+    // Creating a new session when maxSessions=1 evicts the oldest idle session cleanly.
+    const second = await manager.create(PI_TOOL_NAMES);
+    assert.notEqual(second.id, first.id);
+    assert.equal(existsSync(session.root), false);
+  } finally {
+    await manager.closeAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('both roles receive identical isolated task tools and adapter always closes remote session', async () => {
   const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '1', ALLOWED_CHAT_IDS: '-1', LLM_API_KEY: 'test', WORKER_TOKEN: 'x'.repeat(64) });
   assert.deepEqual(allowedPiTools(config, false), PI_TOOL_NAMES);

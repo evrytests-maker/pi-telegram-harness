@@ -41,8 +41,8 @@ services:
       SANDBOX_TIMEOUT_MS: ${SANDBOX_TIMEOUT_MS:-8000}
       PI_WORKER_TOOLS: ${PI_WORKER_TOOLS:-read,write,edit,bash,grep,find,ls}
       PI_SESSION_MAX: ${PI_SESSION_MAX:-4}
-      PI_SESSION_IDLE_MS: ${PI_SESSION_IDLE_MS:-120000}
-      PI_MAX_FILE_BYTES: ${PI_MAX_FILE_BYTES:-1048576}
+      PI_SESSION_IDLE_MS: ${PI_SESSION_IDLE_MS:-1800000}
+      PI_MAX_FILE_BYTES: ${PI_MAX_FILE_BYTES:-4194304}
     restart: unless-stopped
     init: true
     read_only: true
@@ -51,7 +51,7 @@ services:
     security_opt: [no-new-privileges:true]
     tmpfs:
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
-      - /workspace:size=32m,mode=1777,noexec,nosuid,nodev
+      - /workspace:size=64m,mode=1777,noexec,nosuid,nodev
     networks: [worker]
     mem_limit: 768m
     cpus: 1

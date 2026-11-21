@@ -15,9 +15,11 @@ export function allowedPiTools(config) {
   return config.SANDBOX_ENABLED ? [...(config.PI_WORKER_TOOLS || PI_TOOL_NAMES)] : [];
 }
 
-export async function createPiTools({ worker, instructions, allowed }) {
+export async function createPiTools({ worker, instructions, allowed, sessionId }) {
   if (!allowed?.length) return null;
-  const session = await worker.createPiSession(allowed);
+  const session = sessionId
+    ? await worker.createPiSession(allowed, sessionId)
+    : await worker.createPiSession(allowed);
   if (!session || typeof session.id !== 'string' || !Array.isArray(session.tools)
     || session.tools.some((name) => !allowed.includes(name) || !Object.hasOwn(factories, name))) {
     if (session?.id) await worker.closePiSession(session.id).catch(() => {});
@@ -37,7 +39,15 @@ export async function createPiTools({ worker, instructions, allowed }) {
     };
   });
   return {
+    sessionId: session.id,
+    reused: Boolean(session.reused),
     tools,
+    readFile: async (path, signal) => {
+      if (typeof worker.readPiFile !== 'function') {
+        throw new Error('Worker does not support reading sandbox files');
+      }
+      return worker.readPiFile(session.id, path, signal);
+    },
     close: async () => {
       if (closed) return;
       closed = true;

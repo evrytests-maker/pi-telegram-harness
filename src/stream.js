@@ -1,4 +1,4 @@
-import { formatDurationRu, sendText } from './util.js';
+import { extractRetryAfterSec, formatDurationRu, sendText } from './util.js';
 
 export const TOOL_LABELS = {
   read_context: 'читаю контекст чата...',
@@ -16,6 +16,7 @@ export const TOOL_LABELS = {
   grep: 'ищу по файлам...',
   find: 'ищу файлы...',
   ls: 'смотрю папку...',
+  send_file: 'отправляю файл...',
 };
 
 const MODERATION_ACTION_LABELS = {
@@ -169,6 +170,10 @@ export function formatToolStatus(name, args) {
       const p = cleanField(args.path, 45);
       return p ? `смотрю папку: ${p}` : fallback;
     }
+    case 'send_file': {
+      const p = cleanField(args.filename ?? args.path, 50);
+      return p ? `отправляю файл: ${p}` : fallback;
+    }
     default:
       return fallback;
   }
@@ -178,23 +183,11 @@ export function toolStatusLabel(name, args) {
   return formatToolStatus(name, args);
 }
 
-function extractRetryAfterSec(err) {
-  const param = Number(err?.parameters?.retry_after ?? err?.error?.parameters?.retry_after);
-  if (Number.isFinite(param) && param > 0) return param;
-  const msg = String(err?.description || err?.message || '');
-  const match = /retry after (\d+(?:\.\d+)?)/i.exec(msg);
-  if (match) {
-    const sec = Number(match[1]);
-    if (Number.isFinite(sec) && sec > 0) return sec;
-  }
-  return 0;
-}
-
 /**
  * Streams live thinking/tool status and generated text to Telegram, plus keeps
  * the native "typing" chat action alive while the agent is working.
  * Uses Bot API `sendMessageDraft` in private chats and falls back to
- * throttled `sendMessage` + `editMessageText` in groups/supergroups.
+ * rate-limit-friendly `sendMessage` + `editMessageText` in groups/supergroups.
  */
 export class TelegramLiveStream {
   constructor({
@@ -204,20 +197,26 @@ export class TelegramLiveStream {
     replyTo,
     chatType = 'group',
     isCurrent = () => true,
-    draftIntervalMs = 250,
-    editIntervalMs = 700,
-    typingIntervalMs = 4000,
-    thinkingDelayMs = 350,
-    animIntervalMs = 1200,
+    draftIntervalMs = 350,
+    editIntervalMs = 2500,
+    typingIntervalMs = 4500,
+    thinkingDelayMs = 400,
+    animIntervalMs,
+    rateLimits = null,
     logger = null,
   }) {
+    const useDraft = chatType === 'private' && typeof api?.sendMessageDraft === 'function';
+    const resolvedAnimIntervalMs = animIntervalMs !== undefined
+      ? animIntervalMs
+      : (useDraft ? 1200 : 0);
     Object.assign(this, {
       api, chatId, threadId, replyTo, chatType, isCurrent,
       draftIntervalMs, editIntervalMs, typingIntervalMs,
-      thinkingDelayMs, animIntervalMs, logger,
+      thinkingDelayMs, animIntervalMs: resolvedAnimIntervalMs, rateLimits, logger,
     });
-    this.useDraft = chatType === 'private' && typeof api?.sendMessageDraft === 'function';
+    this.useDraft = useDraft;
     this.useGroupEdit = !this.useDraft && typeof api?.editMessageText === 'function';
+    this.animEnabled = Number.isFinite(this.animIntervalMs) && this.animIntervalMs > 0;
     this.draftId = Math.floor(Math.random() * 0x7ffffffe) + 1;
     this.steps = [];
     this.shownTool = false;
@@ -238,6 +237,11 @@ export class TelegramLiveStream {
     this.retryUntil = 0;
   }
 
+  _getRetryUntil() {
+    const shared = this.rateLimits?.get?.(this.chatId) || 0;
+    return Math.max(this.retryUntil, shared);
+  }
+
   _threadOpts() {
     return this.threadId ? { message_thread_id: this.threadId } : {};
   }
@@ -249,7 +253,7 @@ export class TelegramLiveStream {
   _startAnimTimer() {
     if (this.stopped || !this.isCurrent() || this.animTimer) return;
     if (!this.useDraft && !this.useGroupEdit) return;
-    if (!Number.isFinite(this.animIntervalMs) || this.animIntervalMs <= 0) return;
+    if (!this.animEnabled) return;
     this.animTimer = setInterval(() => {
       if (this.stopped || !this.isCurrent() || this.latestText) {
         this._stopAnimTimer();
@@ -396,13 +400,18 @@ export class TelegramLiveStream {
         }
       }
       if (!hasRunning) {
-        const phrase = SYNTHESIS_PHRASES[Math.floor(this.animFrame / 3) % SYNTHESIS_PHRASES.length];
-        const dots = '.'.repeat((this.animFrame % 3) + 1);
-        lines.push(`> ${phrase}${dots}`);
+        if (!this.animEnabled) {
+          lines.push(`> ${SYNTHESIS_PHRASES[0]}...`);
+        } else {
+          const phrase = SYNTHESIS_PHRASES[Math.floor(this.animFrame / 3) % SYNTHESIS_PHRASES.length];
+          const dots = '.'.repeat((this.animFrame % 3) + 1);
+          lines.push(`> ${phrase}${dots}`);
+        }
       }
       return lines.join('\n');
     }
     if (this.thinkingActive) {
+      if (!this.animEnabled) return `> ${THINKING_PHRASES[0]}...`;
       const phrase = THINKING_PHRASES[Math.floor(this.animFrame / 3) % THINKING_PHRASES.length];
       const dots = '.'.repeat((this.animFrame % 3) + 1);
       return `> ${phrase}${dots}`;
@@ -420,7 +429,7 @@ export class TelegramLiveStream {
     }
     const now = Date.now();
     const interval = this.useDraft ? this.draftIntervalMs : this.editIntervalMs;
-    const rateBackoff = Math.max(0, this.retryUntil - now);
+    const rateBackoff = Math.max(0, this._getRetryUntil() - now);
 
     if (this.flushTimer) {
       if (!immediate || rateBackoff > 0) return;
@@ -447,7 +456,7 @@ export class TelegramLiveStream {
 
   _runFlush() {
     if (this.stopped || !this.isCurrent()) return;
-    if (Date.now() < this.retryUntil) {
+    if (Date.now() < this._getRetryUntil()) {
       this._scheduleFlush(false);
       return;
     }
@@ -469,14 +478,21 @@ export class TelegramLiveStream {
   _recordRateLimit(err, method) {
     const retrySec = extractRetryAfterSec(err);
     if (retrySec <= 0) return false;
-    this.retryUntil = Math.max(this.retryUntil, Date.now() + retrySec * 1000);
+    const until = Math.max(this._getRetryUntil(), Date.now() + Math.ceil((retrySec + 0.5) * 1000));
+    this.retryUntil = until;
+    this.rateLimits?.set?.(this.chatId, until);
+    this.pendingFlush = true;
+    this.pendingImmediate = false;
     this.logger?.warn?.({ chatId: this.chatId, retryAfter: retrySec, method }, 'Telegram preview rate-limited; backing off');
     return true;
   }
 
   async _doSendPreview(text) {
     if (this.stopped || !this.isCurrent()) return;
-    if (Date.now() < this.retryUntil) return;
+    if (Date.now() < this._getRetryUntil()) {
+      this.pendingFlush = true;
+      return;
+    }
     if (this.useDraft) {
       const slice = text.slice(0, 4096);
       if (slice === this.lastSentText) return;
@@ -565,7 +581,20 @@ export class TelegramLiveStream {
             link_preview_options: { is_disabled: true },
           });
         } catch (err) {
-          if (!/message is not modified/i.test(String(err?.description || err?.message || ''))) {
+          const retrySec = extractRetryAfterSec(err);
+          if (retrySec > 0 && retrySec <= 35) {
+            this.logger?.warn?.({ chatId: this.chatId, retryAfter: retrySec, method: 'finalize.editMessageText' }, 'Final edit rate-limited; retrying');
+            await new Promise((r) => setTimeout(r, Math.ceil((retrySec + 0.5) * 1000)));
+            try {
+              await this.api.editMessageText(this.chatId, this.previewMessageId, chunks[0], {
+                link_preview_options: { is_disabled: true },
+              });
+            } catch (err2) {
+              if (!/message is not modified/i.test(String(err2?.description || err2?.message || ''))) {
+                editedOk = false;
+              }
+            }
+          } else if (!/message is not modified/i.test(String(err?.description || err?.message || ''))) {
             editedOk = false;
           }
         }
