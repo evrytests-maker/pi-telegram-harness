@@ -4,8 +4,11 @@ import { TelegramController, parseDirectStaffOrder } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
 
 function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {} } = {}) {
-  const sent = []; const runs = []; const alerts = []; const mutes = []; const linkChecks = []; const handlers = [];
-  const bot = { botInfo: { id: 99, username: 'test_bot' }, api: { sendMessage: async (...args) => { sent.push(args); } },
+  const sent = []; const reactions = []; const runs = []; const alerts = []; const mutes = []; const linkChecks = []; const handlers = [];
+  const bot = { botInfo: { id: 99, username: 'test_bot' }, api: {
+    sendMessage: async (...args) => { sent.push(args); },
+    setMessageReaction: async (...args) => { reactions.push(args); },
+  },
     on: (filter, handler) => handlers.push({ filter, handler }) };
   const config = { allowedChats: new Set([-1]), adminIds: new Set([1]), OCR_ENABLED: false,
     MAX_CONCURRENT_RUNS: busy ? 0 : 2, EXPLICIT_COOLDOWN_MS: 1000,
@@ -35,7 +38,7 @@ function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false
     await handlers.find((h) => Array.isArray(h.filter)).handler({ message });
     await Promise.allSettled([...controller.tasks]);
   };
-  return { controller, sent, runs, alerts, mutes, linkChecks, update };
+  return { controller, sent, reactions, runs, alerts, mutes, linkChecks, update };
 }
 
 test('no invocation on ordinary text, while explicit request gets a reply', async () => {
@@ -192,4 +195,32 @@ test('parseDirectStaffOrder parses Russian natural-language mute/warn/unmute ord
 
   // Ambiguous phrasing returns null so LLM handles it via staff_moderate
   assert.equal(parseDirectStaffOrder('Тали, замуть его до следующей пятницы', { targetId: 50, now }), null);
+});
+
+test('adds kiss emoji reaction (😘) once when bot triggers on a message', async () => {
+  const f = fixture();
+  await f.update('ordinary message', { message_id: 20 });
+  assert.equal(f.reactions.length, 0);
+
+  await f.update('тали привет', { message_id: 21 });
+  assert.equal(f.reactions.length, 1);
+  assert.deepEqual(f.reactions[0], [-1, 21, [{ type: 'emoji', emoji: '😘' }]]);
+
+  const deferred = fixture({
+    decision: (m) => ({ shouldInvoke: m.text === 'TRIGGER', urgent: false }),
+    settings: { TRIGGER_CONTEXT_AFTER: 2, TRIGGER_CONTEXT_WAIT_MS: 1000 },
+  });
+  await deferred.update('TRIGGER', { message_id: 30 });
+  assert.equal(deferred.reactions.length, 1);
+  assert.deepEqual(deferred.reactions[0], [-1, 30, [{ type: 'emoji', emoji: '😘' }]]);
+  await deferred.update('after 1', { message_id: 31 });
+  await deferred.update('after 2', { message_id: 32 });
+  assert.equal(deferred.runs.length, 1);
+  assert.equal(deferred.reactions.length, 1);
+
+  const detAction = { action: 'mute', seconds: 600, reason: 'repeat_spam', chatId: -1, userId: 5, evidenceMessageIds: [40] };
+  const det = fixture({ decision: { shouldInvoke: false, urgent: false, deterministicAction: detAction } });
+  await det.update('spam', { message_id: 40 });
+  assert.equal(det.reactions.length, 1);
+  assert.deepEqual(det.reactions[0], [-1, 40, [{ type: 'emoji', emoji: '😘' }]]);
 });

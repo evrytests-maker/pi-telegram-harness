@@ -185,6 +185,13 @@ export class TelegramController {
     promise.finally(() => this.tasks.delete(promise));
   }
 
+  reactTriggered(message) {
+    if (!message || typeof this.bot?.api?.setMessageReaction !== 'function') return;
+    const key = `react:${message.chatId}:${message.messageId}`;
+    if (!this.cooldown.take(key, 600000)) return;
+    this.bot.api.setMessageReaction(message.chatId, message.messageId, [{ type: 'emoji', emoji: '😘' }]).catch(() => {});
+  }
+
   flushTriggerContext(key) {
     const pending = this.pendingContext.get(key);
     if (!pending) return;
@@ -347,6 +354,7 @@ export class TelegramController {
           : (message.mentionedUserIds.length === 1 ? message.mentionedUserIds[0] : null);
         const directOrder = parseDirectStaffOrder(message.text, { targetId: directTarget });
         if (directOrder && typeof this.moderation?.staffModerate === 'function') {
+          this.reactTriggered(message);
           this.launch(async () => {
             try {
               const runObj = { message, explicit: true, isAdmin: true, isOwner: message.isOwner,
@@ -421,6 +429,7 @@ export class TelegramController {
     const c = this.config;
     if (!this.context.isCurrent(run.message)) return;
     if (run.decision.deterministicAction) {
+      this.reactTriggered(run.message);
       try {
         if (c.ALGORITHMIC_MUTE_ENABLED) await this.moderation.deterministicMute(run, run.decision.deterministicAction);
       } catch {
@@ -434,10 +443,12 @@ export class TelegramController {
     }
     if (!run.explicit && !run.decision.shouldInvoke) return;
     if (!run.explicit && !run.decision.urgent && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
+      this.reactTriggered(run.message);
       this.scheduleTriggerContext(run);
       return;
     }
     if (run.explicit && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, c.EXPLICIT_COOLDOWN_MS)) return;
+    this.reactTriggered(run.message);
     const key = `${run.message.chatId}:${run.message.threadId}:${run.message.userId}`;
     if (this.active.has(key) || this.running >= c.MAX_CONCURRENT_RUNS) {
       if (this.active.has(key) && run.decision.shouldInvoke
