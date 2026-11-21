@@ -13,7 +13,7 @@ test('tool descriptions and parameter help are editable and reloaded, but schema
     const save = () => writeFileSync(join(directory, 'tools.json'), JSON.stringify(data));
     save();
     const config = { INSTRUCTIONS_DIR: directory };
-    assert.equal(Object.keys(loadToolInstructions(config)).length, 14);
+    assert.equal(Object.keys(loadToolInstructions(config)).length, 15);
     data.ping_admin.label = 'Новое название';
     data.ping_admin.description = 'EDITED_TOOL_PROMPT';
     data.ping_admin.parameters.category = 'EDITED_ARGUMENT_PROMPT';

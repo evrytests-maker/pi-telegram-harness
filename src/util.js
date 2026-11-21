@@ -5,10 +5,73 @@ export function escapeHtml(text) {
 export function duration(value, { permanent = false, maximum = 31536000 } = {}) {
   if (permanent && value === 'permanent') return null;
   const match = /^(\d+)(s|m|h|d)$/.exec(value || '');
-  if (!match) throw new Error('Длительность: 5m, 2h, 3d или permanent (если доступно).');
+  if (!match) throw new Error('Длительность: 5m, 2h, 3d, «до ДД.ММ.ГГГГ [ЧЧ:ММ]» или permanent (если доступно).');
   const seconds = Number(match[1]) * ({ s: 1, m: 60, h: 3600, d: 86400 }[match[2]]);
   if (!Number.isSafeInteger(seconds) || seconds < 30 || seconds > maximum) throw new Error('Длительность вне допустимых границ (от 30 секунд).');
   return seconds;
+}
+
+export function parseUntilDate(value, { now = Date.now(), minimum = 60, maximum = 31536000, tzOffsetMinutes = 180 } = {}) {
+  const raw = String(value ?? '').trim();
+  if (!raw) throw new Error('Укажите дату окончания (например, 25.11.2026 18:00 или ISO-8601).');
+  let targetMs = NaN;
+  const ru = /^(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?(?:[ T](\d{1,2}):(\d{2}))?$/.exec(raw);
+  if (ru) {
+    const day = Number(ru[1]);
+    const month = Number(ru[2]);
+    const nowLocal = new Date(now + tzOffsetMinutes * 60000);
+    let year = ru[3] ? Number(ru[3].length === 2 ? `20${ru[3]}` : ru[3]) : nowLocal.getUTCFullYear();
+    const hour = ru[4] !== undefined ? Number(ru[4]) : 0;
+    const minute = ru[5] !== undefined ? Number(ru[5]) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
+      throw new Error('Некорректная дата или время.');
+    }
+    const build = (y) => {
+      const check = new Date(Date.UTC(y, month - 1, day, hour, minute, 0));
+      if (check.getUTCFullYear() !== y || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+        throw new Error('Некорректная календарная дата.');
+      }
+      return check.getTime() - tzOffsetMinutes * 60000;
+    };
+    targetMs = build(year);
+    if (!ru[3] && targetMs <= now) targetMs = build(year + 1);
+  } else {
+    const isoNoTz = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(raw);
+    if (isoNoTz) {
+      const [, y, mo, d, h = '0', mi = '0', s = '0'] = isoNoTz;
+      const check = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)));
+      if (check.getUTCFullYear() !== Number(y) || check.getUTCMonth() !== Number(mo) - 1 || check.getUTCDate() !== Number(d)) {
+        throw new Error('Некорректная календарная дата.');
+      }
+      targetMs = check.getTime() - tzOffsetMinutes * 60000;
+    } else {
+      targetMs = Date.parse(raw);
+    }
+  }
+  if (!Number.isFinite(targetMs)) throw new Error('Не удалось распознать дату. Используйте ДД.ММ.ГГГГ [ЧЧ:ММ] или ISO-8601.');
+  const seconds = Math.round((targetMs - now) / 1000);
+  if (seconds < minimum) throw new Error(`Указанная дата уже прошла или ближе ${minimum} секунд.`);
+  if (seconds > maximum) throw new Error('Срок не может превышать 365 дней.');
+  return { seconds, untilMs: targetMs };
+}
+
+export function formatDateRu(ms, tzOffsetMinutes = 180) {
+  if (!Number.isFinite(ms)) return '—';
+  const d = new Date(ms + tzOffsetMinutes * 60000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getUTCDate())}.${pad(d.getUTCMonth() + 1)}.${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} МСК`;
+}
+
+export function formatDurationRu(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'бессрочно';
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  const parts = [];
+  if (days) parts.push(`${days} дн`);
+  if (hours) parts.push(`${hours} ч`);
+  if (mins && !days) parts.push(`${mins} мин`);
+  return parts.join(' ') || `${seconds} сек`;
 }
 
 export async function sendText(api, chatId, text, { threadId = 0, replyTo, ...options } = {}) {

@@ -45,6 +45,17 @@
       "seconds": "Optional duration in seconds, up to 365 days. Required for a mute and at least 60 seconds; also at least 60 for a temporary ban. Omit for a permanent warning or ban. A warning has a minimum of 30 seconds."
     }
   },
+  "staff_moderate": {
+    "label": "Direct staff moderation",
+    "description": "Available ONLY on explicit requests from a configured admin (ADMIN_IDS) or owner (OWNER_IDS). Directly executes a moderation action (mute, warn, ban, unmute, unban, clearwarns) against a non-staff chat member when an admin or owner instructs Tali in natural language (e.g. 'mute him for 2 hours' or 'mute him until Nov 25'). Never use on requests from ordinary users. Protected admins, owners, and bots cannot be targeted.",
+    "parameters": {
+      "action": "Action to perform immediately: mute, warn, ban, unmute, unban, or clearwarns.",
+      "userId": "Numeric Telegram user ID of the target from replyToUserId, mentionedUserIds, or chat context.",
+      "seconds": "Optional duration in seconds (60..31536000 for mute/ban; 30..31536000 for warn). Use when given a relative duration like '2 hours' or '3 days'.",
+      "untilIso": "Optional ISO-8601 end date/time (e.g. '2026-11-25T18:00:00+03:00' or '2026-11-25') when given a target date/time like 'until Nov 25'. Computed from trustedServerMetadata.currentTimeIso / moscowTime.",
+      "reason": "Brief reason for the sanction or warning."
+    }
+  },
   "read": {
     "label": "Read a sandbox file",
     "description": "Standard Pi read: read a text file only from the current isolated session's temporary workspace. Use offset and limit for large files. Bot files, .env, instructions, and the database outside this workspace are unavailable.",

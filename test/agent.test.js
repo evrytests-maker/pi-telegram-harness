@@ -90,8 +90,10 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     const adminTools = requests[reqBefore + 1].tools.map((t) => t.function.name);
     const ownerTools = requests[reqBefore + 2].tools.map((t) => t.function.name);
     assert.deepEqual(userTools.sort(), ['read_context', 'read_web', 'web_search']);
-    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation'));
+    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation') && adminTools.includes('staff_moderate'));
     assert(!adminTools.includes('admin_database') && !adminTools.includes('bash'));
-    assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin'));
+    assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin') && ownerTools.includes('staff_moderate'));
+    const adminPayload = JSON.stringify(requests[reqBefore + 1].messages);
+    assert(adminPayload.includes('currentTimeIso') && adminPayload.includes('moscowTime') && adminPayload.includes('requesterRole'));
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });

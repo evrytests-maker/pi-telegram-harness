@@ -140,15 +140,22 @@ test('confirmed phishing produces an unsafe-link mute, while ordinary links are 
   assert.equal(clean.runs.length, 0); assert.equal(clean.sent.length, 0);
 });
 
-test('3-tier command access restricts /db and notes to OWNER_IDS while admins keep /status', async () => {
-  const f = fixture({ settings: { adminIds: new Set([10, 20]), ownerIds: new Set([20, 30]) } });
-  // Level 1 ordinary user rejected from /status and /db
-  await f.update('/status', { from: { id: 5 }, message_id: 11 });
+test('3-tier command access restricts /db and notes to OWNER_IDS while /status works for all roles', async () => {
+  const f = fixture({ settings: { adminIds: new Set([10, 11, 12, 20]), ownerIds: new Set([20, 30]) } });
+  // Level 1 ordinary user gets their own /status card, but cannot view others or run /marks or /db
+  await f.update('/status', { from: { id: 5, first_name: 'Oleg', username: 'oleg' }, message_id: 11 });
+  assert(f.sent.at(-1)[1].includes('Уровень 1 — Обычный участник'));
+  assert(f.sent.at(-1)[1].includes('Активные варны: 0 / 3'));
+  await f.update('/status 10', { from: { id: 6 }, message_id: 111 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
-  // Level 2 admin (id=10) blocked from /db on
-  await f.update('/db on', { from: { id: 10 }, message_id: 12 });
+  await f.update('/marks', { from: { id: 7 }, message_id: 112 });
+  assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
+  // Level 2 admin (id=10/11/12) can view target /status, but is blocked from /db on and /notes
+  await f.update('/status', { from: { id: 10 }, message_id: 113, reply_to_message: { from: { id: 5, first_name: 'Oleg', username: 'oleg' } } });
+  assert(f.sent.at(-1)[1].includes('ID: 5'));
+  await f.update('/db on', { from: { id: 11 }, message_id: 12 });
   assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
-  await f.update('/notes', { from: { id: 10 }, message_id: 13 });
+  await f.update('/notes', { from: { id: 12 }, message_id: 13 });
   assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
   // Level 3 owner (id=30, not in adminIds) gets both isAdmin=true and isOwner=true
   await f.update('/ai hi', { from: { id: 30 }, message_id: 14 });

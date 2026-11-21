@@ -2,17 +2,29 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-// No message log, arbitrary SQL, or implicit activation. Model CRUD requires explicit admin authorization.
+// Structured SQLite storage for user profiles, warnings, sanctions, and owner-controlled notes.
 export class AdminDatabase {
-  constructor(path, adminIds) {
+  constructor(path, ownerIds, staffIds = ownerIds) {
     this.path = path;
-    this.adminIds = adminIds;
+    this.adminIds = ownerIds;
+    this.ownerIds = ownerIds;
+    this.staffIds = new Set([...ownerIds, ...staffIds]);
     this.db = null;
     if (existsSync(path)) this.open();
   }
 
   authorize(actorId) {
-    if (!this.adminIds.has(actorId)) throw new Error('Только владелец (OWNER_IDS) может управлять SQL.');
+    if (!this.ownerIds.has(actorId)) throw new Error('Только владелец (OWNER_IDS) может управлять SQL.');
+  }
+
+  authorizeStaff(actorId) {
+    if (!this.staffIds.has(actorId) && !this.ownerIds.has(actorId)) {
+      throw new Error('Нужны права администратора (ADMIN_IDS) или владельца (OWNER_IDS).');
+    }
+  }
+
+  ensureOpen() {
+    if (!this.db) this.open();
   }
 
   open() {
@@ -24,8 +36,149 @@ export class AdminDatabase {
         text TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
         actor_id INTEGER NOT NULL, reason TEXT NOT NULL, expires_at INTEGER, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS users (
+        chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        username TEXT, display_name TEXT,
+        first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        total_warns INTEGER NOT NULL DEFAULT 0,
+        total_mutes INTEGER NOT NULL DEFAULT 0,
+        total_bans INTEGER NOT NULL DEFAULT 0,
+        muted_until INTEGER,
+        PRIMARY KEY (chat_id, user_id)
+      );
+      CREATE TABLE IF NOT EXISTS sanctions (
+        id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        actor_id INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+        seconds INTEGER, until_ms INTEGER, created_at INTEGER NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS notes_chat ON notes(chat_id);
-      CREATE INDEX IF NOT EXISTS warnings_chat_user ON warnings(chat_id,user_id);`);
+      CREATE INDEX IF NOT EXISTS warnings_chat_user ON warnings(chat_id,user_id);
+      CREATE INDEX IF NOT EXISTS users_chat_username ON users(chat_id, username);
+      CREATE INDEX IF NOT EXISTS sanctions_chat_user ON sanctions(chat_id, user_id, created_at);`);
+  }
+
+  recordUserActivity(chatId, { userId, username = null, name = null, timestamp = Date.now(), isEdit = false } = {}) {
+    if (!Number.isSafeInteger(chatId) || !Number.isSafeInteger(userId) || userId <= 0) return;
+    this.ensureOpen();
+    const cleanUser = username ? String(username).replace(/^@/, '').slice(0, 32).toLowerCase() : null;
+    const cleanName = name ? String(name).trim().slice(0, 100) : null;
+    const ts = Number.isFinite(timestamp) ? Math.floor(timestamp) : Date.now();
+    const inc = isEdit ? 0 : 1;
+    this.db.prepare(`
+      INSERT INTO users(chat_id, user_id, username, display_name, first_seen, last_seen, message_count)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(chat_id, user_id) DO UPDATE SET
+        username = COALESCE(excluded.username, users.username),
+        display_name = COALESCE(excluded.display_name, users.display_name),
+        first_seen = MIN(users.first_seen, excluded.first_seen),
+        last_seen = MAX(users.last_seen, excluded.last_seen),
+        message_count = users.message_count + ?
+    `).run(chatId, userId, cleanUser, cleanName, ts, ts, inc, inc);
+  }
+
+  findUserByUsername(chatId, username) {
+    if (!this.db || !username) return null;
+    const clean = String(username).replace(/^@/, '').trim().toLowerCase();
+    if (!clean) return null;
+    const row = this.db.prepare('SELECT user_id FROM users WHERE chat_id=? AND username=? ORDER BY last_seen DESC LIMIT 1').get(chatId, clean);
+    return row ? Number(row.user_id) : null;
+  }
+
+  countTrackedUsers(chatId) {
+    if (!this.db) return 0;
+    return Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE chat_id=?').get(chatId)?.cnt || 0);
+  }
+
+  addSanctionWarning(chatId, userId, actorId, reason, expiresAt, now = Date.now()) {
+    this.authorizeStaff(actorId);
+    this.ensureOpen();
+    const cleanReason = String(reason || 'Предупреждение').slice(0, 500);
+    const id = Number(this.db.prepare('INSERT INTO warnings(chat_id,user_id,actor_id,reason,expires_at,created_at) VALUES (?,?,?,?,?,?)')
+      .run(chatId, userId, actorId, cleanReason, expiresAt ?? null, now).lastInsertRowid);
+    this.db.prepare('INSERT INTO sanctions(chat_id,user_id,actor_id,action,reason,seconds,until_ms,created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(chatId, userId, actorId, 'warn', cleanReason, expiresAt ? Math.max(0, Math.round((expiresAt - now) / 1000)) : null, expiresAt ?? null, now);
+    this.db.prepare(`
+      INSERT INTO users(chat_id, user_id, first_seen, last_seen, message_count, total_warns)
+      VALUES (?, ?, ?, ?, 0, 1)
+      ON CONFLICT(chat_id, user_id) DO UPDATE SET total_warns = users.total_warns + 1
+    `).run(chatId, userId, now, now);
+    const active = this.activeWarnings(chatId, userId, now);
+    const totalWarns = Number(this.db.prepare('SELECT total_warns FROM users WHERE chat_id=? AND user_id=?').get(chatId, userId)?.total_warns || active.length);
+    return { id, activeCount: active.length, totalWarns };
+  }
+
+  activeWarnings(chatId, userId, now = Date.now()) {
+    if (!this.db) return [];
+    return this.db.prepare('SELECT id,actor_id,reason,expires_at,created_at FROM warnings WHERE chat_id=? AND user_id=? AND (expires_at IS NULL OR expires_at>?) ORDER BY id DESC')
+      .all(chatId, userId, now);
+  }
+
+  removeWarning(chatId, userId, warningId, actorId) {
+    this.authorizeStaff(actorId);
+    if (!this.db) return 0;
+    if (!Number.isSafeInteger(warningId) || warningId <= 0) throw new Error('Неверный ID варна.');
+    const sql = userId
+      ? this.db.prepare('DELETE FROM warnings WHERE chat_id=? AND user_id=? AND id=?').run(chatId, userId, warningId)
+      : this.db.prepare('DELETE FROM warnings WHERE chat_id=? AND id=?').run(chatId, warningId);
+    return Number(sql.changes);
+  }
+
+  clearUserWarnings(chatId, userId, actorId) {
+    this.authorizeStaff(actorId);
+    if (!this.db) return 0;
+    return Number(this.db.prepare('DELETE FROM warnings WHERE chat_id=? AND user_id=?').run(chatId, userId).changes);
+  }
+
+  recordSanction(chatId, userId, actorId, action, reason, seconds = null, untilMs = null, now = Date.now()) {
+    if (!Number.isSafeInteger(chatId) || !Number.isSafeInteger(userId) || userId <= 0) return;
+    this.ensureOpen();
+    const cleanReason = String(reason || action).slice(0, 500);
+    this.db.prepare('INSERT INTO sanctions(chat_id,user_id,actor_id,action,reason,seconds,until_ms,created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(chatId, userId, actorId || 0, action, cleanReason, seconds ?? null, untilMs ?? null, now);
+    const isMute = action === 'mute' || action === 'auto_mute';
+    const isBan = action === 'ban';
+    const clearsMute = action === 'unmute' || action === 'unban';
+    this.db.prepare(`
+      INSERT INTO users(chat_id, user_id, first_seen, last_seen, message_count, total_mutes, total_bans, muted_until)
+      VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+      ON CONFLICT(chat_id, user_id) DO UPDATE SET
+        total_mutes = users.total_mutes + ?,
+        total_bans = users.total_bans + ?,
+        muted_until = CASE
+          WHEN ? THEN NULL
+          WHEN ? THEN COALESCE(?, users.muted_until)
+          ELSE users.muted_until
+        END
+    `).run(chatId, userId, now, now, isMute ? 1 : 0, isBan ? 1 : 0, isMute ? untilMs : null,
+      isMute ? 1 : 0, isBan ? 1 : 0, clearsMute ? 1 : 0, isMute ? 1 : 0, untilMs ?? null);
+  }
+
+  recentSanctions(chatId, userId, limit = 5) {
+    if (!this.db) return [];
+    return this.db.prepare('SELECT id,actor_id,action,reason,seconds,until_ms,created_at FROM sanctions WHERE chat_id=? AND user_id=? ORDER BY id DESC LIMIT ?')
+      .all(chatId, userId, limit);
+  }
+
+  getUserProfile(chatId, userId, now = Date.now()) {
+    const row = this.db?.prepare('SELECT * FROM users WHERE chat_id=? AND user_id=?').get(chatId, userId);
+    const activeWarnings = this.activeWarnings(chatId, userId, now);
+    const recentSanctions = this.recentSanctions(chatId, userId, 5);
+    const mutedUntil = row?.muted_until && Number(row.muted_until) > now ? Number(row.muted_until) : null;
+    return {
+      userId,
+      username: row?.username || null,
+      displayName: row?.display_name || null,
+      firstSeen: row ? Number(row.first_seen) : null,
+      lastSeen: row ? Number(row.last_seen) : null,
+      messageCount: row ? Number(row.message_count) : 0,
+      totalWarns: row ? Number(row.total_warns) : activeWarnings.length,
+      totalMutes: row ? Number(row.total_mutes) : 0,
+      totalBans: row ? Number(row.total_bans) : 0,
+      mutedUntil,
+      activeWarnings,
+      recentSanctions,
+    };
   }
 
   enabled(chatId) {

@@ -11,6 +11,7 @@ const definitions = {
   ping_admin: ['category'],
   emergency_mute: ['category'],
   request_moderation: ['action', 'userId', 'category', 'seconds'],
+  staff_moderate: ['action', 'userId', 'seconds', 'untilIso', 'reason'],
   read: ['path', 'offset', 'limit'],
   write: ['path', 'content'],
   edit: ['path', 'edits'],

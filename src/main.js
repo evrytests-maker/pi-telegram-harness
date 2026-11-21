@@ -17,7 +17,7 @@ const logger = pino({ level: config.LOG_LEVEL, redact: ['token', 'apiKey', 'auth
 const prompt = buildPrompt(config);
 loadToolInstructions(config);
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN, { client: { timeoutSeconds: 35 } });
-const database = new AdminDatabase(config.DATABASE_PATH, config.ownerIds);
+const database = new AdminDatabase(config.DATABASE_PATH, config.ownerIds, config.staffIds);
 const context = new ChatContext({ maxChats: config.MAX_TRACKED_CHATS, maxMessages: config.MAX_MESSAGES_PER_CHAT,
   maxTotalMessages: config.MAX_TOTAL_CONTEXT_MESSAGES, retentionMs: config.CONTEXT_RETENTION_MS });
 const detector = new SituationDetector({ threshold: config.TRIGGER_THRESHOLD, cooldownMs: config.TRIGGER_COOLDOWN_MS,

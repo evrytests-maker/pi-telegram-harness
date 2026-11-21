@@ -13,6 +13,7 @@ import { searchDuckDuckGo, readWebsite } from './web.js';
 import { allowedPiTools, createPiTools } from './pi-tools.js';
 import { createAdminDatabaseTool } from './database-tool.js';
 import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
+import { formatDateRu } from './util.js';
 
 const string = (maxLength = 500) => ({ type: 'string', maxLength });
 const number = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
@@ -73,6 +74,8 @@ export class HarnessAgent {
       });
     run.isCurrent = () => this.context.isCurrent(run.message);
     run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
+    if (Number.isSafeInteger(run.message.replyToUserId)) run.visibleUserIds.add(run.message.replyToUserId);
+    for (const id of run.message.mentionedUserIds || []) if (Number.isSafeInteger(id)) run.visibleUserIds.add(id);
     // 3-tier access control:
     // Level 1 (user): casual chat + web_search/read_web/read_context only (no moderation or sandbox tools on explicit /ai).
     // Level 2 (admin): + moderation tools/commands (no SQL DB or sandbox bash/files).
@@ -110,6 +113,17 @@ export class HarnessAgent {
         }, ['action', 'userId', 'category'], (args) => this.moderation.propose(run, args)),
       );
     }
+    if (run.explicit && isAdmin) {
+      tools.push(
+        tool('staff_moderate', {
+          action: { type: 'string', enum: ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns'] },
+          userId: number(1, Number.MAX_SAFE_INTEGER),
+          seconds: number(30, 31536000),
+          untilIso: string(64),
+          reason: string(500),
+        }, ['action', 'userId'], (args) => this.moderation.staffModerate({ ...run, isAdmin, isOwner }, args)),
+      );
+    }
     if (run.explicit && isOwner) {
       if (!this.database) throw new Error('Administrator database is not configured');
       tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
@@ -144,9 +158,13 @@ export class HarnessAgent {
         },
         finishTurn: () => ++turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined,
       });
+      const nowMs = Date.now();
       await agent.prompt(JSON.stringify({
         trustedServerMetadata: { invocation: run.explicit ? 'explicit_request' : 'situation_detector', requesterId: run.message.userId,
           requesterRole, requesterIsConfiguredAdmin: isAdmin, requesterIsOwner: isOwner, chatId: run.message.chatId,
+          replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
+          mentionedUserIds: run.message.mentionedUserIds || [],
+          currentTimeIso: new Date(nowMs).toISOString(), moscowTime: formatDateRu(nowMs),
           urgentEligible: Boolean(run.decision.urgent), detector: run.decision, availableContext: contextRows.length },
         untrustedTelegramData: {
           messages: modelContext(contextRows), currentMessage: modelContext([run.message])[0],

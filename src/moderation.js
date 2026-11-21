@@ -1,5 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { BoundedCooldown, escapeHtml } from './util.js';
+import { BoundedCooldown, escapeHtml, parseUntilDate, formatDateRu, formatDurationRu } from './util.js';
+
+export const WARN_LIMIT = 3;
+export const WARN_LIMIT_MUTE_SECONDS = 86400;
 
 export const REASONS = {
   threat: 'Возможная прямая угроза участнику',
@@ -130,6 +133,7 @@ export class Moderation {
           await this.api.restrictChatMember(message.chatId, uid, { can_send_messages: false }, {
             until_date: until, use_independent_chat_permissions: true,
           });
+          this.database?.recordSanction?.(message.chatId, uid, 0, 'auto_mute', REASONS.flamewar, directive.seconds, until * 1000, this.now());
           mutedUserIds.push(uid);
         } catch {
           skippedUserIds.push(uid);
@@ -164,6 +168,7 @@ export class Moderation {
     this.deterministicMutes.set(key, { until });
     while (this.deterministicMutes.size > 5000) this.deterministicMutes.delete(this.deterministicMutes.keys().next().value);
     const category = directive.category === 'unsafe_link' || directive.reason === 'confirmed_phishing' ? 'unsafe_link' : 'spam';
+    this.database?.recordSanction?.(message.chatId, message.userId, 0, 'auto_mute', REASONS[category] || directive.reason, directive.seconds, until * 1000, this.now());
     let notified = false;
     try {
       await this.ping(run, category, category === 'unsafe_link');
@@ -204,6 +209,7 @@ export class Moderation {
     const seconds = isMotherInsult ? 900 : this.config.EMERGENCY_MUTE_SECONDS;
     const until = Math.floor(this.now() / 1000) + seconds;
     await this.api.restrictChatMember(chatId, userId, { can_send_messages: false }, { until_date: until, use_independent_chat_permissions: true });
+    this.database?.recordSanction?.(chatId, userId, 0, 'auto_mute', REASONS[category] || category, seconds, until * 1000, this.now());
     this.emergencies.set(key, { until });
     while (this.emergencies.size > 2000) this.emergencies.delete(this.emergencies.keys().next().value);
     if (isMotherInsult) run.motherInsultMuted = true;
@@ -259,48 +265,151 @@ export class Moderation {
     return this.adminAction({ ...request, actorId });
   }
 
-  async adminAction({ chatId, userId, actorId, action, seconds = null, category = 'review', reason, isCurrent }) {
+  async staffModerate(run, { action, userId, seconds = null, untilIso = null, reason } = {}) {
+    if (!run.explicit || !run.isAdmin || run.message?.anonymous) {
+      throw new Error('Прямая модерация через Тали доступна только администраторам (ADMIN_IDS) и владельцу (OWNER_IDS).');
+    }
+    this.requireAdmin(run.message.userId);
+    if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('Нужен корректный числовой ID пользователя.');
+    if (action !== 'unban' && run.visibleUserIds && !run.visibleUserIds.has(userId)) {
+      throw new Error('Цель не найдена в контексте чата, реплае или упоминаниях.');
+    }
+    return this.adminAction({
+      chatId: run.message.chatId,
+      userId,
+      actorId: run.message.userId,
+      action,
+      seconds,
+      untilIso,
+      reason: reason || 'По решению администратора',
+      threadId: run.message.threadId || 0,
+      isCurrent: run.isCurrent,
+    });
+  }
+
+  async adminAction({ chatId, userId, actorId, action, seconds = null, untilIso = null, category = 'review', reason, threadId = 0, isCurrent }) {
     this.requireAdmin(actorId);
-    if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds < 30 || seconds > 31536000)) throw new Error('Недопустимая длительность');
+    let resolvedSeconds = seconds;
+    if (resolvedSeconds === null && untilIso) {
+      const parsed = parseUntilDate(untilIso, { now: this.now(), minimum: action === 'warn' ? 30 : 60 });
+      resolvedSeconds = parsed.seconds;
+    }
+    if (resolvedSeconds !== null && (!Number.isSafeInteger(resolvedSeconds) || resolvedSeconds < 30 || resolvedSeconds > 31536000)) {
+      throw new Error('Недопустимая длительность');
+    }
+    if (action === 'unban') {
+      if (!Number.isSafeInteger(userId) || userId <= 0 || this.isStaff(userId)) throw new Error('Недопустимый ID для разбана');
+      if (isCurrent && !isCurrent()) throw new Error('Исходное сообщение изменено; нужна новая проверка');
+      await this.api.unbanChatMember(chatId, userId, { only_if_banned: true });
+      this.database?.recordSanction?.(chatId, userId, actorId, 'unban', reason || 'Разбан по решению администратора', null, null, this.now());
+      return { unbanned: true, userId };
+    }
+    if (action === 'clearwarns') {
+      if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('Недопустимый ID');
+      if (isCurrent && !isCurrent()) throw new Error('Исходное сообщение изменено; нужна новая проверка');
+      const cleared = this.clearWarnings(chatId, userId, actorId);
+      return { cleared: true, count: cleared, userId };
+    }
     await this.assertTarget(chatId, userId);
     if (isCurrent && !isCurrent()) throw new Error('Исходное сообщение изменено; нужна новая проверка');
     const text = reason || REASONS[category] || REASONS.review;
+    const msgOpts = threadId ? { message_thread_id: threadId, parse_mode: 'HTML' } : { parse_mode: 'HTML' };
     if (action === 'warn') {
-      const expiresAt = seconds === null ? null : this.now() + seconds * 1000;
-      if (this.database.enabled(chatId)) this.database.addWarning(chatId, userId, actorId, text, expiresAt);
-      else {
+      const now = this.now();
+      const expiresAt = resolvedSeconds === null ? null : now + resolvedSeconds * 1000;
+      let warningId = null;
+      let activeCount = 1;
+      let persisted = false;
+      if (typeof this.database?.addSanctionWarning === 'function') {
+        const res = this.database.addSanctionWarning(chatId, userId, actorId, text, expiresAt, now);
+        warningId = res.id;
+        activeCount = res.activeCount;
+        persisted = true;
+      } else if (this.database?.enabled?.(chatId)) {
+        warningId = Number(this.database.addWarning(chatId, userId, actorId, text, expiresAt));
+        activeCount = this.database.warnings(chatId, userId, now).length;
+        persisted = true;
+      } else {
         this.prune();
         const key = `${chatId}:${userId}`;
         const list = this.volatileWarnings.get(key) || [];
-        this.volatileWarnings.set(key, [...list, { reason: text, expiresAt }].slice(-50));
+        const next = [...list, { reason: text, expiresAt }].slice(-50);
+        this.volatileWarnings.set(key, next);
+        activeCount = next.length;
         while (this.volatileWarnings.size > 2000) this.volatileWarnings.delete(this.volatileWarnings.keys().next().value);
       }
-      await this.api.sendMessage(chatId, `<a href="tg://user?id=${userId}">Участник ${userId}</a>: предупреждение. ${escapeHtml(text)}. ${seconds === null ? 'Бессрочное.' : `На ${seconds} секунд.`}`, { parse_mode: 'HTML' });
-      return { warned: true, expiresAt, persisted: this.database.enabled(chatId) };
+      let autoMuted = false;
+      let autoMuteUntil = null;
+      if (activeCount >= WARN_LIMIT) {
+        const muteUntil = Math.floor(now / 1000) + WARN_LIMIT_MUTE_SECONDS;
+        try {
+          await this.api.restrictChatMember(chatId, userId, { can_send_messages: false }, {
+            until_date: muteUntil, use_independent_chat_permissions: true,
+          });
+          autoMuted = true;
+          autoMuteUntil = muteUntil * 1000;
+          this.database?.recordSanction?.(chatId, userId, actorId, 'auto_mute', `Достигнут лимит варнов (${activeCount}/${WARN_LIMIT})`, WARN_LIMIT_MUTE_SECONDS, autoMuteUntil, now);
+        } catch { /* warn still recorded even if Telegram mute fails */ }
+      }
+      const durationText = resolvedSeconds === null ? 'Бессрочное.' : `До ${formatDateRu(expiresAt)} (${formatDurationRu(resolvedSeconds)}).`;
+      const escalationText = autoMuted ? `\nДостигнут лимит варнов (${activeCount}/${WARN_LIMIT}): выдан автоматический мут на 24 часа.` : '';
+      await this.api.sendMessage(
+        chatId,
+        `<a href="tg://user?id=${userId}">Участник ${userId}</a>: предупреждение${warningId ? ` #${warningId}` : ''} (${activeCount}/${WARN_LIMIT}). ${escapeHtml(text)}. ${durationText}${escalationText}`,
+        msgOpts,
+      );
+      return { warned: true, warningId, activeWarnings: activeCount, warnLimit: WARN_LIMIT, autoMuted, expiresAt, persisted };
     }
     if (action === 'mute') {
-      if (!Number.isInteger(seconds) || seconds < 60 || seconds > 31536000) throw new Error('Длительность мута: минимум 60 секунд');
+      if (!Number.isInteger(resolvedSeconds) || resolvedSeconds < 60 || resolvedSeconds > 31536000) throw new Error('Длительность мута: минимум 60 секунд');
+      const until = Math.floor(this.now() / 1000) + resolvedSeconds;
       await this.api.restrictChatMember(chatId, userId, { can_send_messages: false }, {
-        until_date: Math.floor(this.now() / 1000) + seconds, use_independent_chat_permissions: true,
+        until_date: until, use_independent_chat_permissions: true,
       });
-      return { muted: true, seconds };
+      this.database?.recordSanction?.(chatId, userId, actorId, 'mute', text, resolvedSeconds, until * 1000, this.now());
+      return { muted: true, userId, seconds: resolvedSeconds, until: until * 1000, untilFormatted: formatDateRu(until * 1000) };
+    }
+    if (action === 'unmute') {
+      const chat = await this.api.getChat(chatId);
+      if (!chat.permissions) throw new Error('Права по умолчанию недоступны');
+      await this.api.restrictChatMember(chatId, userId, chat.permissions, { use_independent_chat_permissions: true });
+      this.database?.recordSanction?.(chatId, userId, actorId, 'unmute', text, null, null, this.now());
+      return { unmuted: true, userId };
     }
     if (action === 'ban') {
-      if (seconds !== null && (!Number.isInteger(seconds) || seconds < 60 || seconds > 31536000)) throw new Error('Длительность бана: минимум 60 секунд');
-      await this.api.banChatMember(chatId, userId, seconds === null ? {} : { until_date: Math.floor(this.now() / 1000) + seconds });
-      return { banned: true, seconds };
+      if (resolvedSeconds !== null && (!Number.isInteger(resolvedSeconds) || resolvedSeconds < 60 || resolvedSeconds > 31536000)) throw new Error('Длительность бана: минимум 60 секунд');
+      const until = resolvedSeconds === null ? null : Math.floor(this.now() / 1000) + resolvedSeconds;
+      await this.api.banChatMember(chatId, userId, until === null ? {} : { until_date: until });
+      this.database?.recordSanction?.(chatId, userId, actorId, 'ban', text, resolvedSeconds, until ? until * 1000 : null, this.now());
+      return { banned: true, userId, seconds: resolvedSeconds, until: until ? until * 1000 : null };
     }
     throw new Error('Неизвестное действие');
   }
 
   warnings(chatId, userId) {
     this.prune();
-    return [...this.database.warnings(chatId, userId), ...(this.volatileWarnings.get(`${chatId}:${userId}`) || [])];
+    const persisted = typeof this.database?.activeWarnings === 'function'
+      ? this.database.activeWarnings(chatId, userId, this.now())
+      : (this.database?.warnings?.(chatId, userId, this.now()) || []);
+    return [...persisted, ...(this.volatileWarnings.get(`${chatId}:${userId}`) || [])];
+  }
+
+  removeWarning(chatId, userId, warningId, actorId) {
+    this.requireAdmin(actorId);
+    if (typeof this.database?.removeWarning === 'function') {
+      return this.database.removeWarning(chatId, userId, warningId, actorId);
+    }
+    return 0;
   }
 
   clearWarnings(chatId, userId, actorId) {
     this.requireAdmin(actorId);
+    const volatileCount = (this.volatileWarnings.get(`${chatId}:${userId}`) || []).length;
     this.volatileWarnings.delete(`${chatId}:${userId}`);
-    if (this.database.enabled(chatId)) this.database.clearWarnings(chatId, userId, actorId);
+    if (typeof this.database?.clearUserWarnings === 'function') {
+      return volatileCount + this.database.clearUserWarnings(chatId, userId, actorId);
+    }
+    if (this.database?.enabled?.(chatId)) this.database.clearWarnings(chatId, userId, actorId);
+    return volatileCount;
   }
 }

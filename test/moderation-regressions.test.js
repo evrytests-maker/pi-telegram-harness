@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Moderation } from '../src/moderation.js';
+import { AdminDatabase } from '../src/database.js';
 
 function fixture() {
   let restrictions = 0;
@@ -122,4 +126,62 @@ test('owner accounts are protected from moderation actions and can authorize adm
   assert.doesNotThrow(() => moderation.requireAdmin(30));
   assert.doesNotThrow(() => moderation.requireAdmin(10));
   assert.throws(() => moderation.requireAdmin(999), /ADMIN_IDS/);
+});
+
+test('staffModerate executes natural-language mute until date and persistent 3-warn escalation in SQLite', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-warn-sys-'));
+  const nowMs = Date.parse('2026-11-21T18:00:00Z'); // 21:00 MSK
+  const db = new AdminDatabase(join(dir, 'mod.sqlite'), new Set([30]), new Set([10, 30]));
+  const mutes = [];
+  const messages = [];
+  const moderation = new Moderation({
+    config: { adminIds: new Set([10]), ownerIds: new Set([30]), adminUsernames: [],
+      ALGORITHMIC_MUTE_ENABLED: true, ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300 },
+    database: db, now: () => nowMs,
+    api: {
+      getChatMember: async (_chatId, uid) => ({ status: 'member', user: { id: uid } }),
+      restrictChatMember: async (_chatId, uid, _perms, opts) => { mutes.push({ uid, until: opts.until_date }); },
+      sendMessage: async (_chatId, text) => { messages.push(text); },
+    },
+  });
+  try {
+    db.recordUserActivity(-1, { userId: 50, username: 'Troublemaker', name: 'Vasya', timestamp: nowMs });
+    assert.equal(db.findUserByUsername(-1, 'troublemaker'), 50);
+
+    const staffRun = {
+      explicit: true, isAdmin: true, isOwner: false, isCurrent: () => true,
+      visibleUserIds: new Set([10, 50]),
+      message: { chatId: -1, userId: 10, messageId: 100, threadId: 0, anonymous: false, replyToUserId: 50 },
+    };
+    // Ordinary user rejected from staffModerate
+    await assert.rejects(moderation.staffModerate({ ...staffRun, isAdmin: false, message: { ...staffRun.message, userId: 99 } },
+      { action: 'mute', userId: 50, seconds: 600 }), /только администраторам/);
+
+    // Mute until explicit date (2026-11-25 18:00 MSK)
+    const muted = await moderation.staffModerate(staffRun, {
+      action: 'mute', userId: 50, untilIso: '2026-11-25T18:00:00+03:00', reason: 'Достал всех',
+    });
+    assert.equal(muted.muted, true);
+    assert.equal(muted.seconds, Math.round((Date.parse('2026-11-25T18:00:00+03:00') - nowMs) / 1000));
+    assert.equal(mutes.length, 1);
+
+    // 3-warn escalation persists in SQLite even without /db on, auto-mutes for 24h on 3rd warn
+    const w1 = await moderation.staffModerate(staffRun, { action: 'warn', userId: 50, seconds: 86400, reason: 'Спам 1' });
+    assert.equal(w1.activeWarnings, 1); assert.equal(w1.autoMuted, false); assert.equal(w1.persisted, true);
+    const w2 = await moderation.staffModerate(staffRun, { action: 'warn', userId: 50, seconds: 86400, reason: 'Спам 2' });
+    assert.equal(w2.activeWarnings, 2); assert.equal(w2.autoMuted, false);
+    const w3 = await moderation.staffModerate(staffRun, { action: 'warn', userId: 50, seconds: 86400, reason: 'Спам 3' });
+    assert.equal(w3.activeWarnings, 3); assert.equal(w3.autoMuted, true);
+    assert.equal(mutes.length, 2);
+
+    const profile = db.getUserProfile(-1, 50, nowMs);
+    assert.equal(profile.messageCount, 1);
+    assert.equal(profile.totalWarns, 3);
+    assert.equal(profile.totalMutes, 2);
+    assert.equal(profile.activeWarnings.length, 3);
+
+    // Remove single warning by ID
+    assert.equal(moderation.removeWarning(-1, 50, w2.warningId, 10), 1);
+    assert.equal(moderation.warnings(-1, 50).length, 2);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
