@@ -113,8 +113,8 @@ export function streamWithRetry({
   outerSignal,
   maxRetries = 3,
   retryDelayMs = 1000,
-  firstChunkTimeoutMs = 45000,
-  stallTimeoutMs = 30000,
+  firstChunkTimeoutMs = 90000,
+  stallTimeoutMs = 45000,
   onRetry = null,
   logger = null,
   logContext = {},
@@ -146,6 +146,7 @@ export function streamWithRetry({
       let terminalEvent = null;
       let thrownError = null;
       let receivedEvents = 0;
+      let receivedContent = false;
       let iter = null;
 
       try {
@@ -166,8 +167,11 @@ export function streamWithRetry({
         iter = inner[Symbol.asyncIterator]();
 
         while (true) {
-          const waitMs = receivedEvents === 0 ? firstMs : (effectiveStallMs || effectiveFirstMs);
-          const phase = receivedEvents === 0 ? 'first_chunk' : 'mid_stream';
+          // Anthropic/proxy adapters emit `start` (`message_start`) BEFORE the model
+          // finishes prompt processing / reasoning warmup. Keep the longer
+          // `firstChunkTimeoutMs` until the first real content/thinking/tool chunk arrives!
+          const waitMs = !receivedContent ? firstMs : (effectiveStallMs || effectiveFirstMs);
+          const phase = !receivedContent ? 'first_chunk' : 'mid_stream';
           const step = await raceWithTimeout(
             iter.next(),
             waitMs,
@@ -201,6 +205,7 @@ export function streamWithRetry({
             continue;
           }
 
+          receivedContent = true;
           outer.push(event);
         }
       } catch (err) {

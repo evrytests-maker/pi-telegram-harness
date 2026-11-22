@@ -488,11 +488,11 @@ export class HarnessAgent {
             maxRetries: c.LLM_MAX_RETRIES ?? 3,
             retryDelayMs: emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1000, 500) : (c.LLM_RETRY_DELAY_MS ?? 1000),
             firstChunkTimeoutMs: emergencyMode
-              ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 45000, 15000)
-              : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 45000),
+              ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000, 15000)
+              : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000),
             stallTimeoutMs: emergencyMode
-              ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 30000, 12000)
-              : (c.LLM_STALL_TIMEOUT_MS ?? 30000),
+              ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 45000, 12000)
+              : (c.LLM_STALL_TIMEOUT_MS ?? 45000),
             logger: this.logger,
             logContext: {
               chatId: run.message.chatId,

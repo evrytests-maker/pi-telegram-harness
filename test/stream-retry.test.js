@@ -104,6 +104,36 @@ test('streamWithRetry retries on hung iterator ignoring abort and transient erro
   assert.equal(res.content[0].text, 'Привет, всё получилось!');
 });
 
+test('streamWithRetry keeps firstChunkTimeoutMs after Anthropic start event until real thinking/text chunks arrive', async () => {
+  let attempts = 0;
+  const stream = streamWithRetry({
+    model: mockModel,
+    maxRetries: 2,
+    retryDelayMs: 5,
+    firstChunkTimeoutMs: 120,
+    stallTimeoutMs: 25,
+    streamFactory: () => {
+      attempts++;
+      const s = createAssistantMessageEventStream();
+      const partial = makeAssistantMessage('', 'stop');
+      const finalMsg = makeAssistantMessage('Дождались после start!', 'stop');
+      s.push({ type: 'start', partial });
+      // Wait 55ms (> stallTimeoutMs=25ms, < firstChunkTimeoutMs=120ms) before first thinking/text chunk!
+      setTimeout(() => {
+        s.push({ type: 'thinking_start', contentIndex: 0, partial });
+        s.push({ type: 'text_delta', contentIndex: 0, delta: 'Дождались после start!', partial: finalMsg });
+        s.push({ type: 'done', reason: 'stop', message: finalMsg });
+        s.end(finalMsg);
+      }, 55);
+      return s;
+    },
+  });
+  const res = await stream.result();
+  assert.equal(attempts, 1);
+  assert.equal(res.stopReason, 'stop');
+  assert.equal(res.content[0].text, 'Дождались после start!');
+});
+
 test('streamWithRetry retries mid-stream disconnects after partial text and rejects non-retryable 404', async () => {
   let attempts404 = 0;
   const s404 = streamWithRetry({
