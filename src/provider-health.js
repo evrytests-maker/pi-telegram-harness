@@ -183,7 +183,10 @@ export class ProviderHealthMonitor {
   async _probeOne(target) {
     const started = this.now();
     const prev = this.results.get(target.id) || null;
-    const probeUrl = `${target.baseUrl.replace(/\/+$/u, '')}/models`;
+    const cleanBase = target.baseUrl.replace(/\/+$/u, '');
+    const probeUrl = target.api === 'anthropic-messages' && !/\/v1$/iu.test(cleanBase)
+      ? `${cleanBase}/v1/models`
+      : `${cleanBase}/models`;
     const controller = new AbortController();
     this.controllers.add(controller);
     const timer = setTimeout(() => controller.abort(new Error('timeout')), this.timeoutMs);

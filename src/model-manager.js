@@ -23,7 +23,13 @@ const SESSION_SETTING_FIELDS = Object.keys(DEFAULT_SESSION_SETTINGS);
 export function normalizeBaseUrl(url, api = 'openai-completions') {
   const trimmed = String(url || '').trim().replace(/\/+$/u, '');
   if (!trimmed) return '';
-  return api === 'openai-completions' ? trimmed.replace(/\/chat\/completions$/iu, '') : trimmed;
+  if (api === 'anthropic-messages') {
+    return trimmed.replace(/\/v1\/messages$/iu, '').replace(/\/messages$/iu, '').replace(/\/v1$/iu, '');
+  }
+  if (api === 'openai-responses') {
+    return trimmed.replace(/\/responses$/iu, '');
+  }
+  return trimmed.replace(/\/chat\/completions$/iu, '');
 }
 
 /**
@@ -82,6 +88,22 @@ export class PiModelManager {
   async _registerEnvFallback() {
     const c = this.config;
     const raw = this.readModelsJson();
+    // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages).
+    let repaired = false;
+    for (const prov of Object.values(raw.providers || {})) {
+      if (prov?.api === 'anthropic-messages' && typeof prov.baseUrl === 'string') {
+        const normalized = normalizeBaseUrl(prov.baseUrl, 'anthropic-messages');
+        if (normalized && normalized !== prov.baseUrl) {
+          prov.baseUrl = normalized;
+          repaired = true;
+        }
+      }
+    }
+    if (repaired) {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(this.modelsPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+      await this.runtime.refresh();
+    }
     if (c.LLM_BASE_URL) {
       const envUrl = normalizeBaseUrl(c.LLM_BASE_URL, c.LLM_API);
       let matchedProviderWithModel = false;
@@ -390,16 +412,28 @@ export class PiModelManager {
     if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(id)) throw new Error('ID провайдера: латиница, цифры, -, _, . (до 48 симв.).');
     const data = this.readModelsJson();
     const existing = data.providers[id] || { api: 'openai-completions', models: [] };
-    const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : (existing.api || 'openai-completions');
-    const baseUrl = patch.baseUrl !== undefined ? normalizeBaseUrl(patch.baseUrl, api) : existing.baseUrl;
+    const prevApi = existing.api || 'openai-completions';
+    const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : prevApi;
+    let rawBaseUrl = patch.baseUrl !== undefined ? patch.baseUrl : existing.baseUrl;
+    if (patch.baseUrl === undefined && prevApi === 'anthropic-messages' && api !== 'anthropic-messages' && typeof rawBaseUrl === 'string') {
+      try {
+        const u = new URL(rawBaseUrl);
+        if (u.pathname === '/' || u.pathname === '') rawBaseUrl = `${rawBaseUrl.replace(/\/+$/u, '')}/v1`;
+      } catch { /* ignore */ }
+    }
+    const baseUrl = rawBaseUrl !== undefined ? normalizeBaseUrl(rawBaseUrl, api) : existing.baseUrl;
     if (patch.baseUrl !== undefined && !/^https?:\/\/.+/.test(baseUrl)) throw new Error('Некорректный baseUrl (нужен http:// или https://).');
-    data.providers[id] = {
+    const nextProvider = {
       ...existing,
       ...(baseUrl ? { baseUrl } : {}),
       api,
       ...(patch.apiKey !== undefined ? { apiKey: String(patch.apiKey).trim() } : {}),
       models: Array.isArray(existing.models) ? existing.models : [],
     };
+    if (prevApi !== api && nextProvider.compat) {
+      delete nextProvider.compat;
+    }
+    data.providers[id] = nextProvider;
     await this.writeModelsJson(data);
     return data.providers[id];
   }

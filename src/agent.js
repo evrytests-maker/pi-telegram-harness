@@ -33,9 +33,12 @@ export function createModelRuntime(config) {
   let models; let model;
   if (config.LLM_BASE_URL) {
     if (config.LLM_PROVIDER === 'opencode-go') throw new Error('For opencode-go leave LLM_BASE_URL empty to preserve official session handling');
+    const trimmed = config.LLM_BASE_URL.replace(/\/+$/u, '');
     const baseUrl = config.LLM_API === 'openai-completions'
-      ? config.LLM_BASE_URL.replace(/\/+$/u, '').replace(/\/chat\/completions$/iu, '')
-      : config.LLM_BASE_URL;
+      ? trimmed.replace(/\/chat\/completions$/iu, '')
+      : config.LLM_API === 'anthropic-messages'
+        ? trimmed.replace(/\/v1\/messages$/iu, '').replace(/\/messages$/iu, '').replace(/\/v1$/iu, '')
+        : trimmed.replace(/\/responses$/iu, '');
     models = createModels({ identity });
     model = { id: config.LLM_MODEL, name: config.LLM_MODEL, api: config.LLM_API, provider: 'custom', baseUrl,
       reasoning: config.LLM_CUSTOM_REASONING, input: ['text'], contextWindow: config.LLM_CONTEXT_WINDOW, maxTokens: config.LLM_MAX_OUTPUT_TOKENS,

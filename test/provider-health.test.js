@@ -70,6 +70,7 @@ test('ProviderHealthMonitor probes OpenAI and Anthropic providers, tracks transi
   const oaiReq = requests.find((r) => r.url.includes('openai.example'));
   assert.equal(oaiReq.headers.authorization, 'Bearer sk-oai-key');
   const anthReq = requests.find((r) => r.url.includes('anthropic.example'));
+  assert.equal(anthReq.url, 'https://anthropic.example/v1/models');
   assert.equal(anthReq.headers['x-api-key'], 'sk-anth-key');
   assert.equal(anthReq.headers['anthropic-version'], '2023-06-01');
 
@@ -191,6 +192,14 @@ test('ProviderHealthMonitor auto-discovers and syncs new models from provider /m
     // Second ping with no new models does not report duplicates.
     await monitor.pingAll({ reason: 'scheduled' });
     assert.deepEqual(monitor.lastSyncedAdded, []);
+
+    // anthropic-messages baseUrl auto-strips /v1 so Anthropic SDK doesn't hit /v1/v1/messages,
+    // and switching back to openai-completions restores /v1 cleanly.
+    assert.equal(mgr.readModelsJson().providers.sekret.baseUrl, 'https://sekret.example');
+    await mgr.upsertProvider('sekret', { api: 'openai-completions' });
+    assert.equal(mgr.readModelsJson().providers.sekret.baseUrl, 'https://sekret.example/v1');
+    await mgr.upsertProvider('sekret', { api: 'anthropic-messages' });
+    assert.equal(mgr.readModelsJson().providers.sekret.baseUrl, 'https://sekret.example');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
