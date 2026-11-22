@@ -17,6 +17,7 @@ test('Docker build ships no env secrets and worker only receives its own setting
   assert(compose.includes('internal: true'));
   assert(dockerfile.includes('ripgrep fd-find'));
   assert(dockerfile.includes('curl ca-certificates'));
+  assert(dockerfile.includes('python3 python-is-python3'));
   assert(sandbox.includes('PI_WORKER_TOOLS'));
   assert(sandbox.includes('HTTP_PROXY: http://egress-proxy:3128'));
   assert(sandbox.includes('HTTPS_PROXY: http://egress-proxy:3128'));
