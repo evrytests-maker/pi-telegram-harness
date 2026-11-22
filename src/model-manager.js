@@ -453,6 +453,44 @@ export class PiModelManager {
     return updated;
   }
 
+  async syncDiscoveredModels(discoveredByProvider, { maxModelsPerProvider = 64 } = {}) {
+    if (!discoveredByProvider || typeof discoveredByProvider !== 'object') return { added: [] };
+    const data = this.readModelsJson();
+    const added = [];
+    for (const [pid, remoteModels] of Object.entries(discoveredByProvider)) {
+      const provider = data.providers?.[pid];
+      if (!provider || !Array.isArray(remoteModels) || !remoteModels.length) continue;
+      provider.models ||= [];
+      const existingIds = new Set(provider.models.map((m) => m.id));
+      for (const item of remoteModels) {
+        if (provider.models.length >= maxModelsPerProvider) break;
+        const mid = String(item?.id || '').trim();
+        if (!mid || mid.length > 128 || existingIds.has(mid)) continue;
+        const cw = Number.isSafeInteger(item.contextWindow) && item.contextWindow >= 4096 && item.contextWindow <= 2000000
+          ? item.contextWindow
+          : 128000;
+        const mt = Number.isSafeInteger(item.maxTokens) && item.maxTokens >= 128 && item.maxTokens <= 65536
+          ? item.maxTokens
+          : 16384;
+        const input = Array.isArray(item.input) && item.input.length ? item.input : ['text'];
+        provider.models.push({
+          id: mid,
+          name: String(item.name || mid).trim() || mid,
+          reasoning: item.reasoning !== false,
+          input,
+          contextWindow: cw,
+          maxTokens: mt,
+        });
+        existingIds.add(mid);
+        added.push({ provider: pid, id: mid });
+      }
+    }
+    if (added.length > 0) {
+      await this.writeModelsJson(data);
+    }
+    return { added };
+  }
+
   async deleteModel(providerId, modelId) {
     const data = this.readModelsJson();
     const provider = data.providers[providerId];
@@ -517,7 +555,7 @@ export class PiModelManager {
         quickModels.push({ provider: p.id, model: m, hasApiKey: p.hasApiKey });
       }
     }
-    for (const item of quickModels.slice(0, 12)) {
+    for (const item of quickModels.slice(0, 24)) {
       const prefix = item.model.active ? '✅ ' : (item.hasApiKey ? '' : '🔑 ');
       keyboard.push([{
         text: `${prefix}${item.provider} / ${item.model.id}`.slice(0, 52),
@@ -619,7 +657,7 @@ export class PiModelManager {
       `API: ${info.api} | Ключ: ${info.hasApiKey ? 'задан' : 'нет'}`,
       `Активная: ${activeModel.provider} / ${activeModel.id} | Effort: ${thinkingLevel}`,
     ].join('\n');
-    const keyboard = models.slice(0, 16).map((m) => {
+    const keyboard = models.slice(0, 32).map((m) => {
       const row = [{
         text: `${m.active ? '✅ ' : ''}${m.id}`.slice(0, 48),
         callback_data: this._tok({ op: 'use', p: providerId, m: m.id }),
@@ -695,11 +733,22 @@ export class PiModelManager {
     const key = `${chatId}:${userId}`;
     const getStats = () => hooks?.getSessionStats?.() ?? null;
     if (action.op === 'home') return { toast: 'Ок', view: await this.renderHome() };
-    if (action.op === 'refresh') { await this.refresh(); return { toast: 'models.json обновлён', view: await this.renderHome() }; }
+    if (action.op === 'refresh') {
+      await this.refresh();
+      let syncNote = '';
+      if (this.healthMonitor) {
+        await this.healthMonitor.pingAll({ reason: 'manual' });
+        const added = this.healthMonitor.lastSyncedAdded || [];
+        if (added.length) syncNote = ` (+${added.length}: ${added.map((a) => a.id).join(', ')})`;
+      }
+      return { toast: `Обновлено${syncNote}`.slice(0, 180), view: await this.renderHome() };
+    }
     if (action.op === 'ping_all') {
       if (this.healthMonitor) await this.healthMonitor.pingAll({ reason: 'manual' });
+      const added = this.healthMonitor?.lastSyncedAdded || [];
       const summary = this.healthMonitor?.formatSummary?.();
-      return { toast: summary ? summary.slice(0, 180) : 'Пинг выполнен', view: await this.renderHome() };
+      const addedText = added.length ? `+${added.length} (${added.map((a) => a.id).join(', ')}) | ` : '';
+      return { toast: `${addedText}${summary || 'Пинг выполнен'}`.slice(0, 180), view: await this.renderHome() };
     }
     if (action.op === 'ctx_menu') return { toast: 'Контекст и компакт', view: this.renderContextMenu(getStats()) };
     if (action.op === 'ctx_toggle_auto') {

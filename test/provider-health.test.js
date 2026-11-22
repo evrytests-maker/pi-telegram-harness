@@ -147,3 +147,51 @@ test('ProviderHealthMonitor schedules periodic pings, stops cleanly, and integra
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ProviderHealthMonitor auto-discovers and syncs new models from provider /models endpoint into models.json', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-health-sync-'));
+  try {
+    const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
+    const mgr = await PiModelManager.create(config);
+    await mgr.upsertModel('sekret', 'gemini-4-neon', {
+      baseUrl: 'https://sekret.example/v1',
+      api: 'anthropic-messages',
+      apiKey: 'sk-test',
+      contextWindow: 256000,
+      maxTokens: 16384,
+    });
+
+    const monitor = new ProviderHealthMonitor({
+      modelManager: mgr,
+      timeoutMs: 1000,
+      fetchImpl: async () => new Response(JSON.stringify({
+        data: [
+          { id: 'gemini-4-neon', display_name: 'gemini-4-neon', active: true, model_type: 'text' },
+          { id: 'glm-5.3-flash', display_name: 'GLM 5.3 Flash', active: true, model_type: 'text', context_length: 200000 },
+          { id: 'disabled-llm', active: false, model_type: 'text' },
+          { id: 'flux-image', active: true, model_type: 'image' },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    mgr.setHealthMonitor(monitor);
+
+    await monitor.pingAll({ reason: 'startup' });
+    assert.deepEqual(monitor.lastSyncedAdded, [{ provider: 'sekret', id: 'glm-5.3-flash' }]);
+
+    const models = mgr.listModels('sekret');
+    assert.deepEqual(models.map((m) => m.id), ['gemini-4-neon', 'glm-5.3-flash']);
+    // Existing model custom contextWindow is preserved; new model gets remote context_length.
+    assert.equal(models.find((m) => m.id === 'gemini-4-neon').contextWindow, 256000);
+    assert.equal(models.find((m) => m.id === 'glm-5.3-flash').contextWindow, 200000);
+
+    // Home screen displays the newly discovered model immediately.
+    const home = await mgr.renderHome();
+    assert(home.reply_markup.inline_keyboard.flat().some((b) => b.text === 'sekret / glm-5.3-flash'));
+
+    // Second ping with no new models does not report duplicates.
+    await monitor.pingAll({ reason: 'scheduled' });
+    assert.deepEqual(monitor.lastSyncedAdded, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

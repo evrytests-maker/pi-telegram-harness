@@ -1,6 +1,82 @@
 import { normalizeBaseUrl } from './model-manager.js';
 import { redactSecrets } from './stream.js';
 
+const MAX_MODELS_RESPONSE_BYTES = 512 * 1024;
+
+function parseDiscoveredModels(payload) {
+  const list = Array.isArray(payload?.data)
+    ? payload.data
+    : (Array.isArray(payload?.models) ? payload.models : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.active === false) continue;
+    const mtype = typeof item.model_type === 'string' ? item.model_type.toLowerCase() : '';
+    if (mtype && !['text', 'chat', 'multimodal', 'llm'].includes(mtype)) continue;
+    const id = String(item.id || item.model_id || '').trim();
+    if (!id || id.length > 128 || seen.has(id)) continue;
+    seen.add(id);
+    const rawCtx = item.context_length ?? item.context_window ?? item.contextWindow ?? item.limit?.context;
+    const contextWindow = Number.isSafeInteger(rawCtx) && rawCtx >= 4096 && rawCtx <= 2000000 ? rawCtx : 128000;
+    const rawMax = item.max_tokens ?? item.max_output_tokens ?? item.maxTokens ?? item.limit?.output;
+    const maxTokens = Number.isSafeInteger(rawMax) && rawMax >= 128 && rawMax <= 65536 ? rawMax : 16384;
+    const hasVision = Boolean(
+      item.supports_image_in
+      || item.model_options?.supports_vision
+      || (Array.isArray(item.modalities?.input) && item.modalities.input.includes('image')),
+    );
+    const explicitNoReasoning = item.supports_reasoning === false
+      || item.model_options?.supports_reasoning === false
+      || item.reasoning === false;
+    out.push({
+      id,
+      name: String(item.display_name || item.name || id).trim() || id,
+      reasoning: !explicitNoReasoning,
+      input: hasVision ? ['text', 'image'] : ['text'],
+      contextWindow,
+      maxTokens,
+    });
+  }
+  return out;
+}
+
+async function readBoundedJson(res) {
+  if (!res) return null;
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_MODELS_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(Buffer.from(value));
+      }
+      return JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+    } catch {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+  }
+  if (typeof res.json === 'function') {
+    try { return await res.json(); } catch { return null; }
+  }
+  if (typeof res.text === 'function') {
+    try {
+      const txt = await res.text();
+      return txt.length <= MAX_MODELS_RESPONSE_BYTES ? JSON.parse(txt) : null;
+    } catch { return null; }
+  }
+  res.body?.cancel?.().catch?.(() => {});
+  return null;
+}
+
 function statusEmoji(status) {
   if (status === 'ok') return '🟢';
   if (status === 'rate_limited') return '🟡';
@@ -46,6 +122,7 @@ export class ProviderHealthMonitor {
       onStatusChange,
     });
     this.results = new Map();
+    this.lastSyncedAdded = [];
     this.timer = null;
     this.inFlight = null;
     this.stopping = false;
@@ -64,7 +141,7 @@ export class ProviderHealthMonitor {
         const envUrl = normalizeBaseUrl(this.config.LLM_BASE_URL, this.config.LLM_API || api);
         if (envUrl === baseUrl) apiKey = String(this.config.LLM_API_KEY).trim();
       }
-      targets.set(id, { id, api, baseUrl, apiKey });
+      targets.set(id, { id, api, baseUrl, apiKey, editable: true });
     }
     const active = this.modelManager?.getActive?.();
     const activeModel = active?.model;
@@ -73,7 +150,7 @@ export class ProviderHealthMonitor {
       const baseUrl = normalizeBaseUrl(activeModel.baseUrl, api);
       if (/^https?:\/\//i.test(baseUrl)) {
         const apiKey = !active.isPiManaged ? String(this.config?.LLM_API_KEY || '').trim() : '';
-        targets.set(activeModel.provider, { id: activeModel.provider, api, baseUrl, apiKey });
+        targets.set(activeModel.provider, { id: activeModel.provider, api, baseUrl, apiKey, editable: false });
       }
     } else if (!this.modelManager && this.config?.LLM_BASE_URL) {
       const api = this.config.LLM_API || 'openai-completions';
@@ -84,6 +161,7 @@ export class ProviderHealthMonitor {
           api,
           baseUrl,
           apiKey: String(this.config.LLM_API_KEY || '').trim(),
+          editable: false,
         });
       }
     }
@@ -115,6 +193,7 @@ export class ProviderHealthMonitor {
     let ok = false;
     let httpStatus = null;
     let error = null;
+    let discoveredModels = [];
 
     try {
       const res = await this.fetchImpl(probeUrl, {
@@ -123,29 +202,36 @@ export class ProviderHealthMonitor {
         signal: controller.signal,
       });
       httpStatus = res.status;
-      // Drain/cancel body to release sockets promptly without buffering large payloads.
-      res.body?.cancel?.().catch?.(() => {});
       if (res.status >= 200 && res.status < 300) {
         status = 'ok';
         ok = true;
-      } else if (res.status === 429) {
-        status = 'rate_limited';
-        ok = true;
-      } else if (res.status === 401 || res.status === 403) {
-        status = 'auth_error';
-        ok = false;
-        error = `HTTP ${res.status}`;
-      } else if (res.status === 404 || res.status === 405) {
-        // Endpoint reached, provider simply doesn't implement /models.
-        status = 'ok';
-        ok = true;
-      } else if (res.status >= 500) {
-        status = 'error';
-        ok = false;
-        error = `HTTP ${res.status}`;
+        if (target.editable) {
+          const payload = await readBoundedJson(res);
+          discoveredModels = parseDiscoveredModels(payload);
+        } else {
+          res.body?.cancel?.().catch?.(() => {});
+        }
       } else {
-        status = 'ok';
-        ok = true;
+        res.body?.cancel?.().catch?.(() => {});
+        if (res.status === 429) {
+          status = 'rate_limited';
+          ok = true;
+        } else if (res.status === 401 || res.status === 403) {
+          status = 'auth_error';
+          ok = false;
+          error = `HTTP ${res.status}`;
+        } else if (res.status === 404 || res.status === 405) {
+          // Endpoint reached, provider simply doesn't implement /models.
+          status = 'ok';
+          ok = true;
+        } else if (res.status >= 500) {
+          status = 'error';
+          ok = false;
+          error = `HTTP ${res.status}`;
+        } else {
+          status = 'ok';
+          ok = true;
+        }
       }
     } catch (err) {
       const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError'
@@ -170,6 +256,7 @@ export class ProviderHealthMonitor {
       lastOkAt: ok ? checkedAt : (prev?.lastOkAt ?? null),
       consecutiveFailures: ok ? 0 : ((prev?.consecutiveFailures || 0) + 1),
       error,
+      remoteModelCount: discoveredModels.length || prev?.remoteModelCount || 0,
     };
     this.results.set(target.id, entry);
 
@@ -194,7 +281,7 @@ export class ProviderHealthMonitor {
       try { this.onStatusChange?.(target.id, prev, entry); } catch {}
     }
 
-    return entry;
+    return { entry, discoveredModels };
   }
 
   async pingAll({ reason = 'manual' } = {}) {
@@ -206,13 +293,32 @@ export class ProviderHealthMonitor {
         for (const existingId of [...this.results.keys()]) {
           if (!activeIds.has(existingId)) this.results.delete(existingId);
         }
-        const checked = await Promise.all(targets.map((target) => this._probeOne(target)));
+        const probed = await Promise.all(targets.map((target) => this._probeOne(target)));
+        const checked = probed.map((p) => p.entry);
+        const discoveredByProvider = {};
+        for (const { entry, discoveredModels } of probed) {
+          if (discoveredModels.length) discoveredByProvider[entry.providerId] = discoveredModels;
+        }
+        let added = [];
+        if (Object.keys(discoveredByProvider).length && typeof this.modelManager?.syncDiscoveredModels === 'function') {
+          try {
+            const syncRes = await this.modelManager.syncDiscoveredModels(discoveredByProvider);
+            added = syncRes?.added || [];
+          } catch (err) {
+            this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 200) }, 'Provider model sync failed');
+          }
+        }
+        this.lastSyncedAdded = added;
+        if (added.length) {
+          this.logger?.info?.({ reason, added }, 'Synced new models from provider /models endpoint');
+        }
         if (checked.length) {
           const summary = checked.map((r) => ({
             provider: r.providerId,
             status: r.status,
             httpStatus: r.httpStatus,
             ms: r.latencyMs,
+            ...(r.remoteModelCount ? { models: r.remoteModelCount } : {}),
             ...(r.error ? { err: r.error } : {}),
           }));
           const hasDown = checked.some((r) => !r.ok);
