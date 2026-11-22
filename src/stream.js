@@ -221,6 +221,7 @@ export class TelegramLiveStream {
     this.steps = [];
     this.shownTool = false;
     this.thinkingActive = false;
+    this.retryNotice = '';
     this.animFrame = 0;
     this.latestText = '';
     this.lastSentText = '';
@@ -309,9 +310,21 @@ export class TelegramLiveStream {
   onProgress(event) {
     if (!event || this.stopped || !this.isCurrent()) return;
 
+    if (event.type === 'retry') {
+      if (this.latestText) return;
+      this._clearThinkingTimer();
+      const attempt = Number(event.attempt) || 2;
+      const total = Number(event.totalAttempts) || attempt;
+      this.retryNotice = `модель подвисла, пробую снова (${attempt}/${total})`;
+      this.thinkingActive = true;
+      this._scheduleFlush(false);
+      return;
+    }
+
     if (event.type === 'thinking') {
       if (this.latestText) return;
       this._clearThinkingTimer();
+      this.retryNotice = '';
       if (this.steps.length === 0) {
         if (!this.thinkingActive) {
           this.thinkingActive = true;
@@ -328,6 +341,7 @@ export class TelegramLiveStream {
     if (event.type === 'tool') {
       this._clearThinkingTimer();
       this.thinkingActive = false;
+      this.retryNotice = '';
       for (const step of this.steps) {
         if (!step.done) step.done = true;
       }
@@ -374,6 +388,7 @@ export class TelegramLiveStream {
       if (!nextText) return;
       this._clearThinkingTimer();
       this.thinkingActive = false;
+      this.retryNotice = '';
       this._stopAnimTimer();
       this.latestText = nextText;
       this._scheduleFlush(false);
@@ -401,7 +416,9 @@ export class TelegramLiveStream {
         }
       }
       if (!hasRunning) {
-        if (!this.animEnabled) {
+        if (this.retryNotice) {
+          lines.push(`> ${this.retryNotice}...`);
+        } else if (!this.animEnabled) {
           lines.push(`> ${SYNTHESIS_PHRASES[0]}...`);
         } else {
           const phrase = SYNTHESIS_PHRASES[Math.floor(this.animFrame / 3) % SYNTHESIS_PHRASES.length];
@@ -410,6 +427,9 @@ export class TelegramLiveStream {
         }
       }
       return lines.join('\n');
+    }
+    if (this.retryNotice) {
+      return `> ${this.retryNotice}...`;
     }
     if (this.thinkingActive) {
       if (!this.animEnabled) return `> ${THINKING_PHRASES[0]}...`;

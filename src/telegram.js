@@ -648,6 +648,7 @@ export class TelegramController {
             stopReason: meta.stopReason,
             turns: meta.turns,
             toolCalls: meta.toolCalls,
+            ...(meta.retries ? { retries: meta.retries } : {}),
             ...(meta.usage ? { usage: meta.usage } : {}),
           } : {}),
         }, 'Explicit run finished');

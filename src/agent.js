@@ -17,6 +17,7 @@ import { createAdminDatabaseTool } from './database-tool.js';
 import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
 import { extractRetryAfterSec, formatDateRu } from './util.js';
 import { redactSecrets, toolStatusLabel } from './stream.js';
+import { streamWithRetry } from './stream-retry.js';
 import { ChatSessionManager, estimateTokens } from './chat-session.js';
 
 const string = (maxLength = 500) => ({ type: 'string', maxLength });
@@ -376,8 +377,12 @@ export class HarnessAgent {
     }
 
     let agent;
+    let retries = 0;
     const unlimitedStaff = Boolean(run.explicit && isAdmin);
-    const runTimeoutMs = unlimitedStaff ? Math.max(c.LLM_TIMEOUT_MS, 300000) : c.LLM_TIMEOUT_MS;
+    const runTimeoutMs = unlimitedStaff ? Math.max(c.LLM_TIMEOUT_MS, 600000) : c.LLM_TIMEOUT_MS;
+    const emitProgress = typeof run.onProgress === 'function'
+      ? (payload) => { try { run.onProgress(payload); } catch {} }
+      : null;
     const timer = setTimeout(() => agent?.abort(), runTimeoutMs);
     try {
       agent = new Agent({
@@ -395,11 +400,29 @@ export class HarnessAgent {
           if (size > contextLimit - maxOut - CONTEXT_OUTPUT_RESERVE_TOKENS) {
             throw new Error('Context token budget exceeded; ask for less context');
           }
-          return models.streamSimple(m, ctx, {
-            ...options,
-            ...(isPiManaged ? {} : { apiKey: c.LLM_API_KEY }),
-            maxTokens: maxOut,
-            headers: (model.provider === 'opencode-go' || c.LLM_PROVIDER === 'opencode-go') ? { 'x-opencode-session': `telegram:${run.message.chatId}:${run.message.threadId || 0}` } : undefined,
+          const headers = (model.provider === 'opencode-go' || c.LLM_PROVIDER === 'opencode-go')
+            ? { 'x-opencode-session': `telegram:${run.message.chatId}:${run.message.threadId || 0}` }
+            : undefined;
+          return streamWithRetry({
+            model: m,
+            outerSignal: options?.signal,
+            maxRetries: c.LLM_MAX_RETRIES ?? 2,
+            retryDelayMs: c.LLM_RETRY_DELAY_MS ?? 1500,
+            firstChunkTimeoutMs: c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000,
+            stallTimeoutMs: c.LLM_STALL_TIMEOUT_MS ?? 45000,
+            logger: this.logger,
+            logContext: { chatId: run.message.chatId, messageId: run.message.messageId, turn: turns + 1 },
+            onRetry: (info) => {
+              retries += 1;
+              emitProgress?.({ type: 'retry', ...info });
+            },
+            streamFactory: (attemptSignal) => models.streamSimple(m, ctx, {
+              ...options,
+              signal: attemptSignal,
+              ...(isPiManaged ? {} : { apiKey: c.LLM_API_KEY }),
+              maxTokens: maxOut,
+              headers,
+            }),
           });
         },
         toolExecution: 'sequential',
@@ -419,9 +442,6 @@ export class HarnessAgent {
       let thinkingEmitted = false;
       let hadThinking = false;
       const toolStartedAt = new Map();
-      const emitProgress = typeof run.onProgress === 'function'
-        ? (payload) => { try { run.onProgress(payload); } catch {} }
-        : null;
       const unsubscribe = (emitProgress || this.logger) ? agent.subscribe((event) => {
         if (event.type === 'tool_execution_start') {
           streamText = '';
@@ -490,6 +510,7 @@ export class HarnessAgent {
         stopReason: last?.stopReason || 'none',
         turns,
         toolCalls: calls,
+        retries,
         hadThinking: hadThinking || blocks.some((b) => b.type === 'thinking'),
         explicitSilent: text === 'SILENT',
         filesSent: run.filesSent || 0,
