@@ -129,9 +129,9 @@ test('ProviderHealthMonitor schedules periodic pings, stops cleanly, and integra
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(pingCount, afterStop, 'No pings should run after stop()');
 
-    // /models home displays ping summary, badge, and manual ping button
+    // /models home displays compact ping summary and manual ping button
     const home = await mgr.renderHome();
-    assert(home.text.includes('Пинг провайдеров: sekret 🟢'));
+    assert(home.text.includes('📡 sekret 🟢'));
     const pingBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '📡 Пинг');
     assert(pingBtn, 'Expected manual ping button on /models home');
     const cb = await mgr.handleCallback(pingBtn.callback_data.slice(4), -1, 20);
@@ -185,9 +185,9 @@ test('ProviderHealthMonitor auto-discovers and syncs new models from provider /m
     assert.equal(models.find((m) => m.id === 'gemini-4-neon').contextWindow, 256000);
     assert.equal(models.find((m) => m.id === 'glm-5.3-flash').contextWindow, 200000);
 
-    // Home screen displays the newly discovered model immediately.
-    const home = await mgr.renderHome();
-    assert(home.reply_markup.inline_keyboard.flat().some((b) => b.text === 'sekret / glm-5.3-flash'));
+    // Models screen displays the newly discovered model immediately.
+    const modelsView = await mgr.renderModels(0);
+    assert(modelsView.reply_markup.inline_keyboard.flat().some((b) => b.text === 'sekret/glm-5.3-flash'));
 
     // Second ping with no new models does not report duplicates.
     await monitor.pingAll({ reason: 'scheduled' });
@@ -202,5 +202,41 @@ test('ProviderHealthMonitor auto-discovers and syncs new models from provider /m
     assert.equal(mgr.readModelsJson().providers.sekret.baseUrl, 'https://sekret.example');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ProviderHealthMonitor enforces redirect:error, uses runtime.getAuth, and never marks 3xx/400/402/404/405 as ok', async () => {
+  const seenOpts = [];
+  const fetchImpl = async (url, opts) => {
+    seenOpts.push({ url, opts });
+    if (url.includes('p404')) return { status: 404, body: { cancel: async () => {} } };
+    if (url.includes('p402')) return { status: 402, body: { cancel: async () => {} } };
+    if (url.includes('p302')) return { status: 302, body: { cancel: async () => {} } };
+    return { status: 200, body: { cancel: async () => {} } };
+  };
+  const modelManager = {
+    readModelsJson: () => ({
+      providers: {
+        p404: { api: 'openai-completions', baseUrl: 'https://p404.example/v1' },
+        p402: { api: 'openai-completions', baseUrl: 'https://p402.example/v1' },
+        p302: { api: 'openai-completions', baseUrl: 'https://p302.example/v1' },
+        pAuth: { api: 'openai-completions', baseUrl: 'https://pauth.example/v1' },
+      },
+    }),
+    runtime: {
+      getAuth: async (pid) => (pid === 'pAuth' ? { auth: { apiKey: 'sk-from-runtime-auth' } } : undefined),
+    },
+    getActive: () => null,
+  };
+  const monitor = new ProviderHealthMonitor({ modelManager, fetchImpl, timeoutMs: 2000 });
+  await monitor.pingAll({ reason: 'manual' });
+
+  for (const call of seenOpts) assert.equal(call.opts.redirect, 'error');
+  const authCall = seenOpts.find((c) => c.url.includes('pauth.example'));
+  assert.equal(authCall.opts.headers.authorization, 'Bearer sk-from-runtime-auth');
+  assert.equal(monitor.getStatus('pAuth').ok, true);
+  for (const pid of ['p404', 'p402', 'p302']) {
+    assert.equal(monitor.getStatus(pid).ok, false, `${pid} must not be ok`);
+    assert.equal(monitor.getStatus(pid).status, 'error');
   }
 });

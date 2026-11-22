@@ -86,11 +86,44 @@ export function extractRetryAfterSec(err) {
   return 0;
 }
 
+export function sliceUtf16Safe(text, maxLen) {
+  const input = String(text ?? '');
+  if (input.length <= maxLen) return input;
+  if (maxLen <= 0) return '';
+  let end = maxLen;
+  const last = input.charCodeAt(end - 1);
+  const next = input.charCodeAt(end);
+  if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF && end > 1) {
+    end -= 1;
+  }
+  return input.slice(0, end);
+}
+
+export function splitUtf16Safe(text, maxLen = 3500) {
+  const input = String(text ?? '');
+  if (!input) return [];
+  const limit = Math.max(2, Math.floor(maxLen));
+  const chunks = [];
+  let offset = 0;
+  while (offset < input.length) {
+    let end = Math.min(input.length, offset + limit);
+    if (end < input.length) {
+      const last = input.charCodeAt(end - 1);
+      const next = input.charCodeAt(end);
+      if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF && end - offset > 1) {
+        end -= 1;
+      }
+    }
+    chunks.push(input.slice(offset, end));
+    offset = end;
+  }
+  return chunks;
+}
+
 export async function sendText(api, chatId, text, { threadId = 0, replyTo, maxRetryAfterSec = 35, ...options } = {}) {
-  const input = String(text).slice(0, 12000);
+  const input = sliceUtf16Safe(text, 12000);
   const sent = [];
-  for (let offset = 0; offset < input.length; offset += 3500) {
-    const chunk = input.slice(offset, offset + 3500);
+  for (const chunk of splitUtf16Safe(input, 3500)) {
     const params = {
       ...(threadId ? { message_thread_id: threadId } : {}),
       ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
@@ -114,9 +147,23 @@ export async function sendText(api, chatId, text, { threadId = 0, replyTo, maxRe
 
 export class BoundedCooldown {
   constructor(max = 5000, now = Date.now) { this.entries = new Map(); this.max = max; this.now = now; }
+  _prune(now) {
+    for (const [k, expiry] of this.entries) if (expiry <= now) this.entries.delete(k);
+  }
+  isCoolingDown(key) {
+    const now = this.now();
+    this._prune(now);
+    return (this.entries.get(key) || 0) > now;
+  }
+  set(key, ms) {
+    const now = this.now();
+    this._prune(now);
+    this.entries.set(key, now + ms);
+    while (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value);
+  }
   take(key, ms) {
     const now = this.now();
-    for (const [k, expiry] of this.entries) if (expiry <= now) this.entries.delete(k);
+    this._prune(now);
     if ((this.entries.get(key) || 0) > now) return false;
     this.entries.set(key, now + ms);
     while (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value);

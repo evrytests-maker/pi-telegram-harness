@@ -105,6 +105,7 @@ export function manageToolChild({ child, job, timeoutMs, signal,
     child.on('error', (error) => stop(error));
     child.once('close', async () => {
       if (settled) return;
+      clearTimeout(timer);
       killRoot();
       let cleaned = false;
       try { cleaned = await withDeadline(cleanup(), cleanupTimeoutMs); }

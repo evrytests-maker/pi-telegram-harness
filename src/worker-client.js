@@ -1,23 +1,77 @@
 export class WorkerClient {
-  constructor(config) { this.config = config; this.pending = 0; this.tail = Promise.resolve(); }
+  constructor(config, { fetchImpl = globalThis.fetch } = {}) {
+    this.config = config;
+    this.fetchImpl = fetchImpl;
+    this.ocrPending = 0;
+    this.piPending = 0;
+    this.piQueue = [];
+    this.ocrQueue = [];
+    this.dispatching = false;
+  }
+
+  get pending() {
+    return this.ocrPending + this.piPending;
+  }
+
+  _drain() {
+    if (this.dispatching) return;
+    const next = this.piQueue.shift() || this.ocrQueue.shift();
+    if (!next) return;
+    this.dispatching = true;
+    Promise.resolve()
+      .then(next.run)
+      .then(next.resolve, next.reject)
+      .finally(() => {
+        this.dispatching = false;
+        this._drain();
+      });
+  }
 
   async request(path, body, { binary = false, signal } = {}) {
     const c = this.config;
-    if (this.pending >= c.OCR_MAX_QUEUE) throw new Error('Очередь изолированного обработчика заполнена');
-    this.pending++;
-    const task = this.tail.then(async () => {
+    const isOcr = path === '/ocr';
+    const maxOcrQueue = c.OCR_MAX_QUEUE ?? 6;
+    const maxPiQueue = Math.max(4, (c.PI_SESSION_MAX ?? 4) * 2);
+
+    if (isOcr) {
+      if (this.ocrPending >= maxOcrQueue) throw new Error('Очередь OCR изолированного обработчика заполнена');
+      this.ocrPending++;
+    } else {
+      if (this.piPending >= maxPiQueue) throw new Error('Очередь песочницы изолированного обработчика заполнена');
+      this.piPending++;
+    }
+
+    const execute = async () => {
       signal?.throwIfAborted();
-      const timeout = path === '/ocr' ? c.OCR_TIMEOUT_MS + 5000 : c.SANDBOX_TIMEOUT_MS + 3000;
-      const response = await fetch(new URL(path, c.WORKER_URL), {
-        method: 'POST', headers: { authorization: `Bearer ${c.WORKER_TOKEN}`, 'content-type': binary ? 'application/octet-stream' : 'application/json' },
+      const timeout = isOcr ? (c.OCR_TIMEOUT_MS ?? 25000) + 5000 : (c.SANDBOX_TIMEOUT_MS ?? 8000) + 6000;
+      const response = await this.fetchImpl(new URL(path, c.WORKER_URL), {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${c.WORKER_TOKEN}`,
+          'content-type': binary ? 'application/octet-stream' : 'application/json',
+        },
         body: binary ? body : JSON.stringify(body),
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
       });
-      if (!response.ok) throw new Error(`Изолированный обработчик недоступен (${response.status})`);
+      if (!response.ok) {
+        response.body?.cancel?.().catch?.(() => {});
+        throw new Error(`Изолированный обработчик недоступен (${response.status})`);
+      }
       return response.json();
-    });
-    this.tail = task.catch(() => {});
-    try { return await task; } finally { this.pending--; }
+    };
+
+    try {
+      return await new Promise((resolve, reject) => {
+        const entry = { run: execute, resolve, reject };
+        if (isOcr) this.ocrQueue.push(entry);
+        else this.piQueue.push(entry);
+        this._drain();
+      });
+    } finally {
+      if (isOcr) this.ocrPending--;
+      else this.piPending--;
+    }
   }
 
   createPiSession(allowed, sessionId) {

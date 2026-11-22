@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { compile } from '@earendil-works/pi-schema';
+import { CompatSchemasByApi } from '@earendil-works/pi-ai/providers/compat-schema';
 
 export const CONTEXT_OUTPUT_RESERVE_TOKENS = 512;
 export const INSTRUCTIONS_TOKEN_LIMIT = 2000;
@@ -19,48 +21,29 @@ const linkProviders = z.string().default('google_safe_browsing').transform((valu
   .refine((value) => new Set(value).size === value.length && value.every((name) => linkProviderNames.has(name)),
     { message: 'Expected a unique comma-separated subset of google_safe_browsing,urlhaus' });
 
-// Explicit, protocol-scoped subset of the compat fields consumed by Pi 1.5.2.
-// Unknown fields and fields for another wire protocol are rejected instead of being ignored.
-const compatSchemas = {
-  'openai-completions': z.strictObject({
-    maxTokensField: z.enum(['max_tokens', 'max_completion_tokens']),
-    supportsStore: z.boolean(), supportsUsageInStreaming: z.boolean(), supportsFinishReason: z.boolean(),
-    supportsDeveloperRole: z.boolean(), supportsReasoningEffort: z.boolean(), supportsStrictMode: z.boolean(),
-    requiresToolResultName: z.boolean(), requiresAssistantAfterToolResult: z.boolean(),
-    requiresNonNullAssistantContent: z.boolean(), requiresToolsWithToolHistory: z.boolean(),
-    requiresThinkingAsText: z.boolean(), requiresReasoningContentOnAssistantMessages: z.boolean(),
-    supportsMidConvoSystemMessages: z.boolean(), supportsMidConvoToolAdditions: z.boolean(),
-    thinkingFormat: z.enum(['openai', 'openrouter', 'deepseek', 'together', 'baseten', 'zai', 'qwen', 'qwen-chat-template', 'chat-template', 'string-thinking', 'ant-ling']),
-    thinkingTokenBudgetField: z.enum(['thinking_token_budget', 'thinking_budget', 'thinking_budget_tokens']),
-    supportsThinkingTokenBudget: z.boolean(), promptCacheKeyMode: z.enum(['auto', 'enabled', 'disabled']),
-    sendSessionAffinityHeaders: z.boolean(), supportsLongCacheRetention: z.boolean(),
-  }).partial(),
-  'openai-responses': z.strictObject({
-    supportsDeveloperRole: z.boolean(), supportsMidConvoSystemMessages: z.boolean(),
-    promptCacheKeyMode: z.enum(['auto', 'enabled', 'disabled']), supportsLongCacheRetention: z.boolean(),
-    supportsStrictMode: z.boolean(), supportsOpenAIGrammarTools: z.boolean(),
-    supportsAdditionalTools: z.boolean(), supportsToolSearch: z.boolean(),
-    supportsExplicitPromptCacheMode: z.boolean(), supportsMidConvoEffort: z.boolean(),
-    supportsMaxOutputTokens: z.boolean(),
-  }).partial(),
-  'anthropic-messages': z.strictObject({
-    supportsEagerToolInputStreaming: z.boolean(), supportsLongCacheRetention: z.boolean(),
-    sendSessionAffinityHeaders: z.boolean(), sessionAffinityFormat: z.literal('openrouter'),
-    supportsCacheControlOnTools: z.boolean(), supportsTemperature: z.boolean(),
-    forceAdaptiveThinking: z.boolean(), allowEmptySignature: z.boolean(), supportsStrictTools: z.boolean(),
-    supportsMidConvoEffort: z.boolean(), supportsMidConvoSystemMessages: z.boolean(),
-    supportsMidConvoToolChanges: z.boolean(), supportsMessageThreads: z.boolean(),
-  }).partial(),
-};
+// Derive strict protocol-scoped compat validators directly from official Pi 1.5.2 schemas.
+// Pi's base schemas allow additionalProperties: true, so we clone them with additionalProperties: false
+// to fail closed on unknown fields and fields belonging to another wire protocol.
+const SUPPORTED_COMPAT_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+const compatValidators = Object.fromEntries(
+  SUPPORTED_COMPAT_APIS.map((api) => {
+    const baseSchema = CompatSchemasByApi[api];
+    if (!baseSchema) throw new Error(`Missing official Pi compat schema for ${api}`);
+    return [api, compile({ ...baseSchema, additionalProperties: false })];
+  }),
+);
 
 function parseCompat(value, api) {
   let data;
   try { data = JSON.parse(value); } catch { throw new Error('LLM_COMPAT_JSON must be valid JSON'); }
-  const parsed = compatSchemas[api].safeParse(data);
-  if (!parsed.success) {
-    throw new Error(`Invalid LLM_COMPAT_JSON for ${api}: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
+  const validator = compatValidators[api];
+  if (!validator || !data || typeof data !== 'object' || Array.isArray(data) || !validator.check(data)) {
+    const issues = validator && data && typeof data === 'object' && !Array.isArray(data)
+      ? [...validator.errors(data)].slice(0, 5).map((e) => `${e.path || '/'}: ${e.message}`).join('; ')
+      : 'expected JSON object';
+    throw new Error(`Invalid LLM_COMPAT_JSON for ${api}: ${issues}`);
   }
-  return parsed.data;
+  return data;
 }
 
 export function loadConfig(env = process.env) {
@@ -152,7 +135,7 @@ export function loadConfig(env = process.env) {
     DATABASE_PATH: z.string().default('/data/moderation.sqlite'),
     PI_AGENT_DIR: z.string().default(''),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
-    SESSION_MAX_CONTEXT_TOKENS: integer(48000, 2000, 500000),
+    SESSION_MAX_CONTEXT_TOKENS: z.coerce.number().int().refine((v) => v === 0 || (v >= 2000 && v <= 500000), { message: 'Expected 0 (auto) or integer 2000..500000' }).default(48000),
     SESSION_MAX_TURNS: z.coerce.number().int().refine((v) => v === 0 || (v >= 2 && v <= 100), { message: 'Expected 0 (unlimited) or integer 2..100' }).default(24),
     SESSION_AUTO_COMPACT: bool(true),
     SESSION_COMPACT_THRESHOLD_PCT: integer(80, 50, 95),
@@ -163,6 +146,7 @@ export function loadConfig(env = process.env) {
     PROVIDER_PING_ENABLED: bool(true),
     PROVIDER_PING_INTERVAL_MS: integer(300000, 15000, 3600000),
     PROVIDER_PING_TIMEOUT_MS: integer(8000, 1000, 30000),
+    UI_AUTO_DELETE_MS: integer(30000, 1000, 600000),
   });
   const parsed = schema.safeParse(env);
   if (!parsed.success) {

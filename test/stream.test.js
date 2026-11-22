@@ -7,6 +7,7 @@ import {
   toolStatusLabel,
   TelegramLiveStream,
 } from '../src/stream.js';
+import { splitUtf16Safe, sendText } from '../src/util.js';
 
 function mockApi({ failDraft = false, editErrorOnce = null } = {}) {
   const calls = [];
@@ -429,4 +430,19 @@ test('falls back cleanly to sendMessage/editMessageText if sendMessageDraft reje
   assert.equal(calls.filter((c) => c.m === 'sendMessageDraft').length, 1);
   assert.equal(calls.filter((c) => c.m === 'sendMessage').length, 1);
   assert.equal(calls.filter((c) => c.m === 'editMessageText').at(-1).text, 'Готовый ответ :)');
+});
+
+test('splitUtf16Safe and sendText never split surrogate pairs (emoji) across chunk boundaries', async () => {
+  const payload = `${'a'.repeat(3499)}🚀${'b'.repeat(20)}`;
+  const chunks = splitUtf16Safe(payload, 3500);
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0].length, 3499);
+  assert.equal(chunks[1].startsWith('🚀'), true);
+  assert.equal(chunks.join(''), payload);
+
+  const sent = [];
+  await sendText({ sendMessage: async (_c, text) => { sent.push(text); return { message_id: sent.length }; } }, -1, payload);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].endsWith('\uD83D'), false);
+  assert.equal(sent[1].startsWith('🚀'), true);
 });

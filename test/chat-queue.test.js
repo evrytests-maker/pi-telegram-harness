@@ -189,3 +189,22 @@ test('maxConcurrent=0 rejects immediately as overloaded and clear resets all sta
   assert.deepEqual(q.complete('-1:0'), []);
   assert.equal(q.runningCount(), 0);
 });
+
+test('complete() schedules fairly across waiting chats instead of starving other chats', () => {
+  const q = new ChatRunQueue({ maxPerChat: 5, maxConcurrent: 1 });
+  assert.equal(q.enqueue('-1:0', { userId: 1, messageId: 1, urgent: false, explicit: true, payload: 'A1' }).status, 'run_now');
+  assert.equal(q.enqueue('-1:0', { userId: 2, messageId: 2, urgent: false, explicit: true, payload: 'A2' }).status, 'queued');
+  assert.equal(q.enqueue('-2:0', { userId: 3, messageId: 3, urgent: false, explicit: true, payload: 'B1' }).status, 'queued');
+
+  // When chat -1:0 finishes, waiting chat -2:0 gets the slot before -1:0's second item
+  const next1 = q.complete('-1:0');
+  assert.equal(next1.length, 1);
+  assert.equal(next1[0].chatKey, '-2:0');
+  assert.equal(next1[0].item.payload, 'B1');
+
+  // When chat -2:0 finishes, -1:0 gets its second item
+  const next2 = q.complete('-2:0');
+  assert.equal(next2.length, 1);
+  assert.equal(next2[0].chatKey, '-1:0');
+  assert.equal(next2[0].item.payload, 'A2');
+});

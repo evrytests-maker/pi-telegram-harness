@@ -1,88 +1,54 @@
-import { createAssistantMessageEventStream, isRetryableAssistantError } from '@earendil-works/pi-ai';
+import {
+  createAssistantMessageEventStream,
+  isContextOverflow,
+  isRetryableAssistantError,
+  retryDelayMs as piRetryDelayMs,
+} from '@earendil-works/pi-ai';
+import { sleep } from '@earendil-works/pi-ai/utils/sleep';
+import { raceWithAbortSignal } from '@earendil-works/pi-ai/utils/abort';
 import { redactSecrets } from './stream.js';
 
-const NON_RETRYABLE_PATTERN = /(?:^|[^0-9])(400|401|403|404|422)(?:$|[^0-9])|invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|context token budget exceeded|credit balance|insufficient_quota|billing|invalid api key/i;
-const RETRYABLE_PATTERN = /(?:^|[^0-9])(408|429|500|502|503|504|520|522|524|529)(?:$|[^0-9])|overloaded|rate[_ -]?limit|too many requests|api_error|server_error|internal[_ -]?error|internal server error|temporar|timeout|timed[_ -]?out|headers_timeout|body_timeout|stall|econnreset|econnrefused|epipe|etimedout|enotfound|ehostunreach|socket|network|fetch failed|undici|err_stream|premature close|unexpected end|\beof\b|stream closed|stream aborted|connection closed|connection interrupted|connection reset|other side closed|terminated|bad[_ -]?gateway|service[_ -]?unavailable|gateway[_ -]?timeout|upstream|downstream|try again|capacity|busy|empty response/i;
+const NON_RETRYABLE_PATTERN = /(?:^|[\s(:=])(?:400|401|403|404|422)(?=$|[\s.,;:}\)])|invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|context token budget exceeded|credit balance|insufficient_quota|billing|usage limit|GoUsageLimitError|(?:^|[^0-9])1308(?:$|[^0-9])|invalid api key|unauthorized|forbidden/i;
+const RETRYABLE_PATTERN = /(?:^|(?:http|status|code|error)[\s:=]*)(?:408|429|500|502|503|504|520|522|524|529)(?=$|[\s.,;:}\)])|overloaded|rate[_ -]?limit|too many requests|api_error|server_error|internal[_ -]?error|internal server error|temporar|timeout|timed[_ -]?out|headers_timeout|body_timeout|stall|econnreset|econnrefused|epipe|etimedout|enotfound|ehostunreach|socket|network|fetch failed|undici|err_stream|premature close|unexpected end|\beof\b|stream closed|stream aborted|connection closed|connection interrupted|connection reset|other side closed|terminated|bad[_ -]?gateway|service[_ -]?unavailable|gateway[_ -]?timeout|upstream|downstream|try again|capacity|busy|empty response/i;
+const SUBSTANTIVE_EVENT_TYPES = new Set(['thinking_delta', 'text_delta', 'toolcall_start', 'toolcall_delta', 'toolcall_end']);
 
 export function isRetryableStreamError(message) {
   if (!message) return false;
-  if (isRetryableAssistantError(message)) return true;
+  if (isContextOverflow(message)) return false;
   const err = String(message.errorMessage || '').trim();
   if (!err) return message.stopReason === 'error' || message.stopReason === 'aborted';
-  const hasTransientStatus = /(?:^|[^0-9])(408|429|5\d\d)(?:$|[^0-9])/.test(err);
-  if (NON_RETRYABLE_PATTERN.test(err) && !hasTransientStatus) return false;
+  if (NON_RETRYABLE_PATTERN.test(err)) return false;
+  if (isRetryableAssistantError(message)) return true;
   return RETRYABLE_PATTERN.test(err);
 }
 
 function sleepAbortable(ms, signal) {
   if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(new Error('aborted'));
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error('aborted'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  const effectiveSignal = signal || new AbortController().signal;
+  return sleep(ms, effectiveSignal);
 }
 
 function raceWithTimeout(promise, ms, signal, onTimeout) {
-  if ((!ms || ms <= 0) && !signal) return promise;
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer = null;
-
-    const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      signal?.removeEventListener('abort', onAbort);
-    };
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(signal.reason || new Error('Request aborted'));
-    };
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    if (ms && ms > 0) {
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const err = onTimeout?.() || new Error(`Stream stalled after ${ms}ms`);
-        reject(err);
-      }, ms);
-      timer.unref?.();
-    }
-
-    Promise.resolve(promise).then(
-      (val) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(val);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      },
-    );
+  const op = Promise.resolve(promise);
+  if (signal?.aborted) {
+    void op.catch(() => {});
+    return Promise.reject(signal.reason || new Error('Request aborted'));
+  }
+  if ((!ms || ms <= 0) && !signal) return op;
+  const stepController = new AbortController();
+  let timer = null;
+  const onOuterAbort = () => stepController.abort(signal.reason || new Error('Request aborted'));
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
+  if (ms && ms > 0) {
+    timer = setTimeout(() => {
+      const err = onTimeout?.() || new Error(`Stream stalled after ${ms}ms`);
+      stepController.abort(err);
+    }, ms);
+    timer.unref?.();
+  }
+  return raceWithAbortSignal(op, stepController.signal).finally(() => {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onOuterAbort);
   });
 }
 
@@ -205,15 +171,17 @@ export function streamWithRetry({
             continue;
           }
 
-          receivedContent = true;
+          if (SUBSTANTIVE_EVENT_TYPES.has(event.type)) {
+            receivedContent = true;
+          }
           outer.push(event);
         }
       } catch (err) {
         thrownError = err;
       } finally {
         outerSignal?.removeEventListener('abort', onOuterAbort);
-        if (stalled || thrownError) {
-          // Non-blocking cleanup so a stuck upstream iterator cannot block retry.
+        if (terminalEvent?.type !== 'done') {
+          // Non-blocking cleanup so a stuck or errored upstream iterator cannot leak or block retry.
           Promise.resolve().then(() => iter?.return?.()).catch(() => {});
         }
       }
@@ -241,7 +209,7 @@ export function streamWithRetry({
         ? { ...terminalEvent.error, ...(stalled ? { stopReason: 'error', errorMessage: errorText } : {}) }
         : makeErrorMessage(model, 'error', errorText);
 
-      const retryable = stalled || Boolean(thrownError) || isRetryableStreamError(syntheticErrMsg);
+      const retryable = stalled || isRetryableStreamError(syntheticErrMsg);
       const canRetry = attempt < totalAttempts && retryable;
 
       if (!canRetry) {
@@ -262,7 +230,7 @@ export function streamWithRetry({
         return;
       }
 
-      const delayMs = Math.min(10000, Math.round(retryDelayMs * (2 ** (attempt - 1))));
+      const delayMs = piRetryDelayMs({ baseDelayMs: retryDelayMs, maxAgentDelayMs: 10000 }, attempt);
       logger?.warn?.({
         ...logContext,
         model: `${model?.provider || 'custom'}/${model?.id || 'unknown'}`,

@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { TelegramController, parseDirectStaffOrder } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
+import { loadConfig } from '../src/config.js';
+import { PiModelManager } from '../src/model-manager.js';
 
 function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {}, agentImpl, agentExtras = {}, modelManager } = {}) {
   const sent = []; const reactions = []; const runs = []; const alerts = []; const mutes = []; const linkChecks = []; const handlers = [];
@@ -630,4 +635,301 @@ test('normalizeMessage preserves replyToMessageId/replyToText and controller sto
   assert.equal(storedBot.text, 'MODEL_OUTPUT');
   assert.equal(storedBot.replyToMessageId, 650);
   assert.deepEqual(seen, [[-1, 0, 701]]);
+});
+
+test('parseDirectStaffOrder rejects negations, questions, bare nouns, bans, and unparseable durations while preserving valid orders', () => {
+  const now = Date.parse('2026-11-21T18:00:00Z');
+  assert.equal(parseDirectStaffOrder('Тали, не замуть его на 2 часа', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, а за это бан не положен?', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, не бань его, это шутка', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, зачем ему варн дали?', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, это муть какая-то, через 5 минут проверь', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, дай варн на пару часов', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, дай варн до пятницы', { targetId: 50, now }), null);
+  assert.equal(parseDirectStaffOrder('Тали, забань его', { targetId: 50, now }), null);
+  assert.deepEqual(
+    parseDirectStaffOrder('Тали, пожалуйста, замуть этого чела на 2 часа за спам', { targetId: 50, now }),
+    { action: 'mute', userId: 50, seconds: 7200, reason: 'спам' },
+  );
+  assert.deepEqual(
+    parseDirectStaffOrder('Тали, дай варн на 3 дня', { targetId: 50, now }),
+    { action: 'warn', userId: 50, seconds: 259200, reason: 'По решению администратора' },
+  );
+  assert.equal(parseDirectStaffOrder('Тали, размуть его', { targetId: 50, now })?.action, 'unmute');
+});
+
+test('sensitive pending API-key input always deletes message on validation error and rejects group key entry', async () => {
+  const deleted = [];
+  const cbCalls = [];
+  const modelManager = {
+    hasPendingInput: () => true,
+    isPendingSensitive: () => true,
+    consumePendingInput: async () => {
+      throw new Error('Некорректный baseUrl с секретом sk-secret-99999999');
+    },
+    handleCallback: async (tok, chatId, fromId, hooks) => {
+      cbCalls.push({ tok, chatId, fromId, chatType: hooks.chatType });
+      if (hooks.chatType !== 'private') {
+        throw new Error('Ввод API-ключей запрещён в групповых чатах.');
+      }
+      return { toast: 'Ок', view: null };
+    },
+  };
+  const f = fixture({
+    settings: { adminIds: new Set([10]), ownerIds: new Set([20]) },
+    modelManager,
+  });
+  f.controller.bot.api.deleteMessage = async (chatId, msgId) => { deleted.push([chatId, msgId]); };
+
+  // Validation error in DM still deletes the owner's secret message and redacts the secret from the error notice
+  await f.update('prov | mod | bad-url | sk-secret-99999999', {
+    chat: { id: 20, type: 'private' },
+    from: { id: 20 },
+    message_id: 801,
+  });
+  assert.deepEqual(deleted, [[20, 801]]);
+  assert(f.sent.at(-1)[1].includes('Ошибка:'));
+  assert(!f.sent.at(-1)[1].includes('sk-secret-99999999'));
+
+  // Group callback passes chatType='supergroup' and rejects key entry before accepting secret
+  const cb = await f.callback('mdl:deadbeef', {
+    chat: { id: -1, type: 'supergroup' },
+    from: { id: 20 },
+  });
+  assert.equal(cbCalls[0].chatType, 'supergroup');
+  assert.equal(cb.answers[0].show_alert, true);
+  assert(cb.answers[0].text.includes('групповых чатах'));
+});
+
+test('explicit urgent threat bypasses conversational cooldown, edit after OCR does not stick in followUps, and slow callbacks do not block', async () => {
+  // 1. Explicit + urgent bypasses conversational cooldown
+  const f = fixture({
+    settings: { EXPLICIT_COOLDOWN_MS: 60000 },
+    decision: (msg) => (msg.text.includes('убью')
+      ? { shouldInvoke: true, urgent: true, urgentCategories: ['threat'] }
+      : { shouldInvoke: false, urgent: false }),
+  });
+  await f.update('тали привет', { message_id: 901, from: { id: 5 } });
+  assert.equal(f.runs.length, 1);
+  // Immediately send explicit urgent threat while cooldown is active -> MUST run via emergency!
+  await f.update('Тали, я тебя убью', { message_id: 902, from: { id: 5 } });
+  assert.equal(f.runs.length, 2);
+  assert.equal(f.runs[1].emergencyMode, true);
+
+  // 2. Edit arriving while original run finishes during OCR does not stick in followUps
+  let finishRun1;
+  let releaseOcr;
+  const run1Gate = new Promise((r) => { finishRun1 = r; });
+  const ocrGate = new Promise((r) => { releaseOcr = r; });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(new Uint8Array([1, 2, 3]));
+  try {
+    const fOcr = fixture({
+      settings: { OCR_ENABLED: true, OCR_MAX_QUEUE: 6, OCR_MAX_BYTES: 1000, TELEGRAM_BOT_TOKEN: 'mock-tok' },
+      decision: (msg) => ({ shouldInvoke: true, urgent: false, reasons: ['review'], evidenceMessageIds: [msg.messageId] }),
+      agentImpl: async (run) => {
+        if (run.message.revision === 1) await run1Gate;
+        return '';
+      },
+    });
+    fOcr.controller.bot.api.getFile = async () => ({ file_path: 'img.png', file_size: 3 });
+    fOcr.controller.worker = {
+      ocr: async () => {
+        await ocrGate;
+        return { text: 'ocr text', confidence: 95 };
+      },
+    };
+    // Initial run starts and stays active
+    await fOcr.dispatch('исходный текст', { message_id: 950, from: { id: 5 } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(fOcr.runs.length, 1);
+    assert.equal(fOcr.controller.activeReviews.has('-1:950'), true);
+    // Edited message with photo starts OCR while run 1 is STILL active (so replacesActive=true at arrival)
+    await fOcr.dispatch(undefined, {
+      message_id: 950, edit_date: Math.floor(Date.now() / 1000), from: { id: 5 },
+      caption: 'обновлённый текст', photo: [{ file_id: 'f1', file_size: 3 }],
+    });
+    // Now run 1 finishes BEFORE OCR completes!
+    finishRun1();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fOcr.controller.activeReviews.has('-1:950'), false);
+    // Release OCR -> edited run MUST execute immediately instead of sticking forever in followUps!
+    releaseOcr();
+    await fOcr.drain();
+    assert.equal(fOcr.runs.length, 2);
+    assert.equal(fOcr.controller.followUps.size, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. Slow callbacks (ctx_compact / ping_all) answer immediately and run in background
+  let releaseCompact;
+  const compactGate = new Promise((r) => { releaseCompact = r; });
+  const slowMgr = {
+    getCallbackOp: () => 'ctx_compact',
+    handleCallback: async () => {
+      await compactGate;
+      return { toast: 'Сжато', view: { text: 'Сжатый вид', reply_markup: { inline_keyboard: [] } } };
+    },
+  };
+  const fCb = fixture({ settings: { ownerIds: new Set([20]) }, modelManager: slowMgr });
+  const cbRes = await fCb.callback('mdl:deadbeef', { from: { id: 20 } });
+  assert.equal(cbRes.answers[0].text, 'Сжимаю...');
+  assert.equal(cbRes.edits.length, 0);
+  releaseCompact();
+  await fCb.drain();
+  assert.equal(cbRes.edits.length, 1);
+  assert.equal(cbRes.edits[0][0], 'Сжатый вид');
+
+  // 4. toolUse empty fallback, /db on with whitespace, /report author vs reporter, and sticker/video media normalization
+  const toolUseF = fixture({
+    agentImpl: async (run) => {
+      run.meta = { provider: 'p', model: 'm', thinkingLevel: 'low', stopReason: 'toolUse', turns: 8, toolCalls: 8, explicitSilent: false, filesSent: 0 };
+      return '';
+    },
+  });
+  await toolUseF.update('тали найди всё', { message_id: 960 });
+  assert(toolUseF.sent.at(-1)[1].includes('Не хватило шагов'));
+
+  let dbEnabled = false;
+  const dbF = fixture({ settings: { ownerIds: new Set([20]), adminIds: new Set([20]) } });
+  dbF.controller.database = { enabled: () => dbEnabled, setEnabled: (_c, _u, v) => { dbEnabled = v; } };
+  await dbF.update('/db on   ', { from: { id: 20 }, message_id: 961 });
+  assert.equal(dbEnabled, true);
+
+  await dbF.update('/report', { from: { id: 8 }, message_id: 962, reply_to_message: { message_id: 555, from: { id: 77 } } });
+  assert.equal(dbF.alerts.at(-1)[0].decision.reportedUserId, 77);
+  assert.equal(dbF.alerts.at(-1)[0].decision.reportedByUserId, 8);
+
+  // Quoted direct staff order inside a blockquote must NOT execute fast-path staffModerate
+  let directModCalled = false;
+  const quoteF = fixture({ settings: { ownerIds: new Set([20]), adminIds: new Set([20]) } });
+  quoteF.controller.moderation.staffModerate = async () => { directModCalled = true; return { muted: true, seconds: 7200, untilFormatted: '' }; };
+  const quotedText = 'Тали, замуть его на 2 часа — вот что он написал';
+  await quoteF.update(quotedText, {
+    from: { id: 20 }, message_id: 965, reply_to_message: { message_id: 1, from: { id: 5 } },
+    entities: [{ type: 'blockquote', offset: 0, length: 26 }],
+  });
+  assert.equal(directModCalled, false);
+
+  await dbF.update(undefined, { message_id: 963, sticker: { file_id: 's1' } });
+  assert.deepEqual(dbF.controller.context.getMessage(-1, 963).media, { kind: 'sticker' });
+  await dbF.update(undefined, { message_id: 964, video_note: { duration: 12 } });
+  assert.deepEqual(dbF.controller.context.getMessage(-1, 964).media, { kind: 'video_note', duration: 12 });
+});
+
+test('editing UI auto-deletes after UI_AUTO_DELETE_MS, refreshes on interaction, closes on ✖, and restricts editing strictly to Level 1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-tg-ui-'));
+  try {
+    const cfg = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
+      ADMIN_IDS: '10',
+      OWNER_IDS: '20',
+      SANDBOX_IDS: '30',
+      ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'env-key',
+      LLM_BASE_URL: 'https://env.example/v1',
+      LLM_MODEL: 'env-model',
+      WORKER_TOKEN: 'x'.repeat(64),
+      PI_AGENT_DIR: dir,
+    });
+    const mgr = await PiModelManager.create(cfg);
+    const deleted = [];
+    let nextMsgId = 1000;
+
+    const f = fixture({
+      settings: {
+        ownerIds: cfg.ownerIds,
+        adminIds: cfg.adminIds,
+        sandboxIds: cfg.sandboxIds,
+        adminSenderChatIds: cfg.adminSenderChatIds,
+        staffIds: cfg.staffIds,
+        UI_AUTO_DELETE_MS: 55,
+      },
+      modelManager: mgr,
+    });
+    const origSend = f.controller.bot.api.sendMessage;
+    f.controller.bot.api.sendMessage = async (...args) => {
+      await origSend(...args);
+      return { message_id: ++nextMsgId };
+    };
+    f.controller.bot.api.deleteMessage = async (chatId, messageId) => {
+      deleted.push([chatId, messageId]);
+    };
+
+    // 1. L2 admin (10), L3 sandbox (30), and L4 user (40) are all denied /models, /context, and mdl: callbacks
+    for (const uid of [10, 30, 40]) {
+      await f.update('/models', { from: { id: uid }, message_id: 100 + uid });
+      assert(f.sent.at(-1)[1].includes('уровне 1'));
+      await f.update('/context', { from: { id: uid }, message_id: 200 + uid });
+      assert(f.sent.at(-1)[1].includes('уровне 1'));
+      const deniedCb = await f.callback('mdl:deadbeef', { from: { id: uid } });
+      assert.equal(deniedCb.answers[0].show_alert, true);
+      assert(deniedCb.answers[0].text.includes('уровне 1'));
+    }
+
+    // 2. L1 owner opens /models -> message is sent and auto-deleted after UI_AUTO_DELETE_MS
+    await f.update('/models', { from: { id: 20 }, message_id: 301 });
+    const uiMsg1 = nextMsgId;
+    const homeMarkup = f.sent.at(-1)[2].reply_markup;
+    assert(f.sent.at(-1)[1].includes('⚙ Тали · L1'));
+
+    // Interaction at ~25ms resets the 55ms auto-delete timer so it is NOT deleted at 55ms
+    await new Promise((r) => setTimeout(r, 25));
+    const accessBtn = homeMarkup.inline_keyboard.flat().find((b) => b.text === '🛡 Доступ');
+    const cbAccess = await f.callback(accessBtn.callback_data, {
+      from: { id: 20 },
+      callbackQuery: { data: accessBtn.callback_data, message: { message_id: uiMsg1, message_thread_id: 0 } },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    assert(!deleted.some(([, id]) => id === uiMsg1), 'UI message should stay alive after timer refresh');
+
+    // Wait for refreshed timer to expire -> message auto-deletes!
+    await new Promise((r) => setTimeout(r, 40));
+    assert(deleted.some(([c, id]) => c === -1 && id === uiMsg1), 'UI message must auto-delete after timeout');
+
+    // 3. Register new L1 owner (id 99) via Access UI -> old prompt deletes immediately, new result auto-deletes, and user 99 gains L1 access!
+    const addIdBtn = cbAccess.edits[0][1].reply_markup.inline_keyboard.flat().find((b) => b.text === '+ ID');
+    const cbPick = await f.callback(addIdBtn.callback_data, {
+      from: { id: 20 },
+      callbackQuery: { data: addIdBtn.callback_data, message: { message_id: 1500 } },
+    });
+    const l1Btn = cbPick.edits[0][1].reply_markup.inline_keyboard.flat().find((b) => b.text === 'L1 Владелец');
+    await f.callback(l1Btn.callback_data, {
+      from: { id: 20 },
+      callbackQuery: { data: l1Btn.callback_data, message: { message_id: 1500 } },
+    });
+    assert.equal(mgr.hasPendingInput(-1, 20), true);
+    await f.update('99', { from: { id: 20 }, message_id: 302 });
+    const resultMsgId = nextMsgId;
+    assert(deleted.some(([, id]) => id === 1500), 'Old prompt message should be deleted after input');
+    assert.equal(cfg.ownerIds.has(99), true);
+
+    // Newly registered L1 user (99) can now open /models and close it immediately with ✖
+    await f.update('/models', { from: { id: 99 }, message_id: 303 });
+    const user99MenuId = nextMsgId;
+    assert(f.sent.at(-1)[1].includes('⚙ Тали · L1'));
+    const closeBtn = f.sent.at(-1)[2].reply_markup.inline_keyboard.flat().find((b) => b.text === '✖');
+    await f.callback(closeBtn.callback_data, {
+      from: { id: 99 },
+      callbackQuery: { data: closeBtn.callback_data, message: { message_id: user99MenuId } },
+    });
+    assert(deleted.some(([, id]) => id === user99MenuId), 'Close button must delete UI immediately');
+
+    // 4. Pending input is automatically cleared when prompt message expires
+    const l2Btn = cbPick.edits[0][1].reply_markup.inline_keyboard.flat().find((b) => b.text === 'L2 Админ');
+    await f.callback(l2Btn.callback_data, {
+      from: { id: 99 },
+      callbackQuery: { data: l2Btn.callback_data, message: { message_id: 1600 } },
+    });
+    assert.equal(mgr.hasPendingInput(-1, 99), true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert(deleted.some(([, id]) => id === 1600), 'Expired prompt message must auto-delete');
+    assert(deleted.some(([, id]) => id === resultMsgId), 'Result menu message must auto-delete');
+    assert.equal(mgr.hasPendingInput(-1, 99), false, 'Expired prompt must clear pending input');
+
+    await f.controller.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

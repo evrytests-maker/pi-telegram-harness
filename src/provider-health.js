@@ -129,18 +129,30 @@ export class ProviderHealthMonitor {
     this.controllers = new Set();
   }
 
-  _collectTargets() {
+  async _resolveApiKey(providerId, fallbackKey = '') {
+    if (typeof this.modelManager?.runtime?.getAuth === 'function') {
+      try {
+        const res = await this.modelManager.runtime.getAuth(providerId);
+        const key = res?.auth?.apiKey || res?.auth?.token || res?.apiKey || '';
+        if (typeof key === 'string' && key.trim()) return key.trim();
+      } catch { /* fall back to models.json / env */ }
+    }
+    return fallbackKey;
+  }
+
+  async _collectTargets() {
     const targets = new Map();
     const raw = this.modelManager?.readModelsJson?.() || { providers: {} };
     for (const [id, prov] of Object.entries(raw.providers || {})) {
       const api = prov?.api || 'openai-completions';
       const baseUrl = normalizeBaseUrl(prov?.baseUrl || prov?.models?.[0]?.baseUrl || '', api);
       if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) continue;
-      let apiKey = typeof prov?.apiKey === 'string' ? prov.apiKey.trim() : '';
-      if (!apiKey && this.config?.LLM_BASE_URL && this.config?.LLM_API_KEY) {
+      let fallbackKey = typeof prov?.apiKey === 'string' ? prov.apiKey.trim() : '';
+      if (!fallbackKey && this.config?.LLM_BASE_URL && this.config?.LLM_API_KEY) {
         const envUrl = normalizeBaseUrl(this.config.LLM_BASE_URL, this.config.LLM_API || api);
-        if (envUrl === baseUrl) apiKey = String(this.config.LLM_API_KEY).trim();
+        if (envUrl === baseUrl) fallbackKey = String(this.config.LLM_API_KEY).trim();
       }
+      const apiKey = await this._resolveApiKey(id, fallbackKey);
       targets.set(id, { id, api, baseUrl, apiKey, editable: true });
     }
     const active = this.modelManager?.getActive?.();
@@ -149,7 +161,8 @@ export class ProviderHealthMonitor {
       const api = activeModel.api || this.config?.LLM_API || 'openai-completions';
       const baseUrl = normalizeBaseUrl(activeModel.baseUrl, api);
       if (/^https?:\/\//i.test(baseUrl)) {
-        const apiKey = !active.isPiManaged ? String(this.config?.LLM_API_KEY || '').trim() : '';
+        const fallbackKey = !active.isPiManaged ? String(this.config?.LLM_API_KEY || '').trim() : '';
+        const apiKey = await this._resolveApiKey(activeModel.provider, fallbackKey);
         targets.set(activeModel.provider, { id: activeModel.provider, api, baseUrl, apiKey, editable: false });
       }
     } else if (!this.modelManager && this.config?.LLM_BASE_URL) {
@@ -201,6 +214,7 @@ export class ProviderHealthMonitor {
     try {
       const res = await this.fetchImpl(probeUrl, {
         method: 'GET',
+        redirect: 'error',
         headers: this._buildHeaders(target),
         signal: controller.signal,
       });
@@ -223,17 +237,10 @@ export class ProviderHealthMonitor {
           status = 'auth_error';
           ok = false;
           error = `HTTP ${res.status}`;
-        } else if (res.status === 404 || res.status === 405) {
-          // Endpoint reached, provider simply doesn't implement /models.
-          status = 'ok';
-          ok = true;
-        } else if (res.status >= 500) {
+        } else {
           status = 'error';
           ok = false;
           error = `HTTP ${res.status}`;
-        } else {
-          status = 'ok';
-          ok = true;
         }
       }
     } catch (err) {
@@ -291,7 +298,7 @@ export class ProviderHealthMonitor {
     if (this.inFlight) return this.inFlight;
     const run = (async () => {
       try {
-        const targets = this._collectTargets();
+        const targets = await this._collectTargets();
         const activeIds = new Set(targets.map((t) => t.id));
         for (const existingId of [...this.results.keys()]) {
           if (!activeIds.has(existingId)) this.results.delete(existingId);

@@ -29,7 +29,15 @@ export function normalizeMessage(raw) {
     if (entity.type === 'url') return [text.slice(entity.offset, entity.offset + entity.length)];
     return [];
   }).slice(0, 32);
-  const media = raw.photo ? { kind: 'photo' } : raw.document ? { kind: 'document' } : raw.voice ? { kind: 'voice', duration: raw.voice.duration } : undefined;
+  const media = raw.photo ? { kind: 'photo' }
+    : raw.document ? { kind: 'document' }
+    : raw.voice ? { kind: 'voice', duration: raw.voice.duration }
+    : raw.video ? { kind: 'video', duration: raw.video.duration }
+    : raw.video_note ? { kind: 'video_note', duration: raw.video_note.duration }
+    : raw.animation ? { kind: 'animation' }
+    : raw.sticker ? { kind: 'sticker' }
+    : raw.audio ? { kind: 'audio', duration: raw.audio.duration }
+    : undefined;
   const replyRaw = raw.reply_to_message;
   const replyTextRaw = replyRaw ? String(replyRaw.text || replyRaw.caption || '').trim() : '';
   const senderChatId = Number.isSafeInteger(raw.sender_chat?.id) ? raw.sender_chat.id : null;
@@ -129,23 +137,31 @@ const RU_MONTHS = {
   январ: 1, феврал: 2, март: 3, апрел: 4, ма: 5, июн: 6, июл: 7, август: 8, сентябр: 9, октябр: 10, ноябр: 11, декабр: 12,
 };
 
+const DIRECT_ORDER_DISQUALIFY_RE = /\?|(?:^|[^\p{L}\p{N}_])(?:не|нет|ненадо|не\s+надо|передумал\p{L}*|отмена|не\s+стоит|не\s+нужно|если|разве|ли|почему|зачем|можно\s+ли|стоит\s+ли|положен\p{L}*)(?=$|[^\p{L}\p{N}_])/iu;
+const DIRECT_ORDER_UNPARSED_DURATION_RE = /(?:^|\s)(?:до\s+\S|на\s+(?:пар\p{L}*|нескольк\p{L}*|пол\p{L}*|сут\p{L}*|ден\p{L}*|дн\p{L}*|час\p{L}*|мин\p{L}*|сек\p{L}*|недел\p{L}*|месяц\p{L}*|год\p{L}*|\d+\s*\S))/iu;
+
 /**
  * Deterministic code fast-path for direct admin/owner moderation orders to Tali
- * (e.g. "Тали, замуть этого пидрилу на 2 часа / до 25 ноября / до 25.11.2026 18:00").
+ * (e.g. "Тали, замуть этого чела на 2 часа / до 25 ноября / до 25.11.2026 18:00").
+ * Strictly rejects questions, negations, ambiguous durations, and never fast-paths `ban`
+ * (bans always go through LLM + system-level `canUnlockBan` gate).
  * Returns null if phrasing is complex/ambiguous so the LLM handles it via staff_moderate.
  */
 export function parseDirectStaffOrder(text, { targetId, now = Date.now(), tzOffsetMinutes = 180 } = {}) {
   if (!Number.isSafeInteger(targetId) || targetId <= 0) return null;
   const s = String(text || '').trim();
-  const body = s.replace(/^\s*(?:(?:привет|эй|слушай|hey|hi)[\s,!:—-]+)?(?:тали|tali|@[a-z0-9_]+)[\s,!:—-]*/iu, '').trim();
+  if (!s || DIRECT_ORDER_DISQUALIFY_RE.test(s)) return null;
+  const body = s
+    .replace(/^\s*(?:(?:привет|эй|слушай|hey|hi)[\s,!:—-]+)?(?:тали|таля|талик|таличк\p{L}*|талюш\p{L}*|tali|@[a-z0-9_]+)[\s,!:—-]*/iu, '')
+    .replace(/^(?:(?:пожалуйста|пж|плиз|давай|быстро|срочно)[\s,!:—-]+)+/iu, '')
+    .trim();
   if (!body) return null;
   let action = null;
-  if (/(?:^|\s)(?:сними|очисти|убери)\s+варн/iu.test(body)) action = 'clearwarns';
-  else if (/(?:^|\s)(?:размуть|размутить|анмут|сними\s+мут)(?=$|[\s,.!?])/iu.test(body)) action = 'unmute';
-  else if (/(?:^|\s)(?:разбань|разбанить|анбан)(?=$|[\s,.!?])/iu.test(body)) action = 'unban';
-  else if (/(?:^|\s)(?:замуть|замутить|муть|мут|заткни)(?=$|[\s,.!?])/iu.test(body)) action = 'mute';
-  else if (/(?:^|\s)(?:варн|пред|предупреждение|заварн\p{L}*)(?=$|[\s,.!?])/iu.test(body)) action = 'warn';
-  else if (/(?:^|\s)(?:забань|забанить|бан)(?=$|[\s,.!?])/iu.test(body)) action = 'ban';
+  if (/^(?:сними|очисти|убери)\s+варн\p{L}*(?=$|[\s,.!])/iu.test(body)) action = 'clearwarns';
+  else if (/^(?:размуть|размутить|анмут|сними\s+мут)(?=$|[\s,.!])/iu.test(body)) action = 'unmute';
+  else if (/^(?:разбань|разбанить|анбан)(?=$|[\s,.!])/iu.test(body)) action = 'unban';
+  else if (/^(?:замуть|замутить|заткни)(?=$|[\s,.!])/iu.test(body)) action = 'mute';
+  else if (/^(?:выдай\s+варн|дай\s+варн|заварн\p{L}*)(?=$|[\s,.!])/iu.test(body)) action = 'warn';
   if (!action) return null;
 
   if (['clearwarns', 'unmute', 'unban'].includes(action)) {
@@ -186,13 +202,14 @@ export function parseDirectStaffOrder(text, { targetId, now = Date.now(), tzOffs
       seconds = n * mult;
     } else if (relShort) {
       seconds = duration(`${relShort[1]}${relShort[2]}`);
-    } else if (action === 'mute') {
-      return null; // Let LLM handle ambiguous mute phrasing like "до следующей пятницы"
+    } else if (action === 'mute' || DIRECT_ORDER_UNPARSED_DURATION_RE.test(body)) {
+      return null; // Never fall back to permanent/null duration when a duration phrase could not be parsed.
     }
   } catch {
     return null;
   }
   if (action === 'mute' && (!Number.isInteger(seconds) || seconds < 60 || seconds > 31536000)) return null;
+  if (action === 'warn' && seconds !== null && (!Number.isInteger(seconds) || seconds < 30 || seconds > 31536000)) return null;
   return { action, userId: targetId, seconds, reason };
 }
 
@@ -209,13 +226,59 @@ export class TelegramController {
       maxConcurrent: maxNormal <= 0 ? 0 : (config.EMERGENCY_MAX_CONCURRENT ?? 3),
       maxPerChat: config.EMERGENCY_PER_CHAT_MAX ?? 3,
     });
-    this.active = new Set(); this.running = 0; this.ocrPending = 0; this.linkPending = 0;
+    this.running = 0; this.ocrPending = 0; this.linkPending = 0;
     this.activeReviews = new Map(); this.followUps = new Map();
     this.reacted = new Map();
     this.rateLimits = new Map();
     this.tasks = new Set(); this.stopping = false;
     this.pendingContext = new Map();
+    this.ephemeralUiMessages = new Map();
     this.sequence = 0;
+  }
+
+  _uiAutoDeleteMs() {
+    const raw = Number(this.config?.UI_AUTO_DELETE_MS);
+    return Number.isFinite(raw) && raw > 0 ? raw : 30000;
+  }
+
+  _cancelUiAutoDelete(chatId, messageId) {
+    if (!Number.isSafeInteger(messageId)) return;
+    const key = `${chatId}:${messageId}`;
+    const entry = this.ephemeralUiMessages.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.ephemeralUiMessages.delete(key);
+  }
+
+  _scheduleUiAutoDelete(chatId, messageId, { userId = null, clearPending = true } = {}) {
+    if (this.stopping || !Number.isSafeInteger(messageId)) return;
+    const key = `${chatId}:${messageId}`;
+    this._cancelUiAutoDelete(chatId, messageId);
+    while (this.ephemeralUiMessages.size >= 64) {
+      const oldestKey = this.ephemeralUiMessages.keys().next().value;
+      const oldest = this.ephemeralUiMessages.get(oldestKey);
+      if (oldest) clearTimeout(oldest.timer);
+      this.ephemeralUiMessages.delete(oldestKey);
+    }
+    const timer = setTimeout(() => {
+      this.ephemeralUiMessages.delete(key);
+      if (clearPending && Number.isSafeInteger(userId)) {
+        this.modelManager?.clearPendingInput?.(chatId, userId, messageId);
+      }
+      this.bot.api.deleteMessage?.(chatId, messageId)?.catch?.(() => {});
+    }, this._uiAutoDeleteMs());
+    timer.unref?.();
+    this.ephemeralUiMessages.set(key, { chatId, messageId, userId, timer });
+  }
+
+  async _deleteUiMessageNow(chatId, messageId, userId = null) {
+    this._cancelUiAutoDelete(chatId, messageId);
+    if (Number.isSafeInteger(userId)) {
+      this.modelManager?.clearPendingInput?.(chatId, userId, messageId);
+    }
+    if (Number.isSafeInteger(messageId)) {
+      await this.bot.api.deleteMessage?.(chatId, messageId)?.catch?.(() => {});
+    }
   }
 
   _sessionHooks(chatId, threadId = 0) {
@@ -323,16 +386,53 @@ export class TelegramController {
       const isOwner = Boolean(fromId && effectiveOwners.has(fromId));
       const mdlMatch = /^mdl:([a-f0-9]{8})$/.exec(ctx.callbackQuery.data);
       if (mdlMatch) {
-        if (!isOwner) return ctx.answerCallbackQuery({ text: 'Только владелец бота (OWNER_IDS)', show_alert: true });
+        if (!isOwner) return ctx.answerCallbackQuery({ text: 'Редактирование Тали доступно только на уровне 1 (Владелец, OWNER_IDS)', show_alert: true });
         if (!this.modelManager) return ctx.answerCallbackQuery({ text: 'Менеджер моделей не подключён', show_alert: true });
+        const msgId = ctx.callbackQuery?.message?.message_id;
+        const threadId = ctx.callbackQuery?.message?.message_thread_id || 0;
+        const chatType = ctx.chat?.type || (chatId < 0 ? 'group' : 'private');
+        const hooks = { ...this._sessionHooks(chatId, threadId), chatType, promptMessageId: msgId };
+        const op = this.modelManager.getCallbackOp?.(mdlMatch[1]);
+        if (op === 'close') {
+          this.modelManager.clearPendingInput?.(chatId, fromId);
+          await ctx.answerCallbackQuery({ text: 'Закрыто' }).catch(() => {});
+          await this._deleteUiMessageNow(chatId, msgId, fromId);
+          return;
+        }
+        if (Number.isSafeInteger(msgId)) {
+          this._scheduleUiAutoDelete(chatId, msgId, { userId: fromId });
+        }
+        if (op === 'ping_all' || op === 'refresh' || op === 'ctx_compact') {
+          const ack = op === 'ctx_compact' ? 'Сжимаю...' : op === 'ping_all' ? 'Пингую...' : 'Обновляю...';
+          await ctx.answerCallbackQuery({ text: ack }).catch(() => {});
+          this.launch(async () => {
+            try {
+              const res = await this.modelManager.handleCallback(mdlMatch[1], chatId, fromId, hooks);
+              if (res?.close) {
+                await this._deleteUiMessageNow(chatId, msgId, fromId);
+                return;
+              }
+              if (res?.view) {
+                await ctx.editMessageText(res.view.text, { reply_markup: res.view.reply_markup }).catch(() => {});
+                if (Number.isSafeInteger(msgId)) this._scheduleUiAutoDelete(chatId, msgId, { userId: fromId });
+              }
+            } catch (error) {
+              this.logger.warn?.({ chatId, op, err: redactSecrets(error?.message || String(error)).slice(0, 180) }, 'Background callback action failed');
+            }
+          });
+          return;
+        }
         try {
-          const threadId = ctx.callbackQuery?.message?.message_thread_id || 0;
-          const hooks = this._sessionHooks(chatId, threadId);
-          const { toast, view } = await this.modelManager.handleCallback(mdlMatch[1], chatId, fromId, hooks);
-          await ctx.answerCallbackQuery({ text: toast });
-          if (view) await ctx.editMessageText(view.text, { reply_markup: view.reply_markup }).catch(() => {});
+          const res = await this.modelManager.handleCallback(mdlMatch[1], chatId, fromId, hooks);
+          await ctx.answerCallbackQuery({ text: res?.toast || 'Ок' });
+          if (res?.close) {
+            await this._deleteUiMessageNow(chatId, msgId, fromId);
+          } else if (res?.view) {
+            await ctx.editMessageText(res.view.text, { reply_markup: res.view.reply_markup }).catch(() => {});
+            if (Number.isSafeInteger(msgId)) this._scheduleUiAutoDelete(chatId, msgId, { userId: fromId });
+          }
         } catch (error) {
-          await ctx.answerCallbackQuery({ text: String(error.message || 'Ошибка').slice(0, 180), show_alert: true });
+          await ctx.answerCallbackQuery({ text: redactSecrets(error?.message || 'Ошибка').slice(0, 180), show_alert: true });
         }
         return;
       }
@@ -365,21 +465,38 @@ export class TelegramController {
       message.isAdmin = message.isOwner || isTrustedAdminChat || (!message.anonymous && this.config.adminIds.has(message.userId));
       message.hasSandbox = message.isAdmin || (!message.anonymous && Boolean(this.config.sandboxIds?.has(message.userId)));
       message.accessLevel = message.isOwner ? 1 : message.isAdmin ? 2 : message.hasSandbox ? 3 : 4;
-      // Owner pending input for /models inline editor (works safely in private DM or group; auto-deletes secrets).
+      // Level 1 (Owner) pending input for /models & /context inline editor (auto-deletes UI after 30s).
       if (message.isOwner && !raw.edit_date && this.modelManager?.hasPendingInput?.(message.chatId, message.userId) && !message.text.startsWith('/')) {
+        const sensitivePending = Boolean(this.modelManager?.isPendingSensitive?.(message.chatId, message.userId));
         this.launch(async () => {
+          let res = null;
           try {
-            const hooks = this._sessionHooks(message.chatId, message.threadId);
-            const res = await this.modelManager.consumePendingInput(message.chatId, message.userId, message.text, hooks);
-            if (res?.sensitive) await this.bot.api.deleteMessage(message.chatId, message.messageId).catch(() => {});
+            const hooks = { ...this._sessionHooks(message.chatId, message.threadId), chatType: message.chatType };
+            res = await this.modelManager.consumePendingInput(message.chatId, message.userId, message.text, hooks);
+            if (Number.isSafeInteger(res?.promptMessageId)) {
+              await this._deleteUiMessageNow(message.chatId, res.promptMessageId);
+            }
             if (res?.view) {
-              await this.bot.api.sendMessage(message.chatId, `${res.summary}\n\n${res.view.text}`, {
+              const sent = await this.bot.api.sendMessage(message.chatId, `${res.summary}\n\n${res.view.text}`, {
                 ...(message.threadId ? { message_thread_id: message.threadId } : {}),
                 reply_markup: res.view.reply_markup,
               });
+              if (Number.isSafeInteger(sent?.message_id)) {
+                this._scheduleUiAutoDelete(message.chatId, sent.message_id, { userId: message.userId });
+              }
             }
           } catch (error) {
-            await sendText(this.bot.api, message.chatId, `Ошибка: ${error.message}`, { threadId: message.threadId });
+            const safeErr = redactSecrets(error?.message || 'Ошибка ввода');
+            const errSent = await sendText(this.bot.api, message.chatId, `Ошибка: ${safeErr}`, { threadId: message.threadId });
+            for (const item of errSent || []) {
+              if (Number.isSafeInteger(item?.message_id)) {
+                this._scheduleUiAutoDelete(message.chatId, item.message_id, { clearPending: false });
+              }
+            }
+          } finally {
+            if (sensitivePending || res?.sensitive) {
+              await this.bot.api.deleteMessage(message.chatId, message.messageId).catch(() => {});
+            }
           }
         });
         return;
@@ -434,7 +551,7 @@ export class TelegramController {
         const directTarget = Number.isSafeInteger(message.replyToUserId) && message.replyToUserId !== message.userId
           ? message.replyToUserId
           : (message.mentionedUserIds.length === 1 ? message.mentionedUserIds[0] : null);
-        const directOrder = parseDirectStaffOrder(message.text, { targetId: directTarget });
+        const directOrder = parseDirectStaffOrder(message.authoredText, { targetId: directTarget });
         if (directOrder && typeof this.moderation?.staffModerate === 'function') {
           this.reactTriggered(message);
           this.launch(async () => {
@@ -543,7 +660,7 @@ export class TelegramController {
     const messageKey = `${run.message.chatId}:${run.message.messageId}`;
     const explicitCooldownMs = (run.isAdmin || run.isOwner) ? Math.min(c.EXPLICIT_COOLDOWN_MS, 2000) : c.EXPLICIT_COOLDOWN_MS;
     const canReplaceQueued = run.explicit && !run.decision.urgent && this.queue.hasQueuedExplicit(chatKey, run.message.userId);
-    if (run.explicit && !canReplaceQueued && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, explicitCooldownMs)) {
+    if (run.explicit && !run.decision.urgent && !canReplaceQueued && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, explicitCooldownMs)) {
       this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, cooldownMs: explicitCooldownMs }, 'Explicit request skipped by cooldown');
       return;
     }
@@ -552,9 +669,9 @@ export class TelegramController {
     // a busy primary Tali when urgent threats/doxxing or hot crisis incidents occur.
     const primaryBusy = this.queue.isActive(chatKey);
     const fastTrack = this.emergencySwarm.shouldFastTrack(run, { primaryBusy, chatTemperature });
+    const messageCurrentlyActive = this.activeReviews.has(messageKey) || this.emergencySwarm.isMessageActive(messageKey);
     if (fastTrack) {
-      if (run.decision.shouldInvoke
-        && (run.replacesActive || this.activeReviews.has(messageKey) || this.emergencySwarm.isMessageActive(messageKey))) {
+      if (run.decision.shouldInvoke && messageCurrentlyActive) {
         this.followUps.set(messageKey, { ...run, explicit: false, replacesActive: false });
         return;
       }
@@ -609,8 +726,7 @@ export class TelegramController {
       }, 'Emergency swarm saturated; falling back to urgent queue');
     }
 
-    if (this.queue.isActive(chatKey) && run.decision.shouldInvoke
-      && (run.replacesActive || this.activeReviews.has(messageKey))) {
+    if (run.decision.shouldInvoke && (this.activeReviews.has(messageKey) || this.emergencySwarm.isMessageActive(messageKey))) {
       this.followUps.set(messageKey, { ...run, explicit: false, replacesActive: false });
       return;
     }
@@ -755,7 +871,9 @@ export class TelegramController {
           }, 'Explicit run produced empty text without SILENT or files');
           finalText = meta.stopReason === 'length'
             ? 'Ой, я слишком долго думала и не уложилась в лимит ответа — спроси ещё раз или чуть короче :)'
-            : 'Модель вернула пустой ответ — попробуй переспросить :(';
+            : (meta.stopReason === 'toolUse' || (meta.turns >= (this.config.LLM_MAX_TURNS ?? 8) && meta.toolCalls > 0))
+              ? 'Не хватило шагов, чтобы закончить — уточни или попроси продолжить :)'
+              : 'Модель вернула пустой ответ — попробуй переспросить :(';
         }
         const published = await stream.finalize(finalText);
         if (published && Number.isSafeInteger(stream.publishedMessageId) && stream.publishedMessageId > 0) {
@@ -835,24 +953,14 @@ export class TelegramController {
       if (this.activeReviews.get(messageKey) === run) this.activeReviews.delete(messageKey);
       const followUp = this.followUps.get(messageKey);
       if (followUp) this.followUps.delete(messageKey);
-      if (followUp && !this.stopping && this.context.isCurrent(followUp.message)) {
-        const enqFollowUp = this.queue.enqueue(chatKey, {
-          userId: followUp.message.userId,
-          messageId: followUp.message.messageId,
-          urgent: Boolean(followUp.decision?.urgent),
-          explicit: false,
-          isFollowUp: true,
-          payload: followUp,
-        });
-        if (enqFollowUp.status === 'rejected') {
-          this.launch(() => this.moderation.ping(followUp, 'review'));
-        }
-      }
       const nextList = this.queue.complete(chatKey);
       this.running = this.queue.runningCount();
       if (!this.stopping) {
         for (const next of nextList) {
           this.launch(() => this._executeRun(next.chatKey, next.item.payload));
+        }
+        if (followUp && this.context.isCurrent(followUp.message)) {
+          this.launch(() => this.invoke({ ...followUp, contextReady: true }));
         }
       }
     }
@@ -864,7 +972,7 @@ export class TelegramController {
       return {
         level: 1,
         title: 'Уровень 1 — Полный контроль (Владелец)',
-        rights: 'полный доступ (модерация через Тали, песочница + файлы, /models, /context, /db, иммунитет от детектора и санкций)',
+        rights: 'полный доступ (модерация через Тали, песочница + файлы, редактирование Тали /models /context /db и управление доступом ID, иммунитет от детектора и санкций)',
       };
     }
     if (isTrustedAdminChat || (Number.isSafeInteger(senderChatId) && this.config.adminSenderChatIds?.has(senderChatId)) || (!senderChatId && this.config.adminIds.has(userId))) {
@@ -942,34 +1050,50 @@ export class TelegramController {
         '/status — ваш профиль, права, активные варны (лимит 3/3 -> автомут 24 ч) и статистика',
         '',
         'Администраторам: /status [реплай/@user/ID] и приказы Тали обычным текстом ответом на сообщение («Тали, замуть его на 2 часа», «Тали, замуть до 25 ноября», «Тали, дай варн на 3 дня», «размуть», «сними варны», «забань»).',
-        'Владельцу: /models — выбор модели, effort и провайдеров Pi; /context — лимит контекста сессии, автокомпакт и сброс (ключи лучше вводить в ЛС с ботом).',
+        'Уровень 1 (Владелец): /models — модели, effort, пинг и доступ ID; /context — контекст и автокомпакт (интерфейс удаляется через 30 сек).',
       ].join('\n'));
     }
     if (name === 'report' || name === 'ping') {
       if (!this.cooldown.take(`ping:${message.chatId}:${message.userId}`, 60000)) return;
-      const reportedId = raw.reply_to_message?.message_id || message.messageId;
-      return this.moderation.ping({ message, decision: { evidenceMessageIds: [reportedId] } }, 'review');
+      const repliedMsg = raw.reply_to_message;
+      const reportedId = repliedMsg?.message_id || message.messageId;
+      const reportedUserId = Number.isSafeInteger(repliedMsg?.from?.id) && repliedMsg.from.id > 0 ? repliedMsg.from.id : null;
+      return this.moderation.ping({
+        message,
+        decision: {
+          evidenceMessageIds: [reportedId],
+          ...(reportedUserId ? { reportedUserId, reportedByUserId: message.userId } : {}),
+        },
+      }, 'review');
     }
     if (name === 'models') {
-      if (!message.isOwner) return reply('Управление моделями доступно только владельцу бота (OWNER_IDS).');
+      if (!message.isOwner) return reply('Редактирование Тали доступно только на уровне 1 — Владелец (OWNER_IDS).');
       if (!this.modelManager) return reply('Менеджер моделей Pi не инициализирован.');
       const view = await this.modelManager.renderHome();
-      return this.bot.api.sendMessage(message.chatId, view.text, {
+      const sent = await this.bot.api.sendMessage(message.chatId, view.text, {
         ...(message.threadId ? { message_thread_id: message.threadId } : {}),
         reply_markup: view.reply_markup,
       });
+      if (Number.isSafeInteger(sent?.message_id)) {
+        this._scheduleUiAutoDelete(message.chatId, sent.message_id, { userId: message.userId });
+      }
+      return sent;
     }
     if (name === 'context') {
-      if (!message.isOwner) return reply('Настройки контекста и автокомпакта доступны только владельцу бота (OWNER_IDS).');
+      if (!message.isOwner) return reply('Настройки контекста доступны только на уровне 1 — Владелец (OWNER_IDS).');
       if (!this.modelManager || typeof this.modelManager.renderContextMenu !== 'function') {
         return reply('Меню контекста недоступно.');
       }
       const stats = this.agent?.getSessionStats?.(message.chatId, message.threadId) || null;
       const view = await this.modelManager.renderContextMenu(stats);
-      return this.bot.api.sendMessage(message.chatId, view.text, {
+      const sent = await this.bot.api.sendMessage(message.chatId, view.text, {
         ...(message.threadId ? { message_thread_id: message.threadId } : {}),
         reply_markup: view.reply_markup,
       });
+      if (Number.isSafeInteger(sent?.message_id)) {
+        this._scheduleUiAutoDelete(message.chatId, sent.message_id, { userId: message.userId });
+      }
+      return sent;
     }
     if (name === 'status') {
       let targetId = message.userId;
@@ -1036,8 +1160,9 @@ export class TelegramController {
         return reply(JSON.stringify(this.detector.snapshot(message.chatId, userId), null, 2).slice(0, 10000));
       }
       if (name === 'db') {
-        if (!['on', 'off', 'status'].includes(args)) return reply('/db on|off|status');
-        if (args !== 'status') this.database.setEnabled(message.chatId, message.userId, args === 'on');
+        const mode = args.trim();
+        if (!['on', 'off', 'status'].includes(mode)) return reply('/db on|off|status');
+        if (mode !== 'status') this.database.setEnabled(message.chatId, message.userId, mode === 'on');
         return reply(`SQL-заметки: ${this.database.enabled(message.chatId) ? 'включены' : 'выключены'}. Профили и варны сохраняются постоянно.`);
       }
       return reply('Неизвестная команда. /help');
@@ -1051,6 +1176,8 @@ export class TelegramController {
     this.stopping = true;
     for (const pending of this.pendingContext.values()) clearTimeout(pending.timer);
     this.pendingContext.clear();
+    for (const ui of this.ephemeralUiMessages.values()) clearTimeout(ui.timer);
+    this.ephemeralUiMessages.clear();
     this.queue.clear();
     this.emergencySwarm.clear();
     this.running = this.queue.runningCount();

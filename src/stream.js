@@ -1,4 +1,4 @@
-import { extractRetryAfterSec, formatDurationRu, sendText } from './util.js';
+import { extractRetryAfterSec, formatDurationRu, sendText, sliceUtf16Safe, splitUtf16Safe } from './util.js';
 
 export const TOOL_LABELS = {
   read_context: 'читаю контекст чата...',
@@ -325,6 +325,7 @@ export class TelegramLiveStream {
     if (event.type === 'thinking') {
       if (this.latestText) return;
       this._clearThinkingTimer();
+      const hadRetryNotice = Boolean(this.retryNotice);
       this.retryNotice = '';
       if (this.steps.length === 0) {
         if (!this.thinkingActive) {
@@ -332,9 +333,14 @@ export class TelegramLiveStream {
           this.animFrame = 0;
           this._startAnimTimer();
           this._scheduleFlush(true);
+        } else if (hadRetryNotice) {
+          this.animFrame = 0;
+          this._startAnimTimer();
+          this._scheduleFlush(false);
         }
       } else if (this.steps.every((s) => s.done)) {
         this._startAnimTimer();
+        if (hadRetryNotice) this._scheduleFlush(false);
       }
       return;
     }
@@ -519,7 +525,7 @@ export class TelegramLiveStream {
       return;
     }
     if (this.useDraft) {
-      const slice = text.slice(0, 4096);
+      const slice = sliceUtf16Safe(text, 4096);
       if (slice === this.lastSentText) return;
       try {
         await this.api.sendMessageDraft(this.chatId, this.draftId, slice, this._threadOpts());
@@ -535,7 +541,7 @@ export class TelegramLiveStream {
       }
     }
     if (!this.useGroupEdit || this.stopped || !this.isCurrent()) return;
-    const slice = text.slice(0, 3500);
+    const slice = sliceUtf16Safe(text, 3500);
     if (!this.previewMessageId) {
       try {
         const msg = await this.api.sendMessage(this.chatId, slice, {
@@ -593,12 +599,9 @@ export class TelegramLiveStream {
       await this._deletePreview();
       return false;
     }
-    const input = String(finalText).slice(0, 12000);
+    const input = sliceUtf16Safe(finalText, 12000);
     if (this.previewMessageId) {
-      const chunks = [];
-      for (let offset = 0; offset < input.length; offset += 3500) {
-        chunks.push(input.slice(offset, offset + 3500));
-      }
+      const chunks = splitUtf16Safe(input, 3500);
       let editedOk = true;
       if (chunks[0] !== this.lastSentText) {
         try {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Moderation } from '../src/moderation.js';
+import { Moderation, canUnlockBan } from '../src/moderation.js';
 import { AdminDatabase } from '../src/database.js';
 
 function fixture() {
@@ -202,4 +202,131 @@ test('staffModerate executes natural-language mute until date and persistent 3-w
     assert.equal(okBan.banned, true);
     assert.deepEqual(banned, [50]);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('canUnlockBan rejects questions and negations while allowing direct staff ban orders', () => {
+  const mk = (authoredText) => ({
+    explicit: true, isAdmin: true,
+    message: { userId: 10, anonymous: false, text: authoredText, authoredText },
+  });
+  const isStaff = (id) => id === 10;
+  assert.equal(canUnlockBan(mk('Тали, а за это бан не положен?'), isStaff), false);
+  assert.equal(canUnlockBan(mk('Тали, не бань его, это шутка'), isStaff), false);
+  assert.equal(canUnlockBan(mk('Тали, не забань его случайно'), isStaff), false);
+  assert.equal(canUnlockBan(mk('Тали, зачем ему бан?'), isStaff), false);
+  assert.equal(canUnlockBan(mk('Тали, забань этого спамера'), isStaff), true);
+  assert.equal(canUnlockBan(mk('Тали, разбань его'), isStaff), true);
+});
+
+test('personal_data from already restricted user still deletes message and notifies admins', async () => {
+  const deleted = [];
+  const sent = [];
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), adminUsernames: ['adm'], ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300 },
+    database: { enabled: () => false }, now: () => 100000,
+    api: {
+      getChatMember: async () => ({ status: 'restricted', user: { id: 5 } }),
+      deleteMessage: async (chatId, msgId) => { deleted.push([chatId, msgId]); },
+      restrictChatMember: async () => { throw new Error('Should not re-restrict'); },
+      sendMessage: async (_c, text) => { sent.push(text); },
+    },
+  });
+  const run = {
+    message: { chatId: -1, userId: 5, messageId: 77, timestamp: 100000 },
+    decision: { urgent: true, urgentCategories: ['personal_data'], urgentEvidenceMessageIds: [77], evidenceMessageIds: [77] },
+    isCurrent: () => true,
+  };
+  const res = await moderation.emergencyMute(run, 'personal_data');
+  assert.equal(res.muted, false);
+  assert.equal(res.alreadyRestricted, true);
+  assert.equal(res.deleted, true);
+  assert.deepEqual(res.deletedMessageIds, [77]);
+  assert.deepEqual(deleted, [[-1, 77]]);
+  assert(sent.length >= 1);
+});
+
+test('ping failure inside propose keeps pending buttons alive and ping failure does not consume cooldown', async () => {
+  let sendCount = 0;
+  let banned = 0;
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300 },
+    database: { enabled: () => false }, now: () => 100000,
+    api: {
+      getChatMember: async () => ({ status: 'member', user: { id: 5 } }),
+      banChatMember: async () => { banned++; },
+      sendMessage: async () => {
+        sendCount++;
+        if (sendCount === 2) throw new Error('Temporary Telegram timeout on ping');
+      },
+    },
+  });
+  const run = {
+    message: { chatId: -1, userId: 5, messageId: 10, timestamp: 100000 },
+    decision: { urgent: false, evidenceMessageIds: [10] },
+    visibleUserIds: new Set([5]),
+    isCurrent: () => true,
+  };
+  await moderation.propose(run, { action: 'ban', userId: 5, category: 'review' });
+  assert.equal(moderation.pending.size, 1);
+  // Ping failed -> cooldown was NOT consumed, so subsequent ping succeeds immediately
+  const retryPing = await moderation.ping(run, 'review');
+  assert.equal(retryPing.notified, true);
+  // Confirming the pending button still works!
+  const id = [...moderation.pending.keys()][0];
+  const confirmed = await moderation.confirm({ id, accepted: true, actorId: 1, chatId: -1 });
+  assert.equal(confirmed.banned, true);
+  assert.equal(banned, 1);
+});
+
+test('parallel staffModerate and emergencyMute on the same target serialize via withTargetLock and unmute clears independent restrictions', async () => {
+  const order = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let unmuteArgs = null;
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), ownerIds: new Set([1]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300 },
+    database: { enabled: () => false }, now: () => 100000,
+    api: {
+      getChatMember: async () => ({ status: 'member', user: { id: 5 } }),
+      restrictChatMember: async (_c, _u, perms, opts) => {
+        inFlight++;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        order.push(opts.use_independent_chat_permissions === false ? 'unmute' : 'mute');
+        if (opts.use_independent_chat_permissions === false) unmuteArgs = { perms, opts };
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight--;
+      },
+      sendMessage: async () => {},
+    },
+  });
+  const staffRun = {
+    explicit: true, isAdmin: true, isOwner: true, visibleUserIds: new Set([5]), isCurrent: () => true,
+    message: { chatId: -1, userId: 1, messageId: 10, timestamp: 100000, anonymous: false },
+  };
+  const emgRun = {
+    message: { chatId: -1, userId: 5, messageId: 11, timestamp: 100000 },
+    decision: { urgent: true, urgentCategories: ['threat'], urgentEvidenceMessageIds: [11], evidenceMessageIds: [11] },
+    isCurrent: () => true,
+  };
+  await Promise.all([
+    moderation.staffModerate(staffRun, { action: 'mute', userId: 5, seconds: 600 }),
+    moderation.emergencyMute(emgRun, 'threat'),
+  ]);
+  assert.equal(maxConcurrent, 1);
+  assert.equal(order.length, 2);
+
+  await moderation.staffModerate(staffRun, { action: 'unmute', userId: 5 });
+  assert.equal(unmuteArgs.opts.use_independent_chat_permissions, false);
+  assert.equal(unmuteArgs.perms.can_send_messages, true);
+  assert.equal(unmuteArgs.perms.can_send_photos, true);
+
+  // /report ping distinguishes reported message author from reporter
+  const pingTexts = [];
+  moderation.api.sendMessage = async (_c, text) => { pingTexts.push(text); };
+  await moderation.ping({
+    message: { chatId: -1, userId: 8, messageId: 99 },
+    decision: { evidenceMessageIds: [55], reportedUserId: 77, reportedByUserId: 8 },
+  }, 'review', true);
+  assert(pingTexts[0].includes('tg://user?id=77'));
+  assert(pingTexts[0].includes('жалоба от:') && pingTexts[0].includes('tg://user?id=8'));
 });

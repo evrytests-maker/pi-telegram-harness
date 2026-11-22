@@ -1,8 +1,7 @@
 import { basename } from 'node:path';
 import { InputFile } from 'grammy';
 import { Agent } from '@earendil-works/pi-agent-core';
-import { get_encoding } from 'tiktoken';
-import { createModels, createProvider, getSupportedThinkingLevels, normalizeContext } from '@earendil-works/pi-ai';
+import { contentText, createModels, createProvider, getSupportedThinkingLevels, normalizeContext } from '@earendil-works/pi-ai';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
@@ -79,7 +78,7 @@ export function createModelRuntime(config) {
 
 function extractReadablePromptSnippet(msg) {
   const raw = Array.isArray(msg?.content)
-    ? msg.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+    ? contentText(msg.content.filter((b) => b?.type === 'text' && typeof b.text === 'string'))
     : String(msg?.content || '');
   if (msg?.role !== 'user') return raw;
   try {
@@ -202,11 +201,9 @@ export class HarnessAgent {
     if (result?.stopReason === 'error' || result?.stopReason === 'aborted') {
       throw new Error(result.errorMessage || 'Compaction summary failed');
     }
-    const text = (result?.content || [])
-      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('\n')
-      .trim();
+    const text = contentText(
+      (result?.content || []).filter((b) => b?.type === 'text' && typeof b.text === 'string'),
+    ).trim();
     if (!text) throw new Error('Empty compaction summary');
     return text;
   }
@@ -314,9 +311,8 @@ export class HarnessAgent {
       if (!this.database) throw new Error('Administrator database is not configured');
       tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
     }
-    const encoder = get_encoding('cl100k_base');
     // Sandbox workspace task tools (bash/files/send_file) are available to explicit Level 1..3 requests.
-    // Sessions persist across turns in the same chat until idle timeout or explicit reset.
+    // Initialization is lazy: the worker session is created/extended only upon the first actual Pi tool or send_file call.
     const chatKey = `${run.message.chatId}:${run.message.threadId || 0}`;
     const allowedPi = (!emergencyMode && run.explicit && hasSandbox) ? allowedPiTools(c) : [];
     const cachedPiSessionId = allowedPi.length ? this.piSessions.get(chatKey) : undefined;
@@ -325,10 +321,13 @@ export class HarnessAgent {
       instructions: toolInstructions,
       allowed: allowedPi,
       sessionId: cachedPiSessionId,
+      lazy: true,
+      onSessionCreated: (id) => {
+        this.piSessions.set(chatKey, id);
+        while (this.piSessions.size > 32) this.piSessions.delete(this.piSessions.keys().next().value);
+      },
     });
     if (pi) {
-      this.piSessions.set(chatKey, pi.sessionId);
-      while (this.piSessions.size > 32) this.piSessions.delete(this.piSessions.keys().next().value);
       tools.push(...pi.tools);
       if (this.api && typeof this.api.sendDocument === 'function' && typeof this.worker?.readPiFile === 'function') {
         tools.push(tool('send_file', {
@@ -471,15 +470,23 @@ export class HarnessAgent {
     let thinkingEmitted = false;
     let hadThinking = false;
     const unlimitedStaff = Boolean(!emergencyMode && run.explicit && isAdmin);
-    const runTimeoutMs = emergencyMode
+    const maxRetries = c.LLM_MAX_RETRIES ?? 3;
+    const baseRunTimeoutMs = emergencyMode
       ? Math.min(c.LLM_TIMEOUT_MS, c.EMERGENCY_TIMEOUT_MS ?? 30000)
       : (unlimitedStaff ? Math.max(c.LLM_TIMEOUT_MS, 600000) : c.LLM_TIMEOUT_MS);
+    const retryHeadroomMs = maxRetries > 0
+      ? (emergencyMode ? Math.min(baseRunTimeoutMs, 15000) : Math.min(baseRunTimeoutMs, 60000))
+      : 0;
     const maxTurns = emergencyMode ? Math.min(c.LLM_MAX_TURNS, 3) : c.LLM_MAX_TURNS;
     const maxToolCalls = emergencyMode ? Math.min(c.MAX_TOOL_CALLS, 4) : c.MAX_TOOL_CALLS;
     const emitProgress = typeof run.onProgress === 'function'
       ? (payload) => { try { run.onProgress(payload); } catch {} }
       : null;
-    const timer = setTimeout(() => agent?.abort(), runTimeoutMs);
+    let timer = setTimeout(() => agent?.abort(), baseRunTimeoutMs);
+    const resetRunTimer = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => agent?.abort(), ms);
+    };
     try {
       const sessionId = emergencyMode
         ? `telegram:${run.message.chatId}:${run.message.threadId || 0}:emergency:${run.emergencyWorkerId || run.message.messageId}`
@@ -495,24 +502,24 @@ export class HarnessAgent {
         sessionId,
         getApiKey: async () => (isPiManaged ? undefined : c.LLM_API_KEY),
         streamFn: (m, ctx, options) => {
-          const size = encoder.encode(JSON.stringify(ctx)).length;
+          const size = estimateTokens(ctx);
           if (size > contextLimit - maxOut - CONTEXT_OUTPUT_RESERVE_TOKENS) {
             throw new Error('Context token budget exceeded; ask for less context');
           }
-          const headers = (model.provider === 'opencode-go' || c.LLM_PROVIDER === 'opencode-go')
-            ? { 'x-opencode-session': sessionId }
-            : undefined;
+          const retryDelayMs = emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1000, 500) : (c.LLM_RETRY_DELAY_MS ?? 1000);
+          const firstChunkTimeoutMs = emergencyMode
+            ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000, 15000)
+            : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000);
+          const stallTimeoutMs = emergencyMode
+            ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 45000, 12000)
+            : (c.LLM_STALL_TIMEOUT_MS ?? 45000);
           return streamWithRetry({
             model: m,
             outerSignal: options?.signal,
-            maxRetries: c.LLM_MAX_RETRIES ?? 3,
-            retryDelayMs: emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1000, 500) : (c.LLM_RETRY_DELAY_MS ?? 1000),
-            firstChunkTimeoutMs: emergencyMode
-              ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000, 15000)
-              : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000),
-            stallTimeoutMs: emergencyMode
-              ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 45000, 12000)
-              : (c.LLM_STALL_TIMEOUT_MS ?? 45000),
+            maxRetries,
+            retryDelayMs,
+            firstChunkTimeoutMs,
+            stallTimeoutMs,
             logger: this.logger,
             logContext: {
               chatId: run.message.chatId,
@@ -524,6 +531,9 @@ export class HarnessAgent {
               retries += 1;
               streamText = '';
               thinkingEmitted = false;
+              if (retryHeadroomMs > 0 && retries <= maxRetries) {
+                resetRunTimer(Math.max(firstChunkTimeoutMs + (info?.delayMs || 0) + 2000, retryHeadroomMs));
+              }
               emitProgress?.({ type: 'retry', ...info });
             },
             streamFactory: (attemptSignal) => models.streamSimple(m, ctx, {
@@ -531,7 +541,6 @@ export class HarnessAgent {
               signal: attemptSignal,
               ...(isPiManaged ? {} : { apiKey: c.LLM_API_KEY }),
               maxTokens: maxOut,
-              headers,
             }),
           });
         },
@@ -608,7 +617,7 @@ export class HarnessAgent {
       }
       const last = agent.state.messages.findLast((m) => m.role === 'assistant');
       const blocks = Array.isArray(last?.content) ? last.content : [];
-      const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || '';
+      const text = contentText(blocks.filter((b) => b?.type === 'text' && typeof b.text === 'string')).trim() || '';
       const reply = text === 'SILENT' ? '' : text;
       run.meta = {
         provider: model.provider,
@@ -647,7 +656,7 @@ export class HarnessAgent {
       }
       return reply;
     } finally {
-      clearTimeout(timer); encoder.free();
+      clearTimeout(timer);
     }
   }
 }

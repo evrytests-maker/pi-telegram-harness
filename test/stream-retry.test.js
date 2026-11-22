@@ -251,3 +251,93 @@ test('HarnessAgent auto-retries mid-stream SSE drop cleanly and resets TelegramL
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('streamWithRetry never retries 429 insufficient_quota, 400 max_tokens <= 512, or sync Context token budget exceeded', async () => {
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: '429 insufficient_quota: check billing' }), false);
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: '400 Bad Request: max_tokens must be <= 512' }), false);
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: 'GoUsageLimitError (1308)' }), false);
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: 'Context token budget exceeded; ask for less context' }), false);
+
+  for (const errMsg of ['429 insufficient_quota', '400 max_tokens must be <= 512']) {
+    let attempts = 0;
+    const s = streamWithRetry({
+      model: mockModel,
+      maxRetries: 3,
+      retryDelayMs: 5,
+      streamFactory: () => {
+        attempts++;
+        const inner = createAssistantMessageEventStream();
+        const err = makeAssistantMessage('', 'error', errMsg);
+        inner.push({ type: 'error', reason: 'error', error: err });
+        inner.end(err);
+        return inner;
+      },
+    });
+    const res = await s.result();
+    assert.equal(attempts, 1, `Expected 1 attempt for "${errMsg}", got ${attempts}`);
+    assert.equal(res.stopReason, 'error');
+  }
+
+  let syncAttempts = 0;
+  const sSync = streamWithRetry({
+    model: mockModel,
+    maxRetries: 3,
+    retryDelayMs: 5,
+    streamFactory: () => {
+      syncAttempts++;
+      throw new Error('Context token budget exceeded; ask for less context');
+    },
+  });
+  const rSync = await sSync.result();
+  assert.equal(syncAttempts, 1);
+  assert.equal(rSync.stopReason, 'error');
+
+  // Empty thinking_start keeps firstChunkTimeoutMs until first substantive delta arrives
+  let warmupAttempts = 0;
+  const sWarmup = streamWithRetry({
+    model: mockModel,
+    maxRetries: 2,
+    retryDelayMs: 5,
+    firstChunkTimeoutMs: 120,
+    stallTimeoutMs: 25,
+    streamFactory: () => {
+      warmupAttempts++;
+      const inner = createAssistantMessageEventStream();
+      const partial = makeAssistantMessage('', 'stop');
+      const finalMsg = makeAssistantMessage('После thinking_start!', 'stop');
+      inner.push({ type: 'start', partial });
+      inner.push({ type: 'thinking_start', contentIndex: 0, partial });
+      setTimeout(() => {
+        inner.push({ type: 'thinking_delta', contentIndex: 0, delta: 'думаю', partial });
+        inner.push({ type: 'text_delta', contentIndex: 0, delta: 'После thinking_start!', partial: finalMsg });
+        inner.push({ type: 'done', reason: 'stop', message: finalMsg });
+        inner.end(finalMsg);
+      }, 55);
+      return inner;
+    },
+  });
+  const rWarmup = await sWarmup.result();
+  assert.equal(warmupAttempts, 1);
+  assert.equal(rWarmup.content[0].text, 'После thinking_start!');
+});
+
+test('TelegramLiveStream in group clears retry notice back to thinking status on retry -> thinking', async () => {
+  const edits = [];
+  const live = new TelegramLiveStream({
+    api: {
+      sendChatAction: async () => true,
+      sendMessage: async (_c, text) => { edits.push(text); return { message_id: 55 }; },
+      editMessageText: async (_c, _m, text) => { edits.push(text); return true; },
+      deleteMessage: async () => true,
+    },
+    chatId: -100, chatType: 'supergroup', editIntervalMs: 0, thinkingDelayMs: 60000, animIntervalMs: 0,
+  });
+  live.onProgress({ type: 'retry', attempt: 2, totalAttempts: 4 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert(edits.at(-1).includes('модель подвисла'));
+
+  live.onProgress({ type: 'thinking' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(edits.at(-1), '> думаю...');
+  live.stop();
+});

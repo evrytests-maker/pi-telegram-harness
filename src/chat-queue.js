@@ -77,7 +77,13 @@ export class ChatRunQueue {
     const queue = this.queues.get(chatKey);
     if (!queue || !queue.length) return null;
     const item = queue.shift();
-    if (!queue.length) this.queues.delete(chatKey);
+    if (!queue.length) {
+      this.queues.delete(chatKey);
+    } else {
+      // Move chatKey to the back so waiting chats receive fair round-robin turns.
+      this.queues.delete(chatKey);
+      this.queues.set(chatKey, queue);
+    }
     this.activeChats.add(chatKey);
     this.running++;
     return { chatKey, item };
@@ -90,6 +96,13 @@ export class ChatRunQueue {
     const ready = [];
     if (this.maxConcurrent <= 0) return ready;
 
+    // Rotate completed chat to the back of waiting queues for cross-chat fairness.
+    const ownQueue = this.queues.get(chatKey);
+    if (ownQueue?.length) {
+      this.queues.delete(chatKey);
+      this.queues.set(chatKey, ownQueue);
+    }
+
     const tryTake = (key) => {
       if (this.running >= this.maxConcurrent) return false;
       if (this.activeChats.has(key)) return false;
@@ -99,30 +112,18 @@ export class ChatRunQueue {
       return true;
     };
 
-    // Urgent queues take priority (own chat first, then other idle chats).
-    const ownQueue = this.queues.get(chatKey);
-    if (ownQueue?.length && ownQueue[0].urgent) {
-      tryTake(chatKey);
-    }
-    if (this.running < this.maxConcurrent) {
-      for (const [key, queue] of [...this.queues.entries()]) {
-        if (this.running >= this.maxConcurrent) break;
-        if (key === chatKey || this.activeChats.has(key)) continue;
-        if (queue.length && queue[0].urgent) tryTake(key);
-      }
+    // Urgent queues take priority across all idle chats in fair queue order.
+    for (const [key, queue] of [...this.queues.entries()]) {
+      if (this.running >= this.maxConcurrent) break;
+      if (this.activeChats.has(key)) continue;
+      if (queue.length && queue[0].urgent) tryTake(key);
     }
 
-    // Normal queues next (own chat first, then other idle chats in FIFO order).
-    if (this.running < this.maxConcurrent && !this.activeChats.has(chatKey)) {
-      const remainingOwn = this.queues.get(chatKey);
-      if (remainingOwn?.length) tryTake(chatKey);
-    }
-    if (this.running < this.maxConcurrent) {
-      for (const [key, queue] of [...this.queues.entries()]) {
-        if (this.running >= this.maxConcurrent) break;
-        if (key === chatKey || this.activeChats.has(key)) continue;
-        if (queue.length) tryTake(key);
-      }
+    // Normal queues next across all idle chats in fair queue order (other waiting chats before completed chat).
+    for (const [key, queue] of [...this.queues.entries()]) {
+      if (this.running >= this.maxConcurrent) break;
+      if (this.activeChats.has(key)) continue;
+      if (queue.length) tryTake(key);
     }
 
     return ready;

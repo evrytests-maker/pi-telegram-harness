@@ -19,6 +19,7 @@ const logger = pino({ level: config.LOG_LEVEL, redact: ['token', 'apiKey', 'auth
 const prompt = buildPrompt(config);
 loadToolInstructions(config);
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN, { client: { timeoutSeconds: 35 } });
+const modelManager = await PiModelManager.create(config);
 const database = new AdminDatabase(config.DATABASE_PATH, config.ownerIds, config.staffIds);
 const context = new ChatContext({ maxChats: config.MAX_TRACKED_CHATS, maxMessages: config.MAX_MESSAGES_PER_CHAT,
   maxTotalMessages: config.MAX_TOTAL_CONTEXT_MESSAGES, retentionMs: config.CONTEXT_RETENTION_MS });
@@ -37,7 +38,6 @@ const linkSafety = linkProviders.length ? new LinkSafetyChecker({ providers: lin
   timeoutMs: config.LINK_CHECK_TIMEOUT_MS, maxUrls: config.LINK_CHECK_MAX_URLS,
   maxResponseBytes: config.LINK_CHECK_MAX_RESPONSE_BYTES, minConfirmations: config.LINK_CHECK_MIN_CONFIRMATIONS }) : null;
 const worker = new WorkerClient(config);
-const modelManager = await PiModelManager.create(config);
 const healthMonitor = new ProviderHealthMonitor({ modelManager, config, logger });
 modelManager.setHealthMonitor(healthMonitor);
 const moderation = new Moderation({ config, api: bot.api, database });
@@ -48,9 +48,12 @@ bot.catch(() => logger.error('Telegram update failed; sensitive payload omitted'
 let stopping = false;
 const shutdown = async () => {
   if (stopping) return; stopping = true;
-  healthMonitor.stop();
-  if (bot.isRunning()) await bot.stop();
-  await controller.stop(); database.close();
+  try {
+    healthMonitor.stop();
+    if (bot.isRunning()) await bot.stop();
+  } finally {
+    try { await controller.stop(); } finally { database.close(); }
+  }
 };
 process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
 await bot.init();
@@ -61,8 +64,8 @@ await bot.api.setMyCommands([
   { command: 'help', description: 'Справка по Тали и возможностям' },
   { command: 'report', description: 'Позвать администраторов (лучше ответом)' },
   { command: 'status', description: 'Профиль, права, варны и статистика' },
-  { command: 'models', description: 'Модели и провайдеры Pi (владелец)' },
-  { command: 'context', description: 'Контекст сессии и автокомпакт (владелец)' },
+  { command: 'models', description: 'Настройки Тали: модели, effort, пинг, доступ (L1)' },
+  { command: 'context', description: 'Контекст сессии и автокомпакт (L1)' },
 ]).catch(() => {});
 if (bot.botInfo.can_read_all_group_messages === false) logger.warn('Bot privacy mode enabled: disable via BotFather /setprivacy to observe group context');
 if (config.LLM_PROVIDER === 'opencode-go') logger.warn('OpenCode Go targets coding-agent traffic; verify plan suitability for Telegram moderation');

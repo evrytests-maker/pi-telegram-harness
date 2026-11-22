@@ -76,6 +76,15 @@ function recognize(buffer, signal) {
   });
 }
 
+function sanitizeToolError(error, sessionRoot) {
+  let text = String(error?.message || error || 'Tool execution failed').trim();
+  if (sessionRoot) text = text.replaceAll(sessionRoot, '/workspace');
+  text = text.replace(/\/workspace\/pi-session-[^/\s:'"]+(?:\/work)?/g, '/workspace');
+  text = text.replace(/\bBearer\s+[^\s'"]+/gi, 'Bearer ***');
+  text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return (text || 'Tool execution failed').slice(0, 500);
+}
+
 const server = createServer(async (req, res) => {
   const reply = (status, result) => {
     if (res.destroyed || res.writableEnded) return;
@@ -93,7 +102,7 @@ const server = createServer(async (req, res) => {
   const onDisconnect = () => { if (!res.writableEnded) onAbort(); };
   req.once('aborted', onAbort);
   res.once('close', onDisconnect);
-  const timeout = req.url === '/ocr' ? ocrTimeout + 1000 : sandboxTimeout + 2000;
+  const timeout = req.url === '/ocr' ? ocrTimeout + 1000 : sandboxTimeout + 4000;
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     if (req.url === '/ocr') return reply(200, await recognize(await body(req, maxBytes, controller.signal), controller.signal));
@@ -106,7 +115,24 @@ const server = createServer(async (req, res) => {
       return reply(200, await piSessions.get(request.id).readFile(request.path));
     }
     if (typeof request.name !== 'string') throw new Error('Invalid Pi tool name');
-    reply(200, await piSessions.get(request.id).execute(request.name, request.args, controller.signal));
+    const session = piSessions.get(request.id);
+    try {
+      const output = await session.execute(request.name, request.args, controller.signal);
+      reply(200, output);
+    } catch (toolError) {
+      if (
+        toolError?.code === 'SANDBOX_CLEANUP_FAILED'
+        || toolError?.message === 'Pi session is closed'
+        || toolError?.message === 'Pi session is busy'
+        || /not allowed/i.test(String(toolError?.message || ''))
+      ) {
+        throw toolError;
+      }
+      reply(200, {
+        isError: true,
+        content: [{ type: 'text', text: sanitizeToolError(toolError, session.root) }],
+      });
+    }
   } catch {
     reply(400, { error: 'Job failed: invalid input, permission denied, limit exceeded, or runtime unavailable' });
   } finally {

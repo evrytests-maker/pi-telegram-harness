@@ -13,7 +13,7 @@ const baseEnv = {
   WORKER_TOKEN: 'x'.repeat(64),
 };
 
-test('PiModelManager manages multiple providers via official Pi ModelRuntime/SettingsManager and inline buttons', async () => {
+test('PiModelManager minimalist UI switches/edits models & effort without provider registration via bot', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-model-mgr-'));
   try {
     const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
@@ -22,49 +22,68 @@ test('PiModelManager manages multiple providers via official Pi ModelRuntime/Set
     // Falls back to .env model initially
     assert.equal(mgr.getActive().model.id, 'env-model');
 
-    // Add two custom providers via inline-button wizard flow (with /chat/completions auto-stripping)
-    const home = await mgr.renderHome();
-    const addBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('Добавить'));
-    assert(addBtn);
-    await mgr.handleCallback(addBtn.callback_data.slice(4), -1, 20);
-    assert.equal(mgr.hasPendingInput(-1, 20), true);
-
-    const added1 = await mgr.consumePendingInput(-1, 20, 'openrouter | deepseek-r1 | https://openrouter.ai/api/v1/chat/completions | sk-or-1');
-    assert.equal(added1.sensitive, true);
+    // Models/providers are configured in models.json (not registered via bot UI)
+    await mgr.upsertModel('openrouter', 'deepseek-r1', { baseUrl: 'https://openrouter.ai/api/v1/chat/completions', apiKey: 'sk-or-1' });
     await mgr.upsertModel('proxy2', 'gpt-5-mini', { baseUrl: 'https://proxy2.test/v1/', apiKey: 'sk-p2', reasoning: true, contextWindow: 128000, maxTokens: 4096 });
 
     const providers = await mgr.listProviders();
     assert(providers.some((p) => p.id === 'openrouter' && p.baseUrl === 'https://openrouter.ai/api/v1'));
     assert(providers.some((p) => p.id === 'proxy2' && p.baseUrl === 'https://proxy2.test/v1'));
 
-    // 1-tap model switch + 1-tap effort switch directly on Home screen (no submenus needed)
-    const homeWithModels = await mgr.renderHome();
-    const quickModelBtn = homeWithModels.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('proxy2 / gpt-5-mini'));
-    assert(quickModelBtn, 'Expected quick-pick model button on /models home screen');
-    const switched = await mgr.handleCallback(quickModelBtn.callback_data.slice(4), -1, 20);
+    // Minimalist Home screen: compact text & <= 3 button rows, no provider-add / URL / key buttons
+    const home = await mgr.renderHome();
+    assert(home.text.includes('⚙ Тали · L1'));
+    assert(home.reply_markup.inline_keyboard.length <= 3);
+    const homeButtons = home.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    assert(!homeButtons.some((t) => /добавить модель|ключ|url|удалить/i.test(t)));
+    assert(homeButtons.includes('🤖 Модели'));
+    assert(homeButtons.includes('🧠 Контекст'));
+    assert(homeButtons.includes('🛡 Доступ'));
+    assert(homeButtons.includes('✖'));
+
+    // Open Models screen -> 1-tap switch + ✏ edit button
+    const modelsBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '🤖 Модели');
+    const modelsRes = await mgr.handleCallback(modelsBtn.callback_data.slice(4), -1, 20);
+    const modelButtons = modelsRes.view.reply_markup.inline_keyboard.flat();
+    const pickBtn = modelButtons.find((b) => b.text.includes('proxy2/gpt-5-mini'));
+    assert(pickBtn, 'Expected proxy2/gpt-5-mini on Models screen');
+    await mgr.handleCallback(pickBtn.callback_data.slice(4), -1, 20);
     assert.equal(mgr.getActive().model.provider, 'proxy2');
     assert.equal(mgr.getActive().model.id, 'gpt-5-mini');
     assert.equal(mgr.getActive().isPiManaged, true);
 
-    const highBtn = switched.view.reply_markup.inline_keyboard.flat().find((b) => b.text === 'high');
-    assert(highBtn, 'Expected inline effort buttons right on /models home screen');
+    // 1-tap effort switch on Home screen
+    const homeAfterSwitch = await mgr.renderHome();
+    const highBtn = homeAfterSwitch.reply_markup.inline_keyboard.flat().find((b) => b.text === 'high');
+    assert(highBtn, 'Expected inline effort buttons right on Home screen');
     await mgr.handleCallback(highBtn.callback_data.slice(4), -1, 20);
     assert.equal(mgr.getActive().thinkingLevel, 'high');
 
-    // Batch-add multiple models via comma-separated list on provider screen
-    const provView = await mgr.renderProvider('proxy2');
-    const addToProvBtn = provView.reply_markup.inline_keyboard.flat().find((b) => b.text === '+ Модель');
-    await mgr.handleCallback(addToProvBtn.callback_data.slice(4), -1, 20);
-    const batchRes = await mgr.consumePendingInput(-1, 20, 'model-a, model-b');
-    assert(batchRes.summary.includes('2'));
-    assert(mgr.listModels('proxy2').some((m) => m.id === 'model-a' && m.reasoning === true));
-    assert(mgr.listModels('proxy2').some((m) => m.id === 'model-b' && m.reasoning === true));
+    // Minimalist model edit screen: toggle reasoning, cycle API, edit Ctx/Out/Name; no delete or URL/key buttons
+    const editView = mgr.renderModelEdit('proxy2', 'gpt-5-mini', 0);
+    const editBtnTexts = editView.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    assert(!editBtnTexts.some((t) => /удалить|ключ|url/i.test(t)));
 
-    // Toggle reasoning & cycle API via edit screen buttons
-    const editView = mgr.renderModelEdit('proxy2', 'gpt-5-mini');
     const toggleBtn = editView.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('Reasoning:'));
     await mgr.handleCallback(toggleBtn.callback_data.slice(4), -1, 20);
     assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').reasoning, false);
+
+    const apiBtn = editView.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('API:'));
+    await mgr.handleCallback(apiBtn.callback_data.slice(4), -1, 20);
+    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').api, 'openai-responses');
+
+    // Edit contextWindow with compact 256k notation & display name
+    const ctxBtn = editView.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('Ctx:'));
+    await mgr.handleCallback(ctxBtn.callback_data.slice(4), -1, 20, { promptMessageId: 500 });
+    assert.equal(mgr.hasPendingInput(-1, 20), true);
+    const ctxRes = await mgr.consumePendingInput(-1, 20, '256k');
+    assert.equal(ctxRes.promptMessageId, 500);
+    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').contextWindow, 256000);
+
+    const nameBtn = ctxRes.view.reply_markup.inline_keyboard.flat().find((b) => b.text === 'Имя');
+    await mgr.handleCallback(nameBtn.callback_data.slice(4), -1, 20);
+    await mgr.consumePendingInput(-1, 20, 'GPT-5 Mini Fast');
+    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').name, 'GPT-5 Mini Fast');
 
     // Re-enable effort & reload from disk in a fresh manager instance
     await mgr.upsertModel('proxy2', 'gpt-5-mini', { reasoning: true });
@@ -74,9 +93,10 @@ test('PiModelManager manages multiple providers via official Pi ModelRuntime/Set
     assert.equal(reloaded.getActive().model.id, 'gpt-5-mini');
     assert.equal(reloaded.getActive().thinkingLevel, 'high');
 
-    // Delete model cleanly
-    await reloaded.deleteModel('openrouter', 'deepseek-r1');
-    assert.equal((await reloaded.listProviders()).some((p) => p.id === 'openrouter'), false);
+    // Close button clears pending input and returns close=true
+    const closeBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '✖');
+    const closeRes = await mgr.handleCallback(closeBtn.callback_data.slice(4), -1, 20);
+    assert.equal(closeRes.close, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -131,7 +151,6 @@ test('PiModelManager loads default and config-overridden session settings and pe
       compactThresholdPct: 75,
       compactKeepTurns: 3,
       compactMode: 'trim',
-      stripOldToolResults: true,
       idleResetMinutes: 60,
     });
 
@@ -144,7 +163,6 @@ test('PiModelManager loads default and config-overridden session settings and pe
     assert.throws(() => mgrOverride.updateSessionSettings({ compactThresholdPct: 45 }), /50 до 95/);
     assert.throws(() => mgrOverride.updateSessionSettings({ compactKeepTurns: 0 }), /1 до 30/);
     assert.throws(() => mgrOverride.updateSessionSettings({ compactMode: 'invalid' }), /llm.*trim/);
-    assert.throws(() => mgrOverride.updateSessionSettings({ stripOldToolResults: 1 }), /true.*false/);
     assert.throws(() => mgrOverride.updateSessionSettings({ idleResetMinutes: 2000 }), /0 до 1440/);
 
     // Persist update with 0o600 mode and clamp compactKeepTurns <= maxTurns
@@ -166,30 +184,31 @@ test('PiModelManager loads default and config-overridden session settings and pe
     const reloaded = await PiModelManager.create(overrideCfg);
     assert.deepEqual(reloaded.getSessionSettings(), updated);
 
-    // refresh() reloads external disk changes
-    writeFileSync(settingsFile, JSON.stringify({ ...updated, idleResetMinutes: 120 }), { mode: 0o600 });
+    // refresh() reloads external disk changes and safely ignores legacy stripOldToolResults field
+    writeFileSync(settingsFile, JSON.stringify({ ...updated, idleResetMinutes: 120, stripOldToolResults: false }), { mode: 0o600 });
     await reloaded.refresh();
     assert.equal(reloaded.getSessionSettings().idleResetMinutes, 120);
+    assert.equal('stripOldToolResults' in reloaded.getSessionSettings(), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('PiModelManager context menu UI, inline toggles/presets/cycles, pending input, and session hooks', async () => {
+test('PiModelManager minimalist context menu UI, inline toggles/cycles, pending input, and session hooks', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-session-ui-'));
   try {
     const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
     const mgr = await PiModelManager.create(config);
 
-    // Home view shows session summary and context menu button
+    // Home view shows compact session summary and context menu button
     const home = await mgr.renderHome();
-    assert(home.text.includes('Сессия: лимит 48k ток / 24 ходов | автокомпакт: вкл (80%, llm)'));
-    const ctxBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '⚙ Контекст и компакт');
+    assert(home.text.includes('🧠 48k/24х · компакт: 80% llm'));
+    const ctxBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '🧠 Контекст');
     assert(ctxBtn, 'Expected context menu button on /models home screen');
 
     // Backwards compatibility: handleCallback without hooks
     const openNoHooks = await mgr.handleCallback(ctxBtn.callback_data.slice(4), -1, 20);
-    assert(openNoHooks.view.text.includes('Настройки контекста и автокомпакта'));
-    assert(openNoHooks.view.text.includes('Лимит контекста: 48k токенов'));
-    assert(!openNoHooks.view.text.includes('Текущий чат:'));
+    assert(openNoHooks.view.text.includes('🧠 Контекст'));
+    assert(openNoHooks.view.text.includes('Лимит: 48k'));
+    assert(!openNoHooks.view.text.includes('Чат:'));
 
     // With live stats and hooks
     let stats = { turns: 9, estimatedTokens: 9500, maxContextTokens: 12000, compactions: 1, hasSummary: true };
@@ -213,7 +232,7 @@ test('PiModelManager context menu UI, inline toggles/presets/cycles, pending inp
     };
 
     const menuWithStats = mgr.renderContextMenu(stats);
-    assert(menuWithStats.text.includes('Текущий чат: 9 ходов, ~9500 / 12000 ток, сжатий: 1 (есть память)'));
+    assert(menuWithStats.text.includes('Чат: 9х · ~9500/12000 · сжатий 1 · память'));
 
     const clickBtn = async (view, matchFn) => {
       const btn = view.reply_markup.inline_keyboard.flat().find(matchFn);
@@ -221,85 +240,152 @@ test('PiModelManager context menu UI, inline toggles/presets/cycles, pending inp
       return mgr.handleCallback(btn.callback_data.slice(4), -1, 20, hooks);
     };
 
-    // Toggle autoCompactEnabled, compactMode, stripOldToolResults
-    let res = await clickBtn(menuWithStats, (b) => b.text.startsWith('Автокомпакт:'));
+    // Toggle autoCompactEnabled and compactMode
+    let res = await clickBtn(menuWithStats, (b) => b.text.startsWith('Компакт:'));
     assert.equal(mgr.getSessionSettings().autoCompactEnabled, false);
     res = await clickBtn(res.view, (b) => b.text.startsWith('Режим:'));
     assert.equal(mgr.getSessionSettings().compactMode, 'trim');
-    res = await clickBtn(res.view, (b) => b.text.startsWith('Очистка tools:'));
-    assert.equal(mgr.getSessionSettings().stripOldToolResults, false);
 
-    // Token presets (64k and авто)
-    res = await clickBtn(res.view, (b) => b.text === '64k');
+    // Cycle token limit (48k -> 64k -> 128k -> авто)
+    res = await clickBtn(res.view, (b) => b.text.startsWith('Лимит:'));
     assert.equal(mgr.getSessionSettings().maxContextTokens, 64000);
-    assert(res.view.reply_markup.inline_keyboard.flat().some((b) => b.text === '✅ 64k'));
-    res = await clickBtn(res.view, (b) => b.text === 'авто');
+    res = await clickBtn(res.view, (b) => b.text.startsWith('Лимит:'));
+    assert.equal(mgr.getSessionSettings().maxContextTokens, 128000);
+    res = await clickBtn(res.view, (b) => b.text.startsWith('Лимит:'));
     assert.equal(mgr.getSessionSettings().maxContextTokens, 0);
-    assert(res.view.text.includes('Лимит контекста: авто'));
+    assert(res.view.text.includes('Лимит: авто'));
 
     // Cycle buttons: maxTurns, threshold, keepTurns, idleReset
     res = await clickBtn(res.view, (b) => b.text.startsWith('Ходы:'));
     assert.equal(mgr.getSessionSettings().maxTurns, 36);
     res = await clickBtn(res.view, (b) => b.text.startsWith('Порог:'));
     assert.equal(mgr.getSessionSettings().compactThresholdPct, 85);
-    res = await clickBtn(res.view, (b) => b.text.startsWith('Оставлять:'));
+    res = await clickBtn(res.view, (b) => b.text.startsWith('Ост.:'));
     assert.equal(mgr.getSessionSettings().compactKeepTurns, 8);
     res = await clickBtn(res.view, (b) => b.text.startsWith('Простой:'));
     assert.equal(mgr.getSessionSettings().idleResetMinutes, 120);
 
-    // Custom numeric input via ask + consumePendingInput (with validation errors & backwards-compat)
-    res = await clickBtn(res.view, (b) => b.text === 'Ввести...');
+    // Custom numeric input via ✏ Лимит + consumePendingInput (with validation errors)
+    res = await clickBtn(res.view, (b) => b.text === '✏ Лимит');
     assert.equal(mgr.hasPendingInput(-1, 20), true);
     await assert.rejects(() => mgr.consumePendingInput(-1, 20, '500', hooks), /2000.*500000/);
-    await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Ввести...');
     await assert.rejects(() => mgr.consumePendingInput(-1, 20, '12.5', hooks), /maxContextTokens/);
-    await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Ввести...');
     const tokCustom = await mgr.consumePendingInput(-1, 20, '16k');
     assert.equal(mgr.getSessionSettings().maxContextTokens, 16000);
-    assert(tokCustom.view.text.includes('Лимит контекста: 16k токенов'));
-
-    res = await clickBtn(tokCustom.view, (b) => b.text === 'Задать ходы');
-    await assert.rejects(() => mgr.consumePendingInput(-1, 20, '150', hooks), /2 до 100/);
-    await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Задать ходы');
-    const turnsUnlimited = await mgr.consumePendingInput(-1, 20, 'безлимит', hooks);
-    assert.equal(mgr.getSessionSettings().maxTurns, 0);
-    assert(turnsUnlimited.view.text.includes('Макс. ходов в окне: безлимит'));
-    await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Задать ходы');
-    const turnsCustom = await mgr.consumePendingInput(-1, 20, '25', hooks);
-    assert.equal(mgr.getSessionSettings().maxTurns, 25);
-    assert(turnsCustom.view.text.includes('Макс. ходов в окне: 25'));
-
-    res = await clickBtn(turnsCustom.view, (b) => b.text === 'Задать простой');
-    await assert.rejects(() => mgr.consumePendingInput(-1, 20, '9999', hooks), /0 до 1440/);
-    await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Задать простой');
-    const idleCustom = await mgr.consumePendingInput(-1, 20, 'выкл', hooks);
-    assert.equal(mgr.getSessionSettings().idleResetMinutes, 0);
-    assert(idleCustom.view.text.includes('Сброс при простое: выкл'));
+    assert(tokCustom.view.text.includes('Лимит: 16k'));
 
     // Cancel input from context menu returns to context menu
-    const askCancel = await clickBtn(idleCustom.view, (b) => b.text === 'Задать ходы');
+    const askCancel = await clickBtn(tokCustom.view, (b) => b.text === '✏ Лимит');
     const cancelled = await clickBtn(askCancel.view, (b) => b.text === 'Отмена');
     assert.equal(mgr.hasPendingInput(-1, 20), false);
-    assert(cancelled.view.text.includes('Настройки контекста и автокомпакта'));
+    assert(cancelled.view.text.includes('🧠 Контекст'));
 
     // Compact now (first compacts, second reports nothing to compact)
-    res = await clickBtn(cancelled.view, (b) => b.text === 'Сжать сейчас');
+    res = await clickBtn(cancelled.view, (b) => b.text === 'Сжать');
     assert.equal(compactCalls, 1);
     assert.equal(res.toast, 'Сжато: 9500 -> 2100 ток');
-    assert(res.view.text.includes('Текущий чат: 4 ходов, ~2100 / 12000 ток, сжатий: 2'));
+    assert(res.view.text.includes('Чат: 4х · ~2100/12000 · сжатий 2'));
 
-    res = await clickBtn(res.view, (b) => b.text === 'Сжать сейчас');
+    res = await clickBtn(res.view, (b) => b.text === 'Сжать');
     assert.equal(compactCalls, 2);
     assert.equal(res.toast, 'Сжимать пока нечего');
 
     // Reset session
-    res = await clickBtn(res.view, (b) => b.text === 'Сбросить сессию');
+    res = await clickBtn(res.view, (b) => b.text === 'Сбросить');
     assert.equal(resetCalls, 1);
-    assert.equal(res.toast, 'Сессия чата сброшена');
-    assert(res.view.text.includes('Текущий чат: 0 ходов, ~0 / 12000 ток, сжатий: 0'));
+    assert.equal(res.toast, 'Сессия сброшена');
+    assert(res.view.text.includes('Чат: 0х · ~0/12000 · сжатий 0'));
 
-    // Back to models home
-    res = await clickBtn(res.view, (b) => b.text === 'Назад к моделям');
-    assert(res.view.text.includes('Модели и effort (Pi ModelRuntime)'));
+    // Back to home
+    res = await clickBtn(res.view, (b) => b.text === '← Назад');
+    assert(res.view.text.includes('⚙ Тали · L1'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PiModelManager disables provider registration/editing via bot, manages dynamic access IDs with persistence, and serializes writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-model-access-'));
+  try {
+    const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
+    const mgr = await PiModelManager.create(config);
+
+    // Disallowed provider-registration / deletion operations fail closed even if forged
+    for (const field of ['add_model', 'add_to_prov', 'prov_url', 'prov_key']) {
+      const tok = mgr._tok({ op: 'ask', field, p: 'p1' }).slice(4);
+      await assert.rejects(() => mgr.handleCallback(tok, 20, 20), /отключена/i);
+    }
+    for (const op of ['del_p', 'del_m', 'cycle_prov_api', 'prov']) {
+      const tok = mgr._tok({ op, p: 'p1', m: 'm1' }).slice(4);
+      await assert.rejects(() => mgr.handleCallback(tok, 20, 20), /недоступно/i);
+    }
+
+    // Access management UI flow: Home -> Доступ -> + ID -> pick L2 -> submit ID
+    const home = await mgr.renderHome();
+    const accessBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '🛡 Доступ');
+    const accessView = await mgr.handleCallback(accessBtn.callback_data.slice(4), 20, 20);
+    assert(accessView.view.text.includes('.env: L1:1 · L2:1 · L3:0'));
+
+    const addIdBtn = accessView.view.reply_markup.inline_keyboard.flat().find((b) => b.text === '+ ID');
+    const pickView = await mgr.handleCallback(addIdBtn.callback_data.slice(4), 20, 20);
+    const l2Btn = pickView.view.reply_markup.inline_keyboard.flat().find((b) => b.text === 'L2 Админ');
+    await mgr.handleCallback(l2Btn.callback_data.slice(4), 20, 20, { promptMessageId: 777 });
+    assert.equal(mgr.hasPendingInput(20, 20), true);
+
+    // Invalid ID rejected while keeping pending input active
+    await assert.rejects(() => mgr.consumePendingInput(20, 20, 'not-an-id'), /Некорректный ID/);
+    assert.equal(mgr.hasPendingInput(20, 20), true);
+
+    // Register both positive user ID and negative channel ID at L2
+    const addedL2 = await mgr.consumePendingInput(20, 20, '555, -100123456');
+    assert.equal(addedL2.promptMessageId, 777);
+    assert.equal(config.adminIds.has(555), true);
+    assert.equal(config.staffIds.has(555), true);
+    assert.equal(config.adminSenderChatIds.has(-100123456), true);
+    assert.equal(config.staffIds.has(-100123456), true);
+
+    // Negative channel ID rejected for L1 and L3
+    const l3Tok = mgr._tok({ op: 'ask', field: 'add_access', level: 3 }).slice(4);
+    await mgr.handleCallback(l3Tok, 20, 20);
+    await assert.rejects(() => mgr.consumePendingInput(20, 20, '-100999'), /User ID \(> 0\)/);
+    await mgr.consumePendingInput(20, 20, '777');
+    assert.equal(config.sandboxIds.has(777), true);
+
+    // Promote 777 to L1 via edit screen
+    const editBtn = mgr.renderAccessMenu(0).reply_markup.inline_keyboard.flat().find((b) => b.text === 'L3 · 777');
+    assert(editBtn);
+    const editRes = await mgr.handleCallback(editBtn.callback_data.slice(4), 20, 20);
+    const setL1Btn = editRes.view.reply_markup.inline_keyboard.flat().find((b) => b.text === 'L1');
+    const promoted = await mgr.handleCallback(setL1Btn.callback_data.slice(4), 20, 20);
+    assert.equal(config.ownerIds.has(777), true);
+    assert.equal(config.staffIds.has(777), true);
+
+    // Dynamic L1 cannot demote or remove itself through UI
+    const selfDelTok = mgr._tok({ op: 'access_del', id: 777, page: 0 }).slice(4);
+    await assert.rejects(() => mgr.handleCallback(selfDelTok, 20, 777), /собственный доступ/);
+
+    // Persisted to access-ids.json (0o600) and reloaded on startup
+    const accessFile = join(dir, 'access-ids.json');
+    assert.equal(statSync(accessFile).mode & 0o777, 0o600);
+    const freshCfg = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
+    const reloaded = await PiModelManager.create(freshCfg);
+    assert.equal(freshCfg.ownerIds.has(777), true);
+    assert.equal(freshCfg.adminIds.has(555), true);
+    assert.equal(freshCfg.adminSenderChatIds.has(-100123456), true);
+
+    // Remove dynamic entry via UI -> immediately removed from config Sets
+    const delBtn = promoted.view.reply_markup.inline_keyboard.flat().find((b) => b.text === '🗑 Снять');
+    await mgr.handleCallback(delBtn.callback_data.slice(4), 20, 20);
+    assert.equal(config.ownerIds.has(777), false);
+
+    // Base .env owner cannot be removed via bot
+    assert.throws(() => reloaded.removeAccessEntry(20), /\.env/);
+
+    // Concurrent writes to models.json serialize without losing updates
+    await mgr.upsertModel('p1', 'm1', { baseUrl: 'https://p1.example/v1', apiKey: 'sk-1' });
+    await Promise.all([
+      mgr.upsertModel('p1', 'm2'),
+      mgr.syncDiscoveredModels({ p1: [{ id: 'm3', name: 'M3' }] }),
+    ]);
+    const ids = mgr.listModels('p1').map((m) => m.id).sort();
+    assert.deepEqual(ids, ['m1', 'm2', 'm3']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

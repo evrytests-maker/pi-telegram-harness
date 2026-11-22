@@ -11,6 +11,7 @@ import { killJobProcesses } from '../src/worker/job-processes.js';
 import { manageToolChild } from '../src/worker/pi-tool-process.js';
 import { assertOnlyExpectedGroups } from '../src/worker/group-guard.js';
 import { allowedPiTools, createPiTools } from '../src/pi-tools.js';
+import { WorkerClient } from '../src/worker-client.js';
 import { loadConfig } from '../src/config.js';
 import { loadToolInstructions } from '../src/tool-instructions.js';
 
@@ -268,4 +269,57 @@ test('both roles receive identical isolated task tools and adapter always closes
   await pi.close(); await pi.close();
   assert.deepEqual(calls.at(-1), ['close', 'remote']);
   assert.equal(calls.filter((call) => call[0] === 'close').length, 1);
+});
+
+test('WorkerClient isolates OCR and Pi queues, prioritizes /pi/* over /ocr, forbids redirects, and drains error bodies', async () => {
+  const order = [];
+  let releaseFirstOcr;
+  const firstOcrGate = new Promise((r) => { releaseFirstOcr = r; });
+  let firstOcrStarted;
+  const startedGate = new Promise((r) => { firstOcrStarted = r; });
+  let canceledErrors = 0;
+
+  const client = new WorkerClient({
+    WORKER_URL: 'http://sandbox:8080',
+    WORKER_TOKEN: 'x'.repeat(64),
+    OCR_MAX_QUEUE: 2,
+    OCR_TIMEOUT_MS: 5000,
+    SANDBOX_ENABLED: true,
+    SANDBOX_TIMEOUT_MS: 8000,
+    PI_SESSION_MAX: 4,
+  }, {
+    fetchImpl: async (url, opts) => {
+      assert.equal(opts.redirect, 'error');
+      const path = new URL(url).pathname;
+      if (path === '/ocr' && order.length === 0) {
+        order.push('ocr-1-start');
+        firstOcrStarted();
+        await firstOcrGate;
+        order.push('ocr-1-end');
+        return { ok: true, json: async () => ({ text: '1', confidence: 90 }) };
+      }
+      if (path === '/pi/close') {
+        order.push('pi-error');
+        return { ok: false, status: 503, body: { cancel: async () => { canceledErrors++; } } };
+      }
+      order.push(path);
+      return { ok: true, json: async () => ({ ok: true, path }) };
+    },
+  });
+
+  // Fill OCR queue completely (OCR_MAX_QUEUE=2)
+  const ocr1 = client.ocr(Buffer.from('a'));
+  await startedGate;
+  const ocr2 = client.ocr(Buffer.from('b'));
+  // Third OCR is rejected because OCR queue is full
+  await assert.rejects(client.ocr(Buffer.from('c')), /Очередь OCR/);
+  // Pi request STILL succeeds despite saturated OCR queue AND jumps ahead of queued ocr2!
+  const piReq = client.createPiSession(['read']);
+  releaseFirstOcr();
+  await Promise.all([ocr1, ocr2, piReq]);
+  assert.deepEqual(order, ['ocr-1-start', 'ocr-1-end', '/pi/session', '/ocr']);
+
+  // Error response body is canceled on non-2xx
+  await assert.rejects(client.closePiSession('bad'), /503/);
+  assert.equal(canceledErrors, 1);
 });

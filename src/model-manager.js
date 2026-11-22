@@ -14,11 +14,33 @@ export const DEFAULT_SESSION_SETTINGS = {
   compactThresholdPct: 80,      // integer 50..95
   compactKeepTurns: 6,          // integer 1..30
   compactMode: 'llm',           // 'llm' | 'trim'
-  stripOldToolResults: true,    // boolean
   idleResetMinutes: 60,         // integer 0..1440 (0 = off)
 };
 
 const SESSION_SETTING_FIELDS = Object.keys(DEFAULT_SESSION_SETTINGS);
+const SENSITIVE_PENDING_FIELDS = new Set();
+const ALLOWED_ASK_FIELDS = new Set(['m_ctx', 'm_max', 'm_name', 'ctx_tokens', 'ctx_turns', 'ctx_idle', 'add_access']);
+const ACCESS_LEVEL_NAMES = {
+  1: 'Владелец',
+  2: 'Админ',
+  3: 'Песочница',
+  4: 'Обычный',
+};
+const SHORT_API_LABELS = {
+  'openai-completions': 'oai-chat',
+  'openai-responses': 'oai-resp',
+  'anthropic-messages': 'anthropic',
+};
+const MODELS_PAGE_SIZE = 6;
+const ACCESS_PAGE_SIZE = 6;
+
+function parseCompactInt(val) {
+  const s = String(val || '').trim();
+  if (/^\d+$/.test(s)) return Number(s);
+  const kMatch = /^(\d+)\s*[kк]$/iu.exec(s);
+  if (kMatch) return Number(kMatch[1]) * 1000;
+  return NaN;
+}
 
 export function normalizeBaseUrl(url, api = 'openai-completions') {
   const trimmed = String(url || '').trim().replace(/\/+$/u, '');
@@ -38,13 +60,14 @@ export function normalizeBaseUrl(url, api = 'openai-completions') {
  * and active model/thinking selection in settings.json.
  */
 export class PiModelManager {
-  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, runtime, settings, fallback, healthMonitor = null }) {
+  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, accessPath, runtime, settings, fallback, healthMonitor = null }) {
     Object.assign(this, {
       config,
       dir,
       modelsPath,
       authPath,
       sessionSettingsPath: sessionSettingsPath || (dir ? join(dir, 'session-settings.json') : null),
+      accessPath: accessPath || (dir ? join(dir, 'access-ids.json') : null),
       runtime,
       settings,
       fallback,
@@ -53,6 +76,21 @@ export class PiModelManager {
     this.tokens = new Map();
     this.pendingInputs = new Map();
     this._sessionSettings = null;
+    this._accessEntries = null;
+    this._baseAccess = {
+      ownerIds: new Set(config?.ownerIds || []),
+      adminIds: new Set(config?.adminIds || []),
+      sandboxIds: new Set(config?.sandboxIds || []),
+      adminSenderChatIds: new Set(config?.adminSenderChatIds || []),
+      staffIds: new Set(config?.staffIds || []),
+    };
+    this._modelsWriteTail = Promise.resolve();
+  }
+
+  _withModelsLock(fn) {
+    const op = this._modelsWriteTail.catch(() => {}).then(fn);
+    this._modelsWriteTail = op.catch(() => {});
+    return op;
   }
 
   setHealthMonitor(monitor) {
@@ -72,15 +110,21 @@ export class PiModelManager {
     return entry;
   }
 
+  getCallbackOp(tokenId) {
+    return this._resolveTok(tokenId)?.op || null;
+  }
+
   static async create(config) {
     const dir = resolve(config.PI_AGENT_DIR || join(dirname(config.DATABASE_PATH || './data/moderation.sqlite'), 'pi'));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const modelsPath = join(dir, 'models.json');
     const authPath = join(dir, 'auth.json');
     const runtime = await ModelRuntime.create({ modelsPath, authPath, refreshOnCreate: false });
+    await runtime.refresh({ allowNetwork: false });
     const settings = SettingsManager.create(dir, dir);
     const fallback = createModelRuntime(config);
     const manager = new PiModelManager({ config, dir, modelsPath, authPath, runtime, settings, fallback });
+    manager._loadAndSyncAccess();
     await manager._registerEnvFallback();
     return manager;
   }
@@ -102,7 +146,7 @@ export class PiModelManager {
     if (repaired) {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       writeFileSync(this.modelsPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
-      await this.runtime.refresh();
+      await this.runtime.refresh({ allowNetwork: false });
     }
     if (c.LLM_BASE_URL) {
       const envUrl = normalizeBaseUrl(c.LLM_BASE_URL, c.LLM_API);
@@ -145,19 +189,212 @@ export class PiModelManager {
     } catch { return { providers: {} }; }
   }
 
-  async writeModelsJson(data) {
+  async _writeModelsJsonUnlocked(data) {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     writeFileSync(this.modelsPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-    await this.runtime.refresh();
+    await this.runtime.refresh({ allowNetwork: false });
     await this._registerEnvFallback();
   }
 
+  async writeModelsJson(data) {
+    return this._withModelsLock(() => this._writeModelsJsonUnlocked(data));
+  }
+
   async refresh() {
-    await this.runtime.refresh();
+    await this.runtime.refresh({ allowNetwork: false });
     await this.settings.reload();
     this._sessionSettings = null;
     this.getSessionSettings();
+    this._accessEntries = null;
+    this._loadAndSyncAccess();
     await this._registerEnvFallback();
+  }
+
+  _readAccessJson() {
+    if (!this.accessPath || !existsSync(this.accessPath)) return new Map();
+    try {
+      const parsed = JSON.parse(readFileSync(this.accessPath, 'utf8'));
+      const raw = parsed?.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)
+        ? parsed.entries
+        : {};
+      const map = new Map();
+      for (const [idStr, item] of Object.entries(raw)) {
+        if (!/^-?\d+$/.test(idStr)) continue;
+        const id = Number(idStr);
+        const level = Number(item?.level);
+        if (!Number.isSafeInteger(id) || id === 0) continue;
+        if (![1, 2, 3].includes(level)) continue;
+        if (id < 0 && level !== 2) continue;
+        const updatedAt = Number.isFinite(item?.updatedAt) ? Number(item.updatedAt) : Date.now();
+        map.set(id, { level, updatedAt });
+      }
+      return map;
+    } catch {
+      return new Map();
+    }
+  }
+
+  _writeAccessJson(map) {
+    if (!this.accessPath) return;
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const entries = {};
+    for (const [id, item] of [...map.entries()].sort((a, b) => a[0] - b[0])) {
+      entries[String(id)] = { level: item.level, updatedAt: item.updatedAt };
+    }
+    writeFileSync(this.accessPath, `${JSON.stringify({ entries }, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(this.accessPath, 0o600);
+  }
+
+  _getAccessMap() {
+    if (!this._accessEntries) this._accessEntries = this._readAccessJson();
+    return this._accessEntries;
+  }
+
+  _loadAndSyncAccess() {
+    this._accessEntries = this._readAccessJson();
+    this.syncAccessToConfig();
+  }
+
+  syncAccessToConfig() {
+    const c = this.config;
+    if (!c) return;
+    const ensureSet = (name) => {
+      if (!(c[name] instanceof Set)) c[name] = new Set();
+      return c[name];
+    };
+    const ownerIds = ensureSet('ownerIds');
+    const adminIds = ensureSet('adminIds');
+    const sandboxIds = ensureSet('sandboxIds');
+    const adminSenderChatIds = ensureSet('adminSenderChatIds');
+    const staffIds = ensureSet('staffIds');
+
+    ownerIds.clear();
+    adminIds.clear();
+    sandboxIds.clear();
+    adminSenderChatIds.clear();
+    staffIds.clear();
+
+    for (const id of this._baseAccess.ownerIds) ownerIds.add(id);
+    for (const id of this._baseAccess.adminIds) adminIds.add(id);
+    for (const id of this._baseAccess.sandboxIds) sandboxIds.add(id);
+    for (const id of this._baseAccess.adminSenderChatIds) adminSenderChatIds.add(id);
+    for (const id of this._baseAccess.staffIds) staffIds.add(id);
+
+    for (const [id, entry] of this._getAccessMap().entries()) {
+      if (entry.level === 1 && id > 0) {
+        ownerIds.add(id);
+        staffIds.add(id);
+      } else if (entry.level === 2) {
+        if (id > 0) adminIds.add(id);
+        else if (id < 0) adminSenderChatIds.add(id);
+        staffIds.add(id);
+      } else if (entry.level === 3 && id > 0) {
+        sandboxIds.add(id);
+      }
+    }
+  }
+
+  _getEnvAccessLevel(id) {
+    if (id > 0 && this._baseAccess.ownerIds.has(id)) return 1;
+    if ((id > 0 && this._baseAccess.adminIds.has(id)) || (id < 0 && this._baseAccess.adminSenderChatIds.has(id))) return 2;
+    if (id > 0 && this._baseAccess.sandboxIds.has(id)) return 3;
+    return 4;
+  }
+
+  getEffectiveAccessLevel(rawId) {
+    const id = Number(rawId);
+    const envLevel = this._getEnvAccessLevel(id);
+    const dynamic = this._getAccessMap().get(id) || null;
+    const dynamicLevel = dynamic?.level ?? null;
+    const level = dynamicLevel !== null ? Math.min(envLevel, dynamicLevel) : envLevel;
+    const source = dynamicLevel !== null && dynamicLevel < envLevel ? 'dynamic' : (envLevel < 4 ? 'env' : 'default');
+    return { id, level, source, envLevel, dynamicLevel };
+  }
+
+  listAccessEntries() {
+    const map = this._getAccessMap();
+    return [...map.entries()]
+      .map(([id, item]) => ({
+        id,
+        level: item.level,
+        envLevel: this._getEnvAccessLevel(id),
+        updatedAt: item.updatedAt,
+      }))
+      .sort((a, b) => a.level - b.level || a.id - b.id);
+  }
+
+  setAccessLevel(rawId, rawLevel) {
+    const id = Number(rawId);
+    const level = Number(rawLevel);
+    if (!Number.isSafeInteger(id) || id === 0) {
+      throw new Error('Укажите корректный числовой Telegram ID.');
+    }
+    if (![1, 2, 3, 4].includes(level)) {
+      throw new Error('Уровень доступа: 1 (Владелец), 2 (Админ), 3 (Песочница) или 4 (Сброс).');
+    }
+    if (id < 0 && (level === 1 || level === 3)) {
+      throw new Error('Уровни 1 и 3 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
+    }
+    const envLevel = this._getEnvAccessLevel(id);
+    const map = this._getAccessMap();
+    if (level === 4) {
+      const had = map.delete(id);
+      if (!had && envLevel < 4) {
+        throw new Error(`ID ${id} задан в .env (L${envLevel}) — базовый доступ нельзя снять через бота.`);
+      }
+      this._writeAccessJson(map);
+      this.syncAccessToConfig();
+      return { id, level: envLevel, removed: had, envLevel };
+    }
+    if (level > envLevel) {
+      throw new Error(`ID ${id} уже имеет L${envLevel} в .env — понизить можно только в .env.`);
+    }
+    if (level === envLevel) {
+      map.delete(id);
+    } else {
+      map.set(id, { level, updatedAt: Date.now() });
+    }
+    this._writeAccessJson(map);
+    this.syncAccessToConfig();
+    return { id, level, removed: false, envLevel };
+  }
+
+  removeAccessEntry(rawId) {
+    return this.setAccessLevel(rawId, 4);
+  }
+
+  getEnvAccessCounts() {
+    const l1 = this._baseAccess.ownerIds.size;
+    let l2 = this._baseAccess.adminSenderChatIds.size;
+    for (const id of this._baseAccess.adminIds) {
+      if (!this._baseAccess.ownerIds.has(id)) l2 += 1;
+    }
+    let l3 = 0;
+    for (const id of this._baseAccess.sandboxIds) {
+      if (!this._baseAccess.ownerIds.has(id) && !this._baseAccess.adminIds.has(id)) l3 += 1;
+    }
+    return { l1, l2, l3 };
+  }
+
+  _requireEditableModel(providerId, modelId) {
+    const raw = this.readModelsJson();
+    const prov = raw.providers?.[providerId];
+    const model = prov?.models?.find((m) => m.id === modelId);
+    if (!prov || !model) {
+      throw new Error('Редактирование доступно только для моделей из models.json.');
+    }
+    return model;
+  }
+
+  _shortApi(api) {
+    return SHORT_API_LABELS[api] || api || '—';
+  }
+
+  _formatCompactTokens(n) {
+    if (!Number.isFinite(n) || n <= 0) return 'авто';
+    if (n >= 1000 && n % 1000 === 0) return `${n / 1000}k`;
+    if (n >= 1000) return `${Math.round(n / 100) / 10}k`;
+    return String(n);
   }
 
   _configSessionDefaults() {
@@ -183,7 +420,6 @@ export class PiModelManager {
     const compactMode = c.SESSION_COMPACT_MODE === 'llm' || c.SESSION_COMPACT_MODE === 'trim'
       ? c.SESSION_COMPACT_MODE
       : DEFAULT_SESSION_SETTINGS.compactMode;
-    const stripOldToolResults = parseBoolOpt(c.SESSION_STRIP_OLD_TOOL_RESULTS, DEFAULT_SESSION_SETTINGS.stripOldToolResults);
     const idleResetMinutes = parseIntOpt(c.SESSION_IDLE_RESET_MIN, 0, 1440, DEFAULT_SESSION_SETTINGS.idleResetMinutes);
     return {
       maxContextTokens,
@@ -192,7 +428,6 @@ export class PiModelManager {
       compactThresholdPct,
       compactKeepTurns: maxTurns > 0 ? Math.min(compactKeepTurnsRaw, maxTurns) : compactKeepTurnsRaw,
       compactMode,
-      stripOldToolResults,
       idleResetMinutes,
     };
   }
@@ -227,11 +462,6 @@ export class PiModelManager {
       case 'compactMode':
         if (value !== 'llm' && value !== 'trim') {
           throw new Error('Режим сжатия (compactMode): допустимы только "llm" или "trim".');
-        }
-        return value;
-      case 'stripOldToolResults':
-        if (typeof value !== 'boolean') {
-          throw new Error('Очистка старых tool-ответов (stripOldToolResults): ожидается true или false.');
         }
         return value;
       case 'idleResetMinutes':
@@ -453,357 +683,452 @@ export class PiModelManager {
   }
 
   async upsertProvider(providerId, patch) {
-    const id = String(providerId || '').trim().toLowerCase();
-    if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(id)) throw new Error('ID провайдера: латиница, цифры, -, _, . (до 48 симв.).');
-    const data = this.readModelsJson();
-    const existing = data.providers[id] || { api: 'openai-completions', models: [] };
-    const prevApi = existing.api || 'openai-completions';
-    const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : prevApi;
-    let rawBaseUrl = patch.baseUrl !== undefined ? patch.baseUrl : existing.baseUrl;
-    if (patch.baseUrl === undefined && prevApi === 'anthropic-messages' && api !== 'anthropic-messages' && typeof rawBaseUrl === 'string') {
-      try {
-        const u = new URL(rawBaseUrl);
-        if (u.pathname === '/' || u.pathname === '') rawBaseUrl = `${rawBaseUrl.replace(/\/+$/u, '')}/v1`;
-      } catch { /* ignore */ }
-    }
-    const baseUrl = rawBaseUrl !== undefined ? normalizeBaseUrl(rawBaseUrl, api) : existing.baseUrl;
-    if (patch.baseUrl !== undefined && !/^https?:\/\/.+/.test(baseUrl)) throw new Error('Некорректный baseUrl (нужен http:// или https://).');
-    const nextProvider = {
-      ...existing,
-      ...(baseUrl ? { baseUrl } : {}),
-      api,
-      ...(patch.apiKey !== undefined ? { apiKey: String(patch.apiKey).trim() } : {}),
-      models: Array.isArray(existing.models) ? existing.models : [],
-    };
-    if (prevApi !== api && nextProvider.compat) {
-      delete nextProvider.compat;
-    }
-    data.providers[id] = nextProvider;
-    await this.writeModelsJson(data);
-    return data.providers[id];
+    return this._withModelsLock(async () => {
+      const id = String(providerId || '').trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(id)) throw new Error('ID провайдера: латиница, цифры, -, _, . (до 48 симв.).');
+      const data = this.readModelsJson();
+      const existing = data.providers[id] || { api: 'openai-completions', models: [] };
+      const prevApi = existing.api || 'openai-completions';
+      const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : prevApi;
+      let rawBaseUrl = patch.baseUrl !== undefined ? patch.baseUrl : existing.baseUrl;
+      if (patch.baseUrl === undefined && prevApi === 'anthropic-messages' && api !== 'anthropic-messages' && typeof rawBaseUrl === 'string') {
+        try {
+          const u = new URL(rawBaseUrl);
+          if (u.pathname === '/' || u.pathname === '') rawBaseUrl = `${rawBaseUrl.replace(/\/+$/u, '')}/v1`;
+        } catch { /* ignore */ }
+      }
+      const baseUrl = rawBaseUrl !== undefined ? normalizeBaseUrl(rawBaseUrl, api) : existing.baseUrl;
+      if (patch.baseUrl !== undefined && !/^https?:\/\/.+/.test(baseUrl)) throw new Error('Некорректный baseUrl (нужен http:// или https://).');
+      const nextProvider = {
+        ...existing,
+        ...(baseUrl ? { baseUrl } : {}),
+        api,
+        ...(patch.apiKey !== undefined ? { apiKey: String(patch.apiKey).trim() } : {}),
+        models: Array.isArray(existing.models) ? existing.models : [],
+      };
+      if (prevApi !== api && nextProvider.compat) {
+        delete nextProvider.compat;
+      }
+      data.providers[id] = nextProvider;
+      await this._writeModelsJsonUnlocked(data);
+      return data.providers[id];
+    });
   }
 
   async upsertModel(providerId, modelId, patch = {}) {
-    const pid = String(providerId || '').trim().toLowerCase();
-    const mid = String(modelId || '').trim();
-    if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(pid)) throw new Error('Некорректный ID провайдера.');
-    if (!mid || mid.length > 128) throw new Error('Некорректный ID модели.');
-    const data = this.readModelsJson();
-    if (!data.providers[pid]) {
-      const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : 'openai-completions';
-      const baseUrl = normalizeBaseUrl(patch.baseUrl || '', api);
-      if (!/^https?:\/\/.+/.test(baseUrl)) throw new Error('Для нового провайдера нужен корректный baseUrl.');
-      data.providers[pid] = {
-        baseUrl,
-        api,
-        ...(api === 'openai-completions' ? { compat: { supportsDeveloperRole: false, supportsStore: false, supportsReasoningEffort: true } } : {}),
-        ...(patch.apiKey ? { apiKey: String(patch.apiKey).trim() } : {}),
-        models: [],
+    return this._withModelsLock(async () => {
+      const pid = String(providerId || '').trim().toLowerCase();
+      const mid = String(modelId || '').trim();
+      if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(pid)) throw new Error('Некорректный ID провайдера.');
+      if (!mid || mid.length > 128) throw new Error('Некорректный ID модели.');
+      const data = this.readModelsJson();
+      if (!data.providers[pid]) {
+        const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : 'openai-completions';
+        const baseUrl = normalizeBaseUrl(patch.baseUrl || '', api);
+        if (!/^https?:\/\/.+/.test(baseUrl)) throw new Error('Для нового провайдера нужен корректный baseUrl.');
+        data.providers[pid] = {
+          baseUrl,
+          api,
+          ...(api === 'openai-completions' ? { compat: { supportsDeveloperRole: false, supportsStore: false, supportsReasoningEffort: true } } : {}),
+          ...(patch.apiKey ? { apiKey: String(patch.apiKey).trim() } : {}),
+          models: [],
+        };
+      } else if (patch.baseUrl || patch.apiKey) {
+        const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : (data.providers[pid].api || 'openai-completions');
+        if (patch.baseUrl) data.providers[pid].baseUrl = normalizeBaseUrl(patch.baseUrl, api);
+        if (patch.apiKey) data.providers[pid].apiKey = String(patch.apiKey).trim();
+      }
+      const provider = data.providers[pid];
+      provider.models ||= [];
+      const idx = provider.models.findIndex((m) => m.id === mid);
+      const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 };
+      const nextApi = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : current.api;
+      const updated = {
+        ...current,
+        id: mid,
+        ...(patch.name !== undefined ? { name: String(patch.name).trim() || mid } : {}),
+        ...(nextApi ? { api: nextApi } : {}),
+        ...(patch.modelBaseUrl !== undefined ? { baseUrl: normalizeBaseUrl(patch.modelBaseUrl, nextApi || provider.api) } : {}),
+        ...(patch.reasoning !== undefined ? { reasoning: Boolean(patch.reasoning) } : {}),
+        ...(patch.contextWindow !== undefined ? { contextWindow: Number(patch.contextWindow) } : {}),
+        ...(patch.maxTokens !== undefined ? { maxTokens: Number(patch.maxTokens) } : {}),
       };
-    } else if (patch.baseUrl || patch.apiKey) {
-      const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : (data.providers[pid].api || 'openai-completions');
-      if (patch.baseUrl) data.providers[pid].baseUrl = normalizeBaseUrl(patch.baseUrl, api);
-      if (patch.apiKey) data.providers[pid].apiKey = String(patch.apiKey).trim();
-    }
-    const provider = data.providers[pid];
-    provider.models ||= [];
-    const idx = provider.models.findIndex((m) => m.id === mid);
-    const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 };
-    const nextApi = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : current.api;
-    const updated = {
-      ...current,
-      id: mid,
-      ...(patch.name !== undefined ? { name: String(patch.name).trim() || mid } : {}),
-      ...(nextApi ? { api: nextApi } : {}),
-      ...(patch.modelBaseUrl !== undefined ? { baseUrl: normalizeBaseUrl(patch.modelBaseUrl, nextApi || provider.api) } : {}),
-      ...(patch.reasoning !== undefined ? { reasoning: Boolean(patch.reasoning) } : {}),
-      ...(patch.contextWindow !== undefined ? { contextWindow: Number(patch.contextWindow) } : {}),
-      ...(patch.maxTokens !== undefined ? { maxTokens: Number(patch.maxTokens) } : {}),
-    };
-    if (!Number.isSafeInteger(updated.contextWindow) || updated.contextWindow < 4096 || updated.contextWindow > 2000000) {
-      throw new Error('contextWindow: целое число от 4096 до 2000000.');
-    }
-    if (!Number.isSafeInteger(updated.maxTokens) || updated.maxTokens < 128 || updated.maxTokens > 65536) {
-      throw new Error('maxTokens: целое число от 128 до 65536.');
-    }
-    if (idx >= 0) provider.models[idx] = updated;
-    else provider.models.push(updated);
-    await this.writeModelsJson(data);
-    return updated;
+      if (!Number.isSafeInteger(updated.contextWindow) || updated.contextWindow < 4096 || updated.contextWindow > 2000000) {
+        throw new Error('contextWindow: целое число от 4096 до 2000000.');
+      }
+      if (!Number.isSafeInteger(updated.maxTokens) || updated.maxTokens < 128 || updated.maxTokens > 65536) {
+        throw new Error('maxTokens: целое число от 128 до 65536.');
+      }
+      if (idx >= 0) provider.models[idx] = updated;
+      else provider.models.push(updated);
+      await this._writeModelsJsonUnlocked(data);
+      return updated;
+    });
   }
 
   async syncDiscoveredModels(discoveredByProvider, { maxModelsPerProvider = 64 } = {}) {
     if (!discoveredByProvider || typeof discoveredByProvider !== 'object') return { added: [] };
-    const data = this.readModelsJson();
-    const added = [];
-    for (const [pid, remoteModels] of Object.entries(discoveredByProvider)) {
-      const provider = data.providers?.[pid];
-      if (!provider || !Array.isArray(remoteModels) || !remoteModels.length) continue;
-      provider.models ||= [];
-      const existingIds = new Set(provider.models.map((m) => m.id));
-      for (const item of remoteModels) {
-        if (provider.models.length >= maxModelsPerProvider) break;
-        const mid = String(item?.id || '').trim();
-        if (!mid || mid.length > 128 || existingIds.has(mid)) continue;
-        const cw = Number.isSafeInteger(item.contextWindow) && item.contextWindow >= 4096 && item.contextWindow <= 2000000
-          ? item.contextWindow
-          : 128000;
-        const mt = Number.isSafeInteger(item.maxTokens) && item.maxTokens >= 128 && item.maxTokens <= 65536
-          ? item.maxTokens
-          : 16384;
-        const input = Array.isArray(item.input) && item.input.length ? item.input : ['text'];
-        provider.models.push({
-          id: mid,
-          name: String(item.name || mid).trim() || mid,
-          reasoning: item.reasoning !== false,
-          input,
-          contextWindow: cw,
-          maxTokens: mt,
-        });
-        existingIds.add(mid);
-        added.push({ provider: pid, id: mid });
+    return this._withModelsLock(async () => {
+      const data = this.readModelsJson();
+      const added = [];
+      for (const [pid, remoteModels] of Object.entries(discoveredByProvider)) {
+        const provider = data.providers?.[pid];
+        if (!provider || !Array.isArray(remoteModels) || !remoteModels.length) continue;
+        provider.models ||= [];
+        const existingIds = new Set(provider.models.map((m) => m.id));
+        for (const item of remoteModels) {
+          if (provider.models.length >= maxModelsPerProvider) break;
+          const mid = String(item?.id || '').trim();
+          if (!mid || mid.length > 128 || existingIds.has(mid)) continue;
+          const cw = Number.isSafeInteger(item.contextWindow) && item.contextWindow >= 4096 && item.contextWindow <= 2000000
+            ? item.contextWindow
+            : 128000;
+          const mt = Number.isSafeInteger(item.maxTokens) && item.maxTokens >= 128 && item.maxTokens <= 65536
+            ? item.maxTokens
+            : 16384;
+          const input = Array.isArray(item.input) && item.input.length ? item.input : ['text'];
+          provider.models.push({
+            id: mid,
+            name: String(item.name || mid).trim() || mid,
+            reasoning: item.reasoning !== false,
+            input,
+            contextWindow: cw,
+            maxTokens: mt,
+          });
+          existingIds.add(mid);
+          added.push({ provider: pid, id: mid });
+        }
       }
-    }
-    if (added.length > 0) {
-      await this.writeModelsJson(data);
-    }
-    return { added };
+      if (added.length > 0) {
+        await this._writeModelsJsonUnlocked(data);
+      }
+      return { added };
+    });
   }
 
   async deleteModel(providerId, modelId) {
-    const data = this.readModelsJson();
-    const provider = data.providers[providerId];
-    if (!provider?.models) return false;
-    const before = provider.models.length;
-    provider.models = provider.models.filter((m) => m.id !== modelId);
-    if (!provider.models.length) delete data.providers[providerId];
-    await this.writeModelsJson(data);
-    return provider.models ? provider.models.length < before : true;
+    return this._withModelsLock(async () => {
+      const data = this.readModelsJson();
+      const provider = data.providers[providerId];
+      if (!provider?.models) return false;
+      const before = provider.models.length;
+      provider.models = provider.models.filter((m) => m.id !== modelId);
+      if (!provider.models.length) delete data.providers[providerId];
+      await this._writeModelsJsonUnlocked(data);
+      return provider.models ? provider.models.length < before : true;
+    });
   }
 
   async deleteProvider(providerId) {
-    const data = this.readModelsJson();
-    if (!data.providers[providerId]) return false;
-    delete data.providers[providerId];
-    await this.writeModelsJson(data);
-    return true;
+    return this._withModelsLock(async () => {
+      const data = this.readModelsJson();
+      if (!data.providers[providerId]) return false;
+      delete data.providers[providerId];
+      await this._writeModelsJsonUnlocked(data);
+      return true;
+    });
   }
 
-  _effortRow(retView = 'home', retProv = null) {
+  async _listAllModels() {
+    const raw = this.readModelsJson();
+    const active = this.getActive().model;
+    const seen = new Set();
+    const custom = [];
+    const builtin = [];
+
+    for (const pid of Object.keys(raw.providers || {}).sort((a, b) => a.localeCompare(b))) {
+      for (const m of this.listModels(pid)) {
+        const key = `${m.provider}/${m.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (m.editable) custom.push(m);
+        else builtin.push(m);
+      }
+    }
+
+    const available = await this.runtime.getAvailable();
+    for (const m of available) {
+      const key = `${m.provider}/${m.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      builtin.push({
+        id: m.id,
+        name: m.name || m.id,
+        provider: m.provider,
+        api: m.api,
+        baseUrl: m.baseUrl,
+        reasoning: Boolean(m.reasoning),
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+        editable: false,
+        active: active.provider === m.provider && active.id === m.id,
+      });
+    }
+
+    builtin.sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+    return [...custom, ...builtin];
+  }
+
+  _effortRow(retView = 'home', retMeta = {}) {
     const { model, thinkingLevel } = this.getActive();
     const levels = getSupportedThinkingLevels(model);
     if (levels.length > 1) {
       return levels.map((lvl) => ({
-        text: lvl === thinkingLevel ? `✅ ${lvl}` : lvl,
-        callback_data: this._tok({ op: 'set_think', level: lvl, ret: retView, rp: retProv }),
+        text: lvl === thinkingLevel ? `✓ ${lvl}` : lvl,
+        callback_data: this._tok({ op: 'set_think', level: lvl, ret: retView, ...retMeta }),
       }));
     }
     const editable = this.listModels(model.provider).some((m) => m.id === model.id && m.editable);
     if (editable) {
-      return [{ text: 'Вкл. effort (reasoning)', callback_data: this._tok({ op: 'enable_effort', p: model.provider, m: model.id, ret: retView, rp: retProv }) }];
+      return [{ text: '⚡ Вкл. effort', callback_data: this._tok({ op: 'enable_effort', p: model.provider, m: model.id, ret: retView, ...retMeta }) }];
     }
     return [];
   }
 
   async renderHome() {
     const { model, thinkingLevel } = this.getActive();
-    const providers = await this.listProviders();
     const session = this.getSessionSettings();
-    const tokSummary = session.maxContextTokens === 0 ? 'авто' : `${this._formatTokens(session.maxContextTokens)} ток`;
+    const tokSummary = session.maxContextTokens === 0 ? 'авто' : this._formatTokens(session.maxContextTokens);
+    const turnsSummary = session.maxTurns === 0 ? '∞' : `${session.maxTurns}х`;
     const compactSummary = session.autoCompactEnabled
-      ? `вкл (${session.compactThresholdPct}%, ${session.compactMode})`
+      ? `${session.compactThresholdPct}% ${session.compactMode}`
       : 'выкл';
-    const activePing = this.healthMonitor?.formatStatus?.(model.provider) || '';
     const pingSummary = this.healthMonitor?.formatSummary?.() || '';
-    const text = [
-      'Модели и effort (Pi ModelRuntime)',
-      `Активная: ${model.provider} / ${model.id}${activePing ? ` (${activePing})` : ''}`,
-      `Effort: ${thinkingLevel} | API: ${model.api}`,
-      `Контекст: ${model.contextWindow} | MaxOut: ${model.maxTokens}`,
-      `Сессия: лимит ${tokSummary} / ${session.maxTurns === 0 ? 'безлимит ходов' : `${session.maxTurns} ходов`} | автокомпакт: ${compactSummary}`,
-      ...(pingSummary ? [`Пинг провайдеров: ${pingSummary}`] : []),
-    ].join('\n');
+    const lines = [
+      '⚙ Тали · L1',
+      `🤖 ${model.provider}/${model.id} · ${thinkingLevel}`,
+      `🧠 ${tokSummary}/${turnsSummary} · компакт: ${compactSummary}`,
+      ...(pingSummary ? [`📡 ${pingSummary}`] : []),
+    ];
     const keyboard = [];
     const effortRow = this._effortRow('home');
     if (effortRow.length) keyboard.push(effortRow);
-    const quickModels = [];
-    for (const p of providers) {
-      if (!p.editable) continue;
-      for (const m of this.listModels(p.id)) {
-        if (!m.editable) continue;
-        quickModels.push({ provider: p.id, model: m, hasApiKey: p.hasApiKey });
-      }
-    }
-    for (const item of quickModels.slice(0, 24)) {
-      const prefix = item.model.active ? '✅ ' : (item.hasApiKey ? '' : '🔑 ');
-      keyboard.push([{
-        text: `${prefix}${item.provider} / ${item.model.id}`.slice(0, 52),
-        callback_data: this._tok({ op: 'use_home', p: item.provider, m: item.model.id }),
-      }]);
-    }
-    for (let i = 0; i < providers.length; i += 2) {
-      keyboard.push(providers.slice(i, i + 2).map((p) => {
-        const badge = this.healthMonitor?.formatStatus?.(p.id) || '';
-        return {
-          text: `⚙ ${p.id} (${p.count})${badge ? ` ${badge}` : ''}${p.hasApiKey ? '' : ' 🔑'}`.slice(0, 48),
-          callback_data: this._tok({ op: 'prov', p: p.id }),
-        };
-      }));
-    }
-    keyboard.push([{ text: '⚙ Контекст и компакт', callback_data: this._tok({ op: 'ctx_menu' }) }]);
     keyboard.push([
-      { text: '+ Добавить модель', callback_data: this._tok({ op: 'ask', field: 'add_model' }) },
-      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all' }) }] : []),
-      { text: 'Обновить', callback_data: this._tok({ op: 'refresh' }) },
+      { text: '🤖 Модели', callback_data: this._tok({ op: 'models', page: 0 }) },
+      { text: '🧠 Контекст', callback_data: this._tok({ op: 'ctx_menu' }) },
+      { text: '🛡 Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }) },
     ]);
-    return { text, reply_markup: { inline_keyboard: keyboard } };
+    keyboard.push([
+      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all', ret: 'home' }) }] : []),
+      { text: '🔄', callback_data: this._tok({ op: 'refresh' }) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+    ]);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  async renderModels(page = 0) {
+    const { model: activeModel, thinkingLevel } = this.getActive();
+    const models = await this._listAllModels();
+    const totalPages = Math.max(1, Math.ceil(models.length / MODELS_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+    const slice = models.slice(safePage * MODELS_PAGE_SIZE, (safePage + 1) * MODELS_PAGE_SIZE);
+    const lines = [
+      `🤖 Модели${totalPages > 1 ? ` (${safePage + 1}/${totalPages})` : ''}`,
+      `${activeModel.provider}/${activeModel.id} · ${thinkingLevel}`,
+    ];
+    const keyboard = slice.map((m) => {
+      const prefix = m.active ? '✓ ' : '';
+      const row = [{
+        text: `${prefix}${m.provider}/${m.id}`.slice(0, 42),
+        callback_data: this._tok({ op: 'use_model', p: m.provider, m: m.id, page: safePage }),
+      }];
+      if (m.editable) {
+        row.push({ text: '✏', callback_data: this._tok({ op: 'edit_m', p: m.provider, m: m.id, page: safePage }) });
+      }
+      return row;
+    });
+    if (totalPages > 1) {
+      keyboard.push([
+        { text: '◀', callback_data: this._tok({ op: 'models', page: (safePage - 1 + totalPages) % totalPages }) },
+        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'models', page: safePage }) },
+        { text: '▶', callback_data: this._tok({ op: 'models', page: (safePage + 1) % totalPages }) },
+      ]);
+    }
+    keyboard.push([
+      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all', ret: 'models', page: safePage }) }] : []),
+      { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+    ]);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  renderModelEdit(providerId, modelId, page = 0) {
+    const m = this.listModels(providerId).find((item) => item.id === modelId && item.editable);
+    if (!m) return this.renderModels(page);
+    const safePage = Math.max(0, Number(page) || 0);
+    const lines = [
+      `✏ ${providerId}/${m.id}`,
+      `${m.name} · ${this._shortApi(m.api)}`,
+      `Ctx ${this._formatCompactTokens(m.contextWindow)} · Out ${this._formatCompactTokens(m.maxTokens)} · Effort: ${m.reasoning ? 'вкл' : 'выкл'}`,
+    ];
+    const keyboard = [
+      [
+        { text: m.active ? '✓ Активна' : 'Выбрать', callback_data: this._tok({ op: 'use_edit', p: providerId, m: m.id, page: safePage }) },
+        { text: `Reasoning: ${m.reasoning ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'toggle_r', p: providerId, m: m.id, page: safePage }) },
+      ],
+    ];
+    if (m.active) {
+      const effortRow = this._effortRow('edit_m', { p: providerId, m: m.id, page: safePage });
+      if (effortRow.length > 1) keyboard.push(effortRow);
+    }
+    keyboard.push([
+      { text: `API: ${this._shortApi(m.api)}`, callback_data: this._tok({ op: 'cycle_m_api', p: providerId, m: m.id, page: safePage }) },
+      { text: `Ctx: ${this._formatCompactTokens(m.contextWindow)}`, callback_data: this._tok({ op: 'ask', field: 'm_ctx', p: providerId, m: m.id, page: safePage }) },
+      { text: `Out: ${this._formatCompactTokens(m.maxTokens)}`, callback_data: this._tok({ op: 'ask', field: 'm_max', p: providerId, m: m.id, page: safePage }) },
+    ]);
+    keyboard.push([
+      { text: 'Имя', callback_data: this._tok({ op: 'ask', field: 'm_name', p: providerId, m: m.id, page: safePage }) },
+      { text: '← Модели', callback_data: this._tok({ op: 'models', page: safePage }) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+    ]);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
   renderContextMenu(stats = null) {
     const s = this.getSessionSettings();
-    const tokLabel = s.maxContextTokens === 0 ? 'авто' : `${this._formatTokens(s.maxContextTokens)} токенов`;
-    const modeLabel = s.compactMode === 'llm' ? 'LLM-сжатие' : 'обрезка';
-    const idleLabel = s.idleResetMinutes === 0 ? 'выкл' : `${s.idleResetMinutes} мин`;
+    const tokLabel = s.maxContextTokens === 0 ? 'авто' : this._formatTokens(s.maxContextTokens);
+    const turnsLabel = s.maxTurns === 0 ? '∞' : String(s.maxTurns);
+    const idleLabel = s.idleResetMinutes === 0 ? 'выкл' : `${s.idleResetMinutes}м`;
+    const modeLabel = s.compactMode === 'llm' ? 'LLM' : 'обрезка';
+    const compactLine = s.autoCompactEnabled
+      ? `Компакт: вкл (${s.compactThresholdPct}%, ${modeLabel}, ост. ${s.compactKeepTurns})`
+      : 'Компакт: выкл';
     const lines = [
-      'Настройки контекста и автокомпакта',
-      `Лимит контекста: ${tokLabel}`,
-      `Макс. ходов в окне: ${s.maxTurns === 0 ? 'безлимит' : s.maxTurns}`,
-      `Автокомпакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'} | Порог: ${s.compactThresholdPct}% | Оставить: ${s.compactKeepTurns} ходов | Режим: ${modeLabel}`,
-      `Очистка старых tool-ответов: ${s.stripOldToolResults ? 'вкл' : 'выкл'}`,
-      `Сброс при простое: ${idleLabel}`,
+      '🧠 Контекст',
+      `Лимит: ${tokLabel} · Ходы: ${turnsLabel} · Простой: ${idleLabel}`,
+      compactLine,
     ];
     if (stats && typeof stats === 'object') {
       const turns = stats.turns ?? 0;
       const est = stats.estimatedTokens ?? 0;
       const maxTok = stats.maxContextTokens ?? (s.maxContextTokens || 'авто');
       const comp = stats.compactions ?? 0;
-      lines.push(`Текущий чат: ${turns} ходов, ~${est} / ${maxTok} ток, сжатий: ${comp}${stats.hasSummary ? ' (есть память)' : ''}`);
+      lines.push(`Чат: ${turns}х · ~${est}/${maxTok} · сжатий ${comp}${stats.hasSummary ? ' · память' : ''}`);
     }
-    const tokenPresets = [
-      { label: '16k', value: 16000 },
-      { label: '32k', value: 32000 },
-      { label: '48k', value: 48000 },
-      { label: '64k', value: 64000 },
-      { label: '128k', value: 128000 },
-      { label: 'авто', value: 0 },
-    ];
     const keyboard = [
       [
-        { text: `Автокомпакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_auto' }) },
-        { text: `Режим: ${s.compactMode === 'llm' ? 'LLM' : 'обрезка'}`, callback_data: this._tok({ op: 'ctx_toggle_mode' }) },
+        { text: `Компакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_auto' }) },
+        { text: `Режим: ${modeLabel}`, callback_data: this._tok({ op: 'ctx_toggle_mode' }) },
       ],
       [
-        ...tokenPresets.map((p) => ({
-          text: s.maxContextTokens === p.value ? `✅ ${p.label}` : p.label,
-          callback_data: this._tok({ op: 'ctx_set_tokens', tokens: p.value }),
-        })),
-        { text: 'Ввести...', callback_data: this._tok({ op: 'ask', field: 'ctx_tokens' }) },
+        { text: `Лимит: ${tokLabel}`, callback_data: this._tok({ op: 'ctx_cycle_tokens' }) },
+        { text: `Ходы: ${turnsLabel}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }) },
+        { text: `Простой: ${idleLabel}`, callback_data: this._tok({ op: 'ctx_cycle_idle' }) },
       ],
       [
-        { text: `Ходы: ${s.maxTurns === 0 ? '∞' : s.maxTurns}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }) },
         { text: `Порог: ${s.compactThresholdPct}%`, callback_data: this._tok({ op: 'ctx_cycle_thresh' }) },
-        { text: `Оставлять: ${s.compactKeepTurns}`, callback_data: this._tok({ op: 'ctx_cycle_keep' }) },
+        { text: `Ост.: ${s.compactKeepTurns}`, callback_data: this._tok({ op: 'ctx_cycle_keep' }) },
+        { text: '✏ Лимит', callback_data: this._tok({ op: 'ask', field: 'ctx_tokens' }) },
       ],
       [
-        { text: `Простой: ${s.idleResetMinutes === 0 ? 'выкл' : `${s.idleResetMinutes}м`}`, callback_data: this._tok({ op: 'ctx_cycle_idle' }) },
-        { text: `Очистка tools: ${s.stripOldToolResults ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_strip' }) },
+        { text: 'Сжать', callback_data: this._tok({ op: 'ctx_compact' }) },
+        { text: 'Сбросить', callback_data: this._tok({ op: 'ctx_reset' }) },
       ],
       [
-        { text: 'Задать ходы', callback_data: this._tok({ op: 'ask', field: 'ctx_turns' }) },
-        { text: 'Задать простой', callback_data: this._tok({ op: 'ask', field: 'ctx_idle' }) },
-      ],
-      [
-        { text: 'Сжать сейчас', callback_data: this._tok({ op: 'ctx_compact' }) },
-        { text: 'Сбросить сессию', callback_data: this._tok({ op: 'ctx_reset' }) },
-      ],
-      [
-        { text: 'Назад к моделям', callback_data: this._tok({ op: 'home' }) },
+        { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
+        { text: '✖', callback_data: this._tok({ op: 'close' }) },
       ],
     ];
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  async renderProvider(providerId) {
-    const providers = await this.listProviders();
-    const info = providers.find((p) => p.id === providerId);
-    if (!info) return this.renderHome();
-    const { model: activeModel, thinkingLevel } = this.getActive();
-    const models = this.listModels(providerId);
-    const provPing = this.healthMonitor?.formatStatus?.(providerId) || '';
-    const text = [
-      `Провайдер: ${providerId}${info.editable ? ' (models.json)' : ' (встроенный / .env)'}${provPing ? ` | ${provPing}` : ''}`,
-      `URL: ${info.baseUrl || 'по умолчанию Pi'}`,
-      `API: ${info.api} | Ключ: ${info.hasApiKey ? 'задан' : 'нет'}`,
-      `Активная: ${activeModel.provider} / ${activeModel.id} | Effort: ${thinkingLevel}`,
-    ].join('\n');
-    const keyboard = models.slice(0, 32).map((m) => {
-      const row = [{
-        text: `${m.active ? '✅ ' : ''}${m.id}`.slice(0, 48),
-        callback_data: this._tok({ op: 'use', p: providerId, m: m.id }),
-      }];
-      if (m.editable) {
-        row.push({ text: 'Ред.', callback_data: this._tok({ op: 'edit_m', p: providerId, m: m.id }) });
-      }
-      return row;
-    });
-    const effortRow = this._effortRow('prov', providerId);
-    if (effortRow.length) keyboard.push(effortRow);
-    if (info.editable) {
+  renderAccessMenu(page = 0) {
+    const counts = this.getEnvAccessCounts();
+    const entries = this.listAccessEntries();
+    const totalPages = Math.max(1, Math.ceil(entries.length / ACCESS_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+    const slice = entries.slice(safePage * ACCESS_PAGE_SIZE, (safePage + 1) * ACCESS_PAGE_SIZE);
+    const lines = [
+      `🛡 Доступ${totalPages > 1 ? ` (${safePage + 1}/${totalPages})` : ''}`,
+      `.env: L1:${counts.l1} · L2:${counts.l2} · L3:${counts.l3}`,
+      `Добавлено: ${entries.length}`,
+    ];
+    const keyboard = [];
+    for (let i = 0; i < slice.length; i += 2) {
+      keyboard.push(slice.slice(i, i + 2).map((e) => ({
+        text: `L${e.level} · ${e.id}`,
+        callback_data: this._tok({ op: 'access_edit', id: e.id, page: safePage }),
+      })));
+    }
+    if (totalPages > 1) {
       keyboard.push([
-        { text: '+ Модель', callback_data: this._tok({ op: 'ask', field: 'add_to_prov', p: providerId }) },
-        { text: 'URL', callback_data: this._tok({ op: 'ask', field: 'prov_url', p: providerId }) },
-        { text: 'Ключ', callback_data: this._tok({ op: 'ask', field: 'prov_key', p: providerId }) },
-      ]);
-      keyboard.push([
-        { text: `API: ${info.api}`, callback_data: this._tok({ op: 'cycle_prov_api', p: providerId }) },
-        { text: 'Удалить провайдера', callback_data: this._tok({ op: 'del_p', p: providerId }) },
+        { text: '◀', callback_data: this._tok({ op: 'access_menu', page: (safePage - 1 + totalPages) % totalPages }) },
+        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'access_menu', page: safePage }) },
+        { text: '▶', callback_data: this._tok({ op: 'access_menu', page: (safePage + 1) % totalPages }) },
       ]);
     }
-    keyboard.push([{ text: 'Назад', callback_data: this._tok({ op: 'home' }) }]);
-    return { text, reply_markup: { inline_keyboard: keyboard } };
+    keyboard.push([
+      { text: '+ ID', callback_data: this._tok({ op: 'access_add_pick' }) },
+      { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+    ]);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  renderModelEdit(providerId, modelId) {
-    const m = this.listModels(providerId).find((item) => item.id === modelId);
-    if (!m) return this.renderProvider(providerId);
-    const text = [
-      `Редактирование: ${providerId} / ${m.id}`,
-      `Имя: ${m.name}`,
-      `API: ${m.api} | Reasoning: ${m.reasoning ? 'вкл' : 'выкл'}`,
-      `Context: ${m.contextWindow} | MaxOut: ${m.maxTokens}`,
-      `BaseURL: ${m.baseUrl || '(от провайдера)'}`,
-    ].join('\n');
+  renderAccessLevelPick() {
+    const lines = [
+      '➕ Новый ID · уровень',
+      'L1 — Владелец · L2 — Админ · L3 — Песочница',
+    ];
     const keyboard = [
-      [{ text: m.active ? '✅ Активна' : 'Сделать активной', callback_data: this._tok({ op: 'use', p: providerId, m: m.id }) }],
       [
-        { text: `Reasoning: ${m.reasoning ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'toggle_r', p: providerId, m: m.id }) },
-        { text: `API: ${m.api}`, callback_data: this._tok({ op: 'cycle_m_api', p: providerId, m: m.id }) },
+        { text: 'L1 Владелец', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 1 }) },
+        { text: 'L2 Админ', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 2 }) },
+        { text: 'L3 Песочница', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 3 }) },
       ],
       [
-        { text: 'Context', callback_data: this._tok({ op: 'ask', field: 'm_ctx', p: providerId, m: m.id }) },
-        { text: 'MaxOut', callback_data: this._tok({ op: 'ask', field: 'm_max', p: providerId, m: m.id }) },
-        { text: 'Имя', callback_data: this._tok({ op: 'ask', field: 'm_name', p: providerId, m: m.id }) },
-      ],
-      [
-        { text: 'Удалить модель', callback_data: this._tok({ op: 'del_m', p: providerId, m: m.id }) },
-        { text: 'Назад', callback_data: this._tok({ op: 'prov', p: providerId }) },
+        { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }) },
+        { text: '✖', callback_data: this._tok({ op: 'close' }) },
       ],
     ];
-    return { text, reply_markup: { inline_keyboard: keyboard } };
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  renderAccessEdit(targetId, page = 0) {
+    const id = Number(targetId);
+    const info = this.getEffectiveAccessLevel(id);
+    const safePage = Math.max(0, Number(page) || 0);
+    const lines = [
+      `🛡 ID: ${id}`,
+      `Уровень: L${info.level} (${ACCESS_LEVEL_NAMES[info.level] || 'Обычный'})${info.envLevel < 4 ? ` · .env: L${info.envLevel}` : ''}`,
+    ];
+    const levels = id < 0 ? [2] : [1, 2, 3];
+    const levelRow = levels.map((lvl) => ({
+      text: info.level === lvl ? `✓ L${lvl}` : `L${lvl}`,
+      callback_data: this._tok({ op: 'access_set', id, level: lvl, page: safePage }),
+    }));
+    const navRow = [
+      ...(info.dynamicLevel !== null ? [{ text: '🗑 Снять', callback_data: this._tok({ op: 'access_del', id, page: safePage }) }] : []),
+      { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: safePage }) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+    ];
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [levelRow, navRow] } };
   }
 
   renderThinkingMenu() {
     const { model, thinkingLevel } = this.getActive();
     const levels = this.getSupportedThinkingLevelsForActive();
-    const text = `Уровень thinking для ${model.provider}/${model.id}\nТекущий: ${thinkingLevel}`;
+    const text = `⚡ Effort · ${model.provider}/${model.id}\nТекущий: ${thinkingLevel}`;
     const keyboard = [
       levels.map((lvl) => ({
-        text: `${lvl === thinkingLevel ? '✅ ' : ''}${lvl}`,
-        callback_data: this._tok({ op: 'set_think', level: lvl }),
+        text: `${lvl === thinkingLevel ? '✓ ' : ''}${lvl}`,
+        callback_data: this._tok({ op: 'set_think', level: lvl, ret: 'home' }),
       })),
-      [{ text: 'Назад', callback_data: this._tok({ op: 'home' }) }],
+      [
+        { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
+        { text: '✖', callback_data: this._tok({ op: 'close' }) },
+      ],
     ];
     return { text, reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  clearPendingInput(chatId, userId, messageId = null) {
+    const key = `${chatId}:${userId}`;
+    const entry = this.pendingInputs.get(key);
+    if (!entry) return false;
+    if (messageId !== null && entry.promptMessageId && entry.promptMessageId !== messageId) return false;
+    this.pendingInputs.delete(key);
+    return true;
   }
 
   async handleCallback(tokenId, chatId, userId, hooks = {}) {
@@ -811,6 +1136,11 @@ export class PiModelManager {
     if (!action) throw new Error('Кнопка устарела — вызовите /models заново.');
     const key = `${chatId}:${userId}`;
     const getStats = () => hooks?.getSessionStats?.() ?? null;
+
+    if (action.op === 'close') {
+      this.pendingInputs.delete(key);
+      return { toast: 'Закрыто', close: true };
+    }
     if (action.op === 'home') return { toast: 'Ок', view: await this.renderHome() };
     if (action.op === 'refresh') {
       await this.refresh();
@@ -827,28 +1157,80 @@ export class PiModelManager {
       const added = this.healthMonitor?.lastSyncedAdded || [];
       const summary = this.healthMonitor?.formatSummary?.();
       const addedText = added.length ? `+${added.length} (${added.map((a) => a.id).join(', ')}) | ` : '';
-      return { toast: `${addedText}${summary || 'Пинг выполнен'}`.slice(0, 180), view: await this.renderHome() };
+      const view = action.ret === 'models' ? await this.renderModels(action.page || 0) : await this.renderHome();
+      return { toast: `${addedText}${summary || 'Пинг выполнен'}`.slice(0, 180), view };
     }
-    if (action.op === 'ctx_menu') return { toast: 'Контекст и компакт', view: this.renderContextMenu(getStats()) };
+    if (action.op === 'models') {
+      return { toast: 'Модели', view: await this.renderModels(action.page || 0) };
+    }
+    if (action.op === 'use_model') {
+      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
+      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderModels(action.page || 0) };
+    }
+    if (action.op === 'use_edit') {
+      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
+      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
+    }
+    if (action.op === 'edit_m') {
+      this._requireEditableModel(action.p, action.m);
+      return { toast: action.m, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
+    }
+    if (action.op === 'think_menu') return { toast: 'Effort', view: this.renderThinkingMenu() };
+    if (action.op === 'set_think') {
+      const lvl = await this.setThinkingLevel(action.level);
+      const view = action.ret === 'edit_m' && action.p && action.m
+        ? await this.renderModelEdit(action.p, action.m, action.page || 0)
+        : await this.renderHome();
+      return { toast: `Effort: ${lvl}`, view };
+    }
+    if (action.op === 'enable_effort') {
+      this._requireEditableModel(action.p, action.m);
+      await this.upsertModel(action.p, action.m, { reasoning: true });
+      const view = action.ret === 'edit_m'
+        ? await this.renderModelEdit(action.p, action.m, action.page || 0)
+        : await this.renderHome();
+      return { toast: 'Effort включён', view };
+    }
+    if (action.op === 'toggle_r') {
+      const m = this._requireEditableModel(action.p, action.m);
+      await this.upsertModel(action.p, action.m, { reasoning: !m.reasoning });
+      return { toast: `Reasoning: ${!m.reasoning ? 'вкл' : 'выкл'}`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
+    }
+    if (action.op === 'cycle_m_api') {
+      const m = this._requireEditableModel(action.p, action.m);
+      const provApi = this.readModelsJson().providers?.[action.p]?.api || 'openai-completions';
+      const curApi = m.api || provApi;
+      const next = SUPPORTED_APIS[(SUPPORTED_APIS.indexOf(curApi) + 1) % SUPPORTED_APIS.length];
+      await this.upsertModel(action.p, action.m, { api: next });
+      return { toast: `API: ${this._shortApi(next)}`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
+    }
+    if (action.op === 'ctx_menu') return { toast: 'Контекст', view: this.renderContextMenu(getStats()) };
     if (action.op === 'ctx_toggle_auto') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ autoCompactEnabled: !cur.autoCompactEnabled });
-      return { toast: `Автокомпакт: ${next.autoCompactEnabled ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Компакт: ${next.autoCompactEnabled ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_toggle_mode') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ compactMode: cur.compactMode === 'llm' ? 'trim' : 'llm' });
-      return { toast: `Режим: ${next.compactMode === 'llm' ? 'LLM-сжатие' : 'обрезка'}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Режим: ${next.compactMode === 'llm' ? 'LLM' : 'обрезка'}`, view: this.renderContextMenu(getStats()) };
+    }
+    if (action.op === 'ctx_cycle_tokens') {
+      const cur = this.getSessionSettings();
+      const nextVal = this._cycleValue([16000, 32000, 48000, 64000, 128000, 0], cur.maxContextTokens);
+      const next = this.updateSessionSettings({ maxContextTokens: nextVal });
+      const lbl = next.maxContextTokens === 0 ? 'авто' : this._formatTokens(next.maxContextTokens);
+      return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_set_tokens') {
       const next = this.updateSessionSettings({ maxContextTokens: action.tokens });
-      const lbl = next.maxContextTokens === 0 ? 'авто' : `${this._formatTokens(next.maxContextTokens)} ток`;
+      const lbl = next.maxContextTokens === 0 ? 'авто' : this._formatTokens(next.maxContextTokens);
       return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_cycle_turns') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ maxTurns: this._cycleValue([12, 20, 24, 36, 50, 0], cur.maxTurns) });
-      return { toast: `Макс. ходов: ${next.maxTurns === 0 ? 'безлимит' : next.maxTurns}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Ходы: ${next.maxTurns === 0 ? '∞' : next.maxTurns}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_cycle_thresh') {
       const cur = this.getSessionSettings();
@@ -864,12 +1246,7 @@ export class PiModelManager {
     if (action.op === 'ctx_cycle_idle') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ idleResetMinutes: this._cycleValue([30, 60, 120, 240, 0], cur.idleResetMinutes) });
-      return { toast: `Простой: ${next.idleResetMinutes === 0 ? 'выкл' : `${next.idleResetMinutes} мин`}`, view: this.renderContextMenu(getStats()) };
-    }
-    if (action.op === 'ctx_toggle_strip') {
-      const cur = this.getSessionSettings();
-      const next = this.updateSessionSettings({ stripOldToolResults: !cur.stripOldToolResults });
-      return { toast: `Очистка tools: ${next.stripOldToolResults ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Простой: ${next.idleResetMinutes === 0 ? 'выкл' : `${next.idleResetMinutes}м`}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_compact') {
       const res = await hooks?.compactSession?.();
@@ -883,88 +1260,81 @@ export class PiModelManager {
     }
     if (action.op === 'ctx_reset') {
       await hooks?.resetSession?.();
-      return { toast: 'Сессия чата сброшена', view: this.renderContextMenu(getStats()) };
+      return { toast: 'Сессия сброшена', view: this.renderContextMenu(getStats()) };
     }
-    if (action.op === 'prov') return { toast: action.p, view: await this.renderProvider(action.p) };
-    if (action.op === 'edit_m') return { toast: action.m, view: await this.renderModelEdit(action.p, action.m) };
-    if (action.op === 'think_menu') return { toast: 'Thinking', view: this.renderThinkingMenu() };
-    if (action.op === 'set_think') {
-      const lvl = await this.setThinkingLevel(action.level);
-      const view = action.ret === 'prov' && action.rp ? await this.renderProvider(action.rp) : await this.renderHome();
-      return { toast: `Effort: ${lvl}`, view };
+    if (action.op === 'access_menu') {
+      return { toast: 'Доступ', view: this.renderAccessMenu(action.page || 0) };
     }
-    if (action.op === 'enable_effort') {
-      await this.upsertModel(action.p, action.m, { reasoning: true });
-      const view = action.ret === 'prov' && action.rp ? await this.renderProvider(action.rp) : await this.renderHome();
-      return { toast: 'Effort включён', view };
+    if (action.op === 'access_add_pick') {
+      return { toast: 'Выбор уровня', view: this.renderAccessLevelPick() };
     }
-    if (action.op === 'use_home') {
-      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
-      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderHome() };
+    if (action.op === 'access_edit') {
+      return { toast: `ID ${action.id}`, view: this.renderAccessEdit(action.id, action.page || 0) };
     }
-    if (action.op === 'use') {
-      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
-      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderProvider(action.p) };
+    if (action.op === 'access_set') {
+      if (Number(action.id) === Number(userId) && Number(action.level) > 1) {
+        throw new Error('Нельзя понизить собственный доступ L1.');
+      }
+      const res = this.setAccessLevel(action.id, action.level);
+      return { toast: `${res.id} → L${res.level}`, view: this.renderAccessEdit(res.id, action.page || 0) };
     }
-    if (action.op === 'toggle_r') {
-      const m = this.listModels(action.p).find((item) => item.id === action.m);
-      if (!m) throw new Error('Модель не найдена');
-      await this.upsertModel(action.p, action.m, { reasoning: !m.reasoning });
-      return { toast: `Reasoning: ${!m.reasoning ? 'вкл' : 'выкл'}`, view: await this.renderModelEdit(action.p, action.m) };
-    }
-    if (action.op === 'cycle_m_api') {
-      const m = this.listModels(action.p).find((item) => item.id === action.m);
-      if (!m) throw new Error('Модель не найдена');
-      const next = SUPPORTED_APIS[(SUPPORTED_APIS.indexOf(m.api) + 1) % SUPPORTED_APIS.length];
-      await this.upsertModel(action.p, action.m, { api: next });
-      return { toast: `API: ${next}`, view: await this.renderModelEdit(action.p, action.m) };
-    }
-    if (action.op === 'cycle_prov_api') {
-      const raw = this.readModelsJson();
-      const cur = raw.providers[action.p]?.api || 'openai-completions';
-      const next = SUPPORTED_APIS[(SUPPORTED_APIS.indexOf(cur) + 1) % SUPPORTED_APIS.length];
-      await this.upsertProvider(action.p, { api: next });
-      return { toast: `API: ${next}`, view: await this.renderProvider(action.p) };
-    }
-    if (action.op === 'del_m') {
-      await this.deleteModel(action.p, action.m);
-      return { toast: `Удалена ${action.m}`, view: await this.renderProvider(action.p) };
-    }
-    if (action.op === 'del_p') {
-      await this.deleteProvider(action.p);
-      return { toast: `Удалён ${action.p}`, view: await this.renderHome() };
+    if (action.op === 'access_del') {
+      if (Number(action.id) === Number(userId)) {
+        throw new Error('Нельзя снять собственный доступ L1.');
+      }
+      this.removeAccessEntry(action.id);
+      return { toast: `Доступ снят (${action.id})`, view: this.renderAccessMenu(action.page || 0) };
     }
     if (action.op === 'cancel_input') {
       this.pendingInputs.delete(key);
-      if (action.ret === 'ctx') {
-        return { toast: 'Отменено', view: this.renderContextMenu(getStats()) };
+      if (action.ret === 'ctx') return { toast: 'Отменено', view: this.renderContextMenu(getStats()) };
+      if (action.ret === 'access') return { toast: 'Отменено', view: this.renderAccessMenu(0) };
+      if (action.ret === 'edit_m' && action.p && action.m) {
+        return { toast: 'Отменено', view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
       }
       return { toast: 'Отменено', view: await this.renderHome() };
     }
     if (action.op === 'ask') {
-      this.pendingInputs.set(key, { ...action, expires: Date.now() + 300000 });
+      if (!ALLOWED_ASK_FIELDS.has(action.field)) {
+        throw new Error('Регистрация и правка провайдеров через бота отключена.');
+      }
+      if (action.field === 'm_ctx' || action.field === 'm_max' || action.field === 'm_name') {
+        this._requireEditableModel(action.p, action.m);
+      }
+      const promptMessageId = Number.isSafeInteger(hooks?.promptMessageId) ? hooks.promptMessageId : null;
+      this.pendingInputs.set(key, { ...action, promptMessageId, expires: Date.now() + 300000 });
+      const lvlName = ACCESS_LEVEL_NAMES[action.level] || '';
       const prompts = {
-        add_model: 'Отправьте одной строкой:\nprovider | model_id | https://endpoint/v1 | api_key\n(сообщение с ключом бот сразу попытается удалить; /chat/completions подставится автоматически)',
-        add_to_prov: `Отправьте ID модели (или несколько через запятую / с новой строки) для "${action.p}", либо "model_id | contextWindow | maxTokens":`,
-        prov_url: `Отправьте новый baseUrl для "${action.p}" (https://.../v1):`,
-        prov_key: `Отправьте новый API-ключ для "${action.p}" (сообщение бот сразу удалит):`,
-        m_ctx: `Отправьте новый contextWindow для ${action.p}/${action.m} (число 4096..2000000):`,
-        m_max: `Отправьте новый maxTokens для ${action.p}/${action.m} (число 128..65536):`,
-        m_name: `Отправьте новое отображаемое имя для ${action.p}/${action.m}:`,
-        ctx_tokens: 'Отправьте лимит контекста сессии в токенах (целое число 2000..500000, либо 0 / «авто»):',
-        ctx_turns: 'Отправьте макс. число ходов в окне сессии (целое число 2..100, либо 0 / «безлимит»):',
-        ctx_idle: 'Отправьте таймаут сброса при простое в минутах (целое число 0..1440, где 0 — выкл):',
+        m_ctx: `✏ Ctx для ${action.p}/${action.m}\nЧисло 4096..2000000 (напр. 128k):`,
+        m_max: `✏ MaxOut для ${action.p}/${action.m}\nЧисло 128..65536 (напр. 16k):`,
+        m_name: `✏ Имя для ${action.p}/${action.m}:`,
+        ctx_tokens: '✏ Лимит контекста (2000..500000, напр. 48k или «авто»):',
+        ctx_turns: '✏ Макс. ходов (2..100 или 0 / «безлимит»):',
+        ctx_idle: '✏ Простой в минутах (0..1440, 0 — выкл):',
+        add_access: `➕ Новый ID → L${action.level} (${lvlName})\nОтправьте Telegram ID (можно через запятую${action.level === 2 ? '; каналы/чаты < 0' : ''}):`,
       };
-      const ret = action.field?.startsWith('ctx_') ? 'ctx' : 'home';
+      const ret = action.field.startsWith('ctx_')
+        ? 'ctx'
+        : action.field === 'add_access'
+          ? 'access'
+          : action.field.startsWith('m_')
+            ? 'edit_m'
+            : 'home';
+      const cancelMeta = ret === 'edit_m' ? { p: action.p, m: action.m, page: action.page || 0 } : {};
       return {
         toast: 'Жду ввод',
         view: {
-          text: prompts[action.field] || 'Отправьте новое значение:',
-          reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: this._tok({ op: 'cancel_input', ret }) }]] },
+          text: prompts[action.field] || 'Отправьте значение:',
+          reply_markup: {
+            inline_keyboard: [[
+              { text: 'Отмена', callback_data: this._tok({ op: 'cancel_input', ret, ...cancelMeta }) },
+              { text: '✖', callback_data: this._tok({ op: 'close' }) },
+            ]],
+          },
         },
       };
     }
-    throw new Error('Неизвестное действие');
+    throw new Error('Действие недоступно.');
   }
 
   hasPendingInput(chatId, userId) {
@@ -975,68 +1345,86 @@ export class PiModelManager {
     return true;
   }
 
+  isPendingSensitive(chatId, userId) {
+    const key = `${chatId}:${userId}`;
+    const entry = this.pendingInputs.get(key);
+    if (!entry) return false;
+    if (entry.expires <= Date.now()) { this.pendingInputs.delete(key); return false; }
+    return SENSITIVE_PENDING_FIELDS.has(entry.field);
+  }
+
   async consumePendingInput(chatId, userId, text, hooks = {}) {
     const key = `${chatId}:${userId}`;
     const entry = this.pendingInputs.get(key);
     if (!entry || entry.expires <= Date.now()) { this.pendingInputs.delete(key); return null; }
-    this.pendingInputs.delete(key);
     const val = String(text || '').trim();
-    const sensitive = entry.field === 'add_model' || entry.field === 'prov_key';
     const getStats = () => hooks?.getSessionStats?.() ?? null;
-    if (entry.field === 'add_model') {
-      const parts = val.split('|').map((s) => s.trim());
-      if (parts.length < 3) throw new Error('Формат: provider | model_id | https://endpoint/v1 | api_key');
-      const [pid, mid, baseUrl, apiKey = ''] = parts;
-      await this.upsertModel(pid, mid, { baseUrl, ...(apiKey ? { apiKey } : {}) });
-      return { sensitive, view: await this.renderProvider(pid.toLowerCase()), summary: `Добавлена модель ${pid.toLowerCase()}/${mid}` };
-    }
-    if (entry.field === 'add_to_prov') {
-      if (!val.includes('|') && /[,\n]/.test(val)) {
-        const ids = [...new Set(val.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean))];
-        if (!ids.length) throw new Error('Укажите хотя бы один ID модели.');
-        for (const mid of ids) await this.upsertModel(entry.p, mid);
-        return { sensitive: false, view: await this.renderProvider(entry.p), summary: `Добавлены модели (${ids.length}): ${ids.join(', ')}` };
-      }
-      const [mid, ctxStr, maxStr] = val.split('|').map((s) => s.trim());
-      await this.upsertModel(entry.p, mid, {
-        ...(ctxStr ? { contextWindow: Number(ctxStr) } : {}),
-        ...(maxStr ? { maxTokens: Number(maxStr) } : {}),
-      });
-      return { sensitive: false, view: await this.renderProvider(entry.p), summary: `Добавлена модель ${entry.p}/${mid}` };
-    }
-    if (entry.field === 'prov_url') {
-      await this.upsertProvider(entry.p, { baseUrl: val });
-      return { sensitive: false, view: await this.renderProvider(entry.p), summary: `Обновлён URL для ${entry.p}` };
-    }
-    if (entry.field === 'prov_key') {
-      await this.upsertProvider(entry.p, { apiKey: val });
-      return { sensitive: true, view: await this.renderProvider(entry.p), summary: `Обновлён API-ключ для ${entry.p}` };
+    const finish = (result) => {
+      if (this.pendingInputs.get(key) === entry) this.pendingInputs.delete(key);
+      return { ...result, sensitive: false, promptMessageId: entry.promptMessageId ?? null };
+    };
+    if (!ALLOWED_ASK_FIELDS.has(entry.field)) {
+      this.pendingInputs.delete(key);
+      throw new Error('Регистрация и правка провайдеров через бота отключена.');
     }
     if (entry.field === 'm_ctx') {
-      await this.upsertModel(entry.p, entry.m, { contextWindow: Number(val) });
-      return { sensitive: false, view: await this.renderModelEdit(entry.p, entry.m), summary: `Обновлён contextWindow` };
+      this._requireEditableModel(entry.p, entry.m);
+      const parsed = parseCompactInt(val);
+      await this.upsertModel(entry.p, entry.m, { contextWindow: parsed });
+      return finish({ view: await this.renderModelEdit(entry.p, entry.m, entry.page || 0), summary: `Ctx: ${this._formatCompactTokens(parsed)}` });
     }
     if (entry.field === 'm_max') {
-      await this.upsertModel(entry.p, entry.m, { maxTokens: Number(val) });
-      return { sensitive: false, view: await this.renderModelEdit(entry.p, entry.m), summary: `Обновлён maxTokens` };
+      this._requireEditableModel(entry.p, entry.m);
+      const parsed = parseCompactInt(val);
+      await this.upsertModel(entry.p, entry.m, { maxTokens: parsed });
+      return finish({ view: await this.renderModelEdit(entry.p, entry.m, entry.page || 0), summary: `Out: ${this._formatCompactTokens(parsed)}` });
     }
     if (entry.field === 'm_name') {
+      this._requireEditableModel(entry.p, entry.m);
+      if (!val || val.length > 80) throw new Error('Имя модели: от 1 до 80 символов.');
       await this.upsertModel(entry.p, entry.m, { name: val });
-      return { sensitive: false, view: await this.renderModelEdit(entry.p, entry.m), summary: `Обновлено имя` };
+      return finish({ view: await this.renderModelEdit(entry.p, entry.m, entry.page || 0), summary: `Имя: ${val}` });
+    }
+    if (entry.field === 'add_access') {
+      const level = Number(entry.level);
+      if (![1, 2, 3].includes(level)) throw new Error('Выберите уровень доступа (1, 2 или 3).');
+      const rawTokens = [...new Set(val.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean))];
+      if (!rawTokens.length || rawTokens.length > 20) {
+        throw new Error('Укажите от 1 до 20 числовых Telegram ID.');
+      }
+      const parsedIds = rawTokens.map((tok) => {
+        if (!/^-?\d+$/.test(tok)) throw new Error(`Некорректный ID: ${tok}`);
+        const id = Number(tok);
+        if (!Number.isSafeInteger(id) || id === 0) throw new Error(`Некорректный ID: ${tok}`);
+        if (id < 0 && level !== 2) {
+          throw new Error('Уровни 1 и 3 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
+        }
+        const envLevel = this._getEnvAccessLevel(id);
+        if (level > envLevel) {
+          throw new Error(`ID ${id} уже имеет L${envLevel} в .env — понизить можно только в .env.`);
+        }
+        return id;
+      });
+      for (const id of parsedIds) this.setAccessLevel(id, level);
+      const lvlName = ACCESS_LEVEL_NAMES[level];
+      const summary = parsedIds.length === 1
+        ? `ID ${parsedIds[0]} → L${level} (${lvlName})`
+        : `Добавлено ID (${parsedIds.length}) → L${level} (${lvlName})`;
+      return finish({ view: this.renderAccessMenu(0), summary });
     }
     if (entry.field === 'ctx_tokens') {
       const lower = val.toLowerCase();
       let tokens;
       if (lower === 'авто' || lower === 'auto') tokens = 0;
-      else if (/^\d+$/.test(val)) tokens = Number(val);
-      else if (/^(\d+)\s*[kк]$/iu.test(val)) tokens = Number(val.match(/^(\d+)\s*[kк]$/iu)[1]) * 1000;
-      else throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 500000 (или 0 / «авто»).');
+      else tokens = parseCompactInt(val);
+      if (!Number.isSafeInteger(tokens)) {
+        throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 500000 (или 0 / «авто»).');
+      }
       const updated = this.updateSessionSettings({ maxContextTokens: tokens });
-      return {
-        sensitive: false,
+      return finish({
         view: this.renderContextMenu(getStats()),
-        summary: `Обновлён лимит контекста: ${updated.maxContextTokens === 0 ? 'авто' : updated.maxContextTokens}`,
-      };
+        summary: `Лимит контекста: ${updated.maxContextTokens === 0 ? 'авто' : this._formatTokens(updated.maxContextTokens)}`,
+      });
     }
     if (entry.field === 'ctx_turns') {
       const lower = val.toLowerCase();
@@ -1045,11 +1433,10 @@ export class PiModelManager {
       else if (/^\d+$/.test(val)) turns = Number(val);
       else throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100 (или 0 — безлимит).');
       const updated = this.updateSessionSettings({ maxTurns: turns });
-      return {
-        sensitive: false,
+      return finish({
         view: this.renderContextMenu(getStats()),
-        summary: `Обновлён лимит ходов: ${updated.maxTurns === 0 ? 'безлимит' : updated.maxTurns}`,
-      };
+        summary: `Макс. ходов: ${updated.maxTurns === 0 ? 'безлимит' : updated.maxTurns}`,
+      });
     }
     if (entry.field === 'ctx_idle') {
       const lower = val.toLowerCase();
@@ -1058,11 +1445,10 @@ export class PiModelManager {
       else if (/^\d+$/.test(val)) minutes = Number(val);
       else throw new Error('Сброс при простое (idleResetMinutes): целое число от 0 до 1440 минут (0 — выкл).');
       const updated = this.updateSessionSettings({ idleResetMinutes: minutes });
-      return {
-        sensitive: false,
+      return finish({
         view: this.renderContextMenu(getStats()),
-        summary: `Обновлён таймер простоя: ${updated.idleResetMinutes === 0 ? 'выкл' : `${updated.idleResetMinutes} мин`}`,
-      };
+        summary: `Простой: ${updated.idleResetMinutes === 0 ? 'выкл' : `${updated.idleResetMinutes}м`}`,
+      });
     }
     return null;
   }

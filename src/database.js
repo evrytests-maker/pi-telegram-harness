@@ -8,7 +8,7 @@ export class AdminDatabase {
     this.path = path;
     this.adminIds = ownerIds;
     this.ownerIds = ownerIds;
-    this.staffIds = new Set([...ownerIds, ...staffIds]);
+    this.staffIds = staffIds instanceof Set ? staffIds : new Set([...ownerIds, ...staffIds]);
     this.db = null;
     if (existsSync(path)) this.open();
   }

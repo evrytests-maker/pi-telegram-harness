@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { get_encoding } from 'tiktoken';
+import { contentText } from '@earendil-works/pi-ai';
 import { CONTEXT_OUTPUT_RESERVE_TOKENS, INSTRUCTIONS_TOKEN_LIMIT } from './config.js';
 
 const EMPTY_USAGE = Object.freeze({
@@ -12,28 +13,30 @@ const EMPTY_USAGE = Object.freeze({
 });
 
 const SUMMARY_MAX_TOKENS = 800;
+const MAX_BOT_MESSAGE_IDS = 64;
 
 let sharedEncoder = null;
-function getEncoder() {
+export function getSharedEncoder() {
   if (!sharedEncoder) sharedEncoder = get_encoding('cl100k_base');
   return sharedEncoder;
 }
 
 /**
- * Estimates cl100k_base token count for a string or JSON-serializable payload.
+ * Estimates cl100k_base token count safely for untrusted strings or JSON-serializable payloads
+ * using encode_ordinary so special token literals (<|endoftext|>, <|im_start|>, etc.) never throw.
  */
 export function estimateTokens(value) {
   if (!value) return 0;
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   if (!text) return 0;
-  return getEncoder().encode(text).length;
+  return getSharedEncoder().encode_ordinary(text).length;
 }
 
 function truncateToTokens(text, maxTokens) {
   const input = String(text || '').trim();
   if (!input) return '';
-  const enc = getEncoder();
-  const tokens = enc.encode(input);
+  const enc = getSharedEncoder();
+  const tokens = enc.encode_ordinary(input);
   if (tokens.length <= maxTokens) return input;
   return new TextDecoder().decode(enc.decode(tokens.slice(0, maxTokens))).trim();
 }
@@ -66,11 +69,7 @@ export function sanitizeAssistantMessage(assistantInput, model, timestamp = Date
     text = assistantInput.trim();
   } else if (assistantInput && typeof assistantInput === 'object') {
     const blocks = Array.isArray(assistantInput.content) ? assistantInput.content : [];
-    text = blocks
-      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('\n')
-      .trim();
+    text = contentText(blocks.filter((b) => b && b.type === 'text' && typeof b.text === 'string')).trim();
     if (assistantInput.usage) usage = assistantInput.usage;
     if (Number.isFinite(assistantInput.timestamp)) ts = assistantInput.timestamp;
   }
@@ -115,6 +114,30 @@ export class ChatSessionManager {
     this.summarizeTimeoutMs = summarizeTimeoutMs;
     this.now = now;
     this.sessions = new Map();
+    this.generations = new Map();
+    this.sessionLocks = new Map();
+  }
+
+  _nextGeneration(chatKey) {
+    const next = (this.generations.get(chatKey) || 0) + 1;
+    this.generations.set(chatKey, next);
+    while (this.generations.size > Math.max(this.maxSessions * 4, 200)) {
+      this.generations.delete(this.generations.keys().next().value);
+    }
+    return next;
+  }
+
+  async _withSessionLock(chatKey, action) {
+    const previous = this.sessionLocks.get(chatKey) || Promise.resolve();
+    const operation = previous.catch(() => {}).then(action);
+    this.sessionLocks.set(chatKey, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.sessionLocks.get(chatKey) === operation) {
+        this.sessionLocks.delete(chatKey);
+      }
+    }
   }
 
   getEffectiveSettings(budgetCtx = {}) {
@@ -169,14 +192,17 @@ export class ChatSessionManager {
   }
 
   _createFreshSession(chatId, threadId = 0, { modelKey = '', promptHash = '' } = {}) {
+    const chatKey = chatSessionKey(chatId, threadId);
     return {
-      chatKey: chatSessionKey(chatId, threadId),
+      chatKey,
       chatId,
       threadId: threadId || 0,
+      generation: this._nextGeneration(chatKey),
       messages: [],
       summary: '',
       summaryUpdatedAt: 0,
       lastSeenMessageId: 0,
+      botMessageIds: new Set(),
       visibleUserIds: new Set(),
       modelKey,
       promptHash,
@@ -255,12 +281,23 @@ export class ChatSessionManager {
     return [...this._buildSummaryMessages(session, model), ...adapted];
   }
 
-  markMessageSeen(chatId, threadId = 0, messageId) {
+  markBotMessage(chatId, threadId = 0, messageId) {
     if (!Number.isSafeInteger(messageId) || messageId <= 0) return;
     const session = this.sessions.get(chatSessionKey(chatId, threadId));
-    if (session && messageId > session.lastSeenMessageId) {
-      session.lastSeenMessageId = messageId;
+    if (!session) return;
+    session.botMessageIds ||= new Set();
+    session.botMessageIds.add(messageId);
+    while (session.botMessageIds.size > MAX_BOT_MESSAGE_IDS) {
+      session.botMessageIds.delete(session.botMessageIds.values().next().value);
     }
+  }
+
+  /**
+   * Records a published bot reply messageId so it is not re-fed as a user delta
+   * without advancing lastSeenMessageId past concurrent user messages.
+   */
+  markMessageSeen(chatId, threadId = 0, messageId) {
+    this.markBotMessage(chatId, threadId, messageId);
   }
 
   estimateSessionTokens(session, model) {
@@ -319,6 +356,8 @@ export class ChatSessionManager {
 
   async _compactSessionObject(session, settings, { model, force = false } = {}) {
     this._syncTurns(session);
+    const key = session.chatKey;
+    const generation = session.generation;
     const beforeTokens = this.estimateSessionTokens(session, model);
     const beforeTurns = session.turns;
     const thresholdTokens = Math.floor(settings.maxContextTokens * (settings.compactThresholdPct / 100));
@@ -338,7 +377,7 @@ export class ChatSessionManager {
 
     const keepTurns = settings.compactKeepTurns;
     const overMaxTokens = beforeTokens > settings.maxContextTokens;
-    if (beforeTurns <= keepTurns && !overMaxTokens) {
+    if (beforeTurns < 1 || (!force && beforeTurns <= keepTurns && !overMaxTokens)) {
       return {
         compacted: false,
         beforeTokens,
@@ -349,12 +388,27 @@ export class ChatSessionManager {
       };
     }
 
-    const effectiveKeep = beforeTurns > keepTurns
-      ? keepTurns
-      : Math.max(1, beforeTurns - 1);
+    let effectiveKeep;
+    if (beforeTurns > keepTurns) {
+      effectiveKeep = keepTurns;
+    } else if (beforeTurns > 1) {
+      effectiveKeep = Math.min(keepTurns, Math.max(1, beforeTurns - 1));
+    } else if (overMaxTokens || (force && settings.compactMode === 'llm' && typeof this.summarizeFn === 'function')) {
+      effectiveKeep = 0;
+    } else {
+      return {
+        compacted: false,
+        beforeTokens,
+        afterTokens: beforeTokens,
+        beforeTurns,
+        afterTurns: beforeTurns,
+        mode: settings.compactMode,
+      };
+    }
+
     const dropCount = Math.max(0, beforeTurns - effectiveKeep);
-    const oldMessages = session.messages.slice(0, dropCount * 2);
-    const keptMessages = session.messages.slice(dropCount * 2);
+    const cutCount = dropCount * 2;
+    const oldMessages = session.messages.slice(0, cutCount);
 
     let usedMode = settings.compactMode;
     let compacted = false;
@@ -367,11 +421,33 @@ export class ChatSessionManager {
           model,
           maxTokens: SUMMARY_MAX_TOKENS,
         });
+        if (this.sessions.get(key) !== session || session.generation !== generation) {
+          return {
+            compacted: false,
+            stale: true,
+            beforeTokens,
+            afterTokens: 0,
+            beforeTurns,
+            afterTurns: 0,
+            mode: usedMode,
+          };
+        }
         session.summary = nextSummary;
         session.summaryUpdatedAt = this.now();
-        session.messages = keptMessages;
+        session.messages = session.messages.slice(cutCount);
         compacted = true;
       } catch {
+        if (this.sessions.get(key) !== session || session.generation !== generation) {
+          return {
+            compacted: false,
+            stale: true,
+            beforeTokens,
+            afterTokens: 0,
+            beforeTurns,
+            afterTurns: 0,
+            mode: 'trim',
+          };
+        }
         usedMode = 'trim';
       }
     } else if (usedMode === 'llm') {
@@ -380,7 +456,7 @@ export class ChatSessionManager {
 
     if (usedMode === 'trim') {
       if (oldMessages.length > 0) {
-        session.messages = keptMessages;
+        session.messages = session.messages.slice(cutCount);
         compacted = true;
       }
       if (this._trimOldestTurnsToBudget(session, model, settings.maxContextTokens, 0)) {
@@ -422,68 +498,75 @@ export class ChatSessionManager {
     maxOut,
     buildUserPrompt,
   }) {
-    const budgetCtx = { contextLimit, maxOut };
-    const session = this.ensureSession({ chatId, threadId, model, systemPrompt, budgetCtx });
-    const settings = this.getEffectiveSettings(budgetCtx);
-    const c = this.config || {};
+    const key = chatSessionKey(chatId, threadId);
+    return this._withSessionLock(key, async () => {
+      const budgetCtx = { contextLimit, maxOut };
+      const session = this.ensureSession({ chatId, threadId, model, systemPrompt, budgetCtx });
+      const settings = this.getEffectiveSettings(budgetCtx);
+      const c = this.config || {};
+      const botIds = session.botMessageIds || new Set();
 
-    let deltaRows;
-    if (session.lastSeenMessageId === 0) {
-      deltaRows = context.get(chatId, {
-        limit: c.CONTEXT_MESSAGES ?? 20,
-        through: currentMessage.messageId,
-        threadId,
-      });
-    } else {
-      const recent = context.get(chatId, {
-        limit: c.CONTEXT_MAX_MESSAGES ?? 150,
-        through: currentMessage.messageId,
-        threadId,
-      });
-      deltaRows = recent.filter((m) => m.messageId > session.lastSeenMessageId && m.messageId <= currentMessage.messageId);
-    }
+      let deltaRows;
+      if (session.lastSeenMessageId === 0) {
+        deltaRows = context.get(chatId, {
+          limit: c.CONTEXT_MESSAGES ?? 20,
+          through: currentMessage.messageId,
+          threadId,
+        }).filter((m) => !botIds.has(m.messageId));
+      } else {
+        const recent = context.get(chatId, {
+          limit: c.CONTEXT_MAX_MESSAGES ?? 150,
+          through: currentMessage.messageId,
+          threadId,
+        });
+        deltaRows = recent.filter((m) =>
+          m.messageId > session.lastSeenMessageId
+          && m.messageId <= currentMessage.messageId
+          && !botIds.has(m.messageId));
+      }
 
-    const visibleUserIds = new Set(session.visibleUserIds);
-    for (const row of deltaRows) {
-      if (Number.isSafeInteger(row.userId)) visibleUserIds.add(row.userId);
-    }
-    if (Number.isSafeInteger(currentMessage.userId)) visibleUserIds.add(currentMessage.userId);
-    if (Number.isSafeInteger(currentMessage.replyToUserId)) visibleUserIds.add(currentMessage.replyToUserId);
-    for (const id of currentMessage.mentionedUserIds || []) {
-      if (Number.isSafeInteger(id)) visibleUserIds.add(id);
-    }
+      const visibleUserIds = new Set(session.visibleUserIds);
+      for (const row of deltaRows) {
+        if (Number.isSafeInteger(row.userId)) visibleUserIds.add(row.userId);
+      }
+      if (Number.isSafeInteger(currentMessage.userId)) visibleUserIds.add(currentMessage.userId);
+      if (Number.isSafeInteger(currentMessage.replyToUserId)) visibleUserIds.add(currentMessage.replyToUserId);
+      for (const id of currentMessage.mentionedUserIds || []) {
+        if (Number.isSafeInteger(id)) visibleUserIds.add(id);
+      }
 
-    const userPromptText = buildUserPrompt({ deltaRows, visibleUserIds });
+      const userPromptText = buildUserPrompt({ deltaRows, visibleUserIds });
 
-    if (settings.autoCompactEnabled) {
-      await this._compactSessionObject(session, settings, { model, force: false });
-    }
+      if (settings.autoCompactEnabled) {
+        await this._compactSessionObject(session, settings, { model, force: false });
+      }
 
-    // Hard safety guard even when autoCompactEnabled is false.
-    const effectiveLimit = (contextLimit || c.LLM_CONTEXT_WINDOW || 32768)
-      - (maxOut || c.LLM_MAX_OUTPUT_TOKENS || 1800)
-      - CONTEXT_OUTPUT_RESERVE_TOKENS;
-    const reservedForTurn = promptTokens + toolsTokens + estimateTokens(userPromptText) + 128;
-    const hardHistoryBudget = Math.max(0, effectiveLimit - reservedForTurn);
-    if (this.estimateSessionTokens(session, model) > hardHistoryBudget) {
-      this._trimOldestTurnsToBudget(session, model, hardHistoryBudget, 0);
-    }
+      // Hard safety guard even when autoCompactEnabled is false.
+      const effectiveLimit = (contextLimit || c.LLM_CONTEXT_WINDOW || 32768)
+        - (maxOut || c.LLM_MAX_OUTPUT_TOKENS || 1800)
+        - CONTEXT_OUTPUT_RESERVE_TOKENS;
+      const reservedForTurn = promptTokens + toolsTokens + estimateTokens(userPromptText) + 128;
+      const hardHistoryBudget = Math.max(0, effectiveLimit - reservedForTurn);
+      if (this.estimateSessionTokens(session, model) > hardHistoryBudget) {
+        this._trimOldestTurnsToBudget(session, model, hardHistoryBudget, 0);
+      }
 
-    const maxSeenMessageId = Math.max(
-      session.lastSeenMessageId,
-      currentMessage.messageId || 0,
-      ...deltaRows.map((m) => m.messageId || 0),
-    );
+      const maxSeenMessageId = Math.max(
+        session.lastSeenMessageId,
+        currentMessage.messageId || 0,
+        ...deltaRows.map((m) => m.messageId || 0),
+      );
 
-    return {
-      session,
-      deltaRows,
-      visibleUserIds,
-      userPromptText,
-      sessionMessages: this.buildHistoryMessages(session, model),
-      maxSeenMessageId,
-      settings,
-    };
+      return {
+        session,
+        deltaRows,
+        visibleUserIds,
+        userPromptText,
+        sessionMessages: this.buildHistoryMessages(session, model),
+        maxSeenMessageId,
+        settings,
+      };
+    });
   }
 
   /**
@@ -504,33 +587,39 @@ export class ChatSessionManager {
     const cleanAssistant = sanitizeAssistantMessage(assistantMessage, model, this.now());
     if (!cleanAssistant) return null;
 
-    const budgetCtx = { contextLimit, maxOut };
-    const session = this.ensureSession({ chatId, threadId, model, systemPrompt, budgetCtx });
-    const ts = this.now();
-    session.messages.push(
-      createUserMessage(userPromptText, ts),
-      cleanAssistant,
-    );
-    if (Number.isFinite(lastSeenMessageId)) {
-      session.lastSeenMessageId = Math.max(session.lastSeenMessageId, lastSeenMessageId);
-    }
-    if (visibleUserIds) {
-      for (const id of visibleUserIds) {
-        if (Number.isSafeInteger(id)) session.visibleUserIds.add(id);
+    const key = chatSessionKey(chatId, threadId);
+    return this._withSessionLock(key, async () => {
+      const budgetCtx = { contextLimit, maxOut };
+      const session = this.ensureSession({ chatId, threadId, model, systemPrompt, budgetCtx });
+      const startGen = session.generation;
+      const ts = this.now();
+      session.messages.push(
+        createUserMessage(userPromptText, ts),
+        cleanAssistant,
+      );
+      if (Number.isFinite(lastSeenMessageId)) {
+        session.lastSeenMessageId = Math.max(session.lastSeenMessageId, lastSeenMessageId);
       }
-      while (session.visibleUserIds.size > 5000) {
-        session.visibleUserIds.delete(session.visibleUserIds.values().next().value);
+      if (visibleUserIds) {
+        for (const id of visibleUserIds) {
+          if (Number.isSafeInteger(id)) session.visibleUserIds.add(id);
+        }
+        while (session.visibleUserIds.size > 5000) {
+          session.visibleUserIds.delete(session.visibleUserIds.values().next().value);
+        }
       }
-    }
-    session.lastActiveAt = ts;
-    this._syncTurns(session);
+      session.lastActiveAt = ts;
+      this._syncTurns(session);
 
-    const settings = this.getEffectiveSettings(budgetCtx);
-    if (settings.autoCompactEnabled) {
-      await this._compactSessionObject(session, settings, { model, force: false });
-    }
-    this._touchLru(session.chatKey, session);
-    return session;
+      const settings = this.getEffectiveSettings(budgetCtx);
+      if (settings.autoCompactEnabled) {
+        await this._compactSessionObject(session, settings, { model, force: false });
+      }
+      if (this.sessions.get(key) === session && session.generation === startGen) {
+        this._touchLru(session.chatKey, session);
+      }
+      return session;
+    });
   }
 
   getSessionSummary(chatId, threadId = 0) {
@@ -573,27 +662,34 @@ export class ChatSessionManager {
 
   async compactSession(chatId, threadId = 0, budgetCtx = {}) {
     const key = chatSessionKey(chatId, threadId);
-    const settings = this.getEffectiveSettings(budgetCtx);
-    const session = this.sessions.get(key);
-    if (!session || this._isExpired(session, settings)) {
-      return {
-        compacted: false,
-        beforeTokens: 0,
-        afterTokens: 0,
-        beforeTurns: 0,
-        afterTurns: 0,
-        mode: settings.compactMode,
-      };
-    }
-    const result = await this._compactSessionObject(session, settings, {
-      model: budgetCtx.model,
-      force: true,
+    return this._withSessionLock(key, async () => {
+      const settings = this.getEffectiveSettings(budgetCtx);
+      const session = this.sessions.get(key);
+      if (!session || this._isExpired(session, settings)) {
+        return {
+          compacted: false,
+          beforeTokens: 0,
+          afterTokens: 0,
+          beforeTurns: 0,
+          afterTurns: 0,
+          mode: settings.compactMode,
+        };
+      }
+      const startGen = session.generation;
+      const result = await this._compactSessionObject(session, settings, {
+        model: budgetCtx.model,
+        force: true,
+      });
+      if (this.sessions.get(key) === session && session.generation === startGen) {
+        this._touchLru(key, session);
+      }
+      return result;
     });
-    this._touchLru(key, session);
-    return result;
   }
 
   resetSession(chatId, threadId = 0) {
-    return this.sessions.delete(chatSessionKey(chatId, threadId));
+    const key = chatSessionKey(chatId, threadId);
+    this._nextGeneration(key);
+    return this.sessions.delete(key);
   }
 }

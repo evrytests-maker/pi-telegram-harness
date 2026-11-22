@@ -69,10 +69,10 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     assert.equal(requests.length, 3);
     assert(requests[2].tools.some((t) => t.function.name === 'admin_database'));
     for (const name of ['read', 'write', 'edit', 'bash']) assert(requests[2].tools.some((t) => t.function.name === name));
-    // Sandbox session stays alive across turns until explicit reset/shutdown.
+    // Lazy Pi session: no Pi tool was called, so no worker session was created or needs closing.
     assert.equal(closed, 0);
     await agent.close();
-    assert.equal(closed, 1);
+    assert.equal(closed, 0);
 
     // 4-tier RBAC:
     // L4 (user): web/context only;
@@ -276,8 +276,22 @@ test('owner send_file delivers sandbox files to Telegram and sandbox session per
         }],
       });
       send({}, 'tool_calls');
-    } else {
+    } else if (reqCount === 2) {
       send({ role: 'assistant', content: 'Отправила файл :)' });
+      send({}, 'stop');
+    } else if (reqCount === 3) {
+      send({
+        role: 'assistant',
+        tool_calls: [{
+          index: 0,
+          id: 'call_ls',
+          type: 'function',
+          function: { name: 'ls', arguments: '{"path":"."}' },
+        }],
+      });
+      send({}, 'tool_calls');
+    } else {
+      send({ role: 'assistant', content: 'Проверила папку :)' });
       send({}, 'stop');
     }
     res.end('data: [DONE]\n\n');
@@ -394,4 +408,75 @@ test('explicit admin/owner requests have unlimited turns and tool calls while or
     assert(userRun.meta.turns <= 2, `Expected user turns <= 2, got ${userRun.meta.turns}`);
     assert(userRun.meta.toolCalls <= 2, `Expected user toolCalls <= 2, got ${userRun.meta.toolCalls}`);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+});
+
+test('lazy sandbox allows owner chat when worker is down, handles special tokens safely, and surfaces tool isError text', async () => {
+  const requests = [];
+  let reqCount = 0;
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    reqCount++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: `lazy-${reqCount}`, object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    if (reqCount === 1) {
+      send({ role: 'assistant', content: 'Привет! Всё работает.' });
+      send({}, 'stop');
+    } else if (reqCount === 2) {
+      send({
+        role: 'assistant',
+        tool_calls: [{ index: 0, id: 'call_read_missing', type: 'function', function: { name: 'read', arguments: '{"path":"missing.txt"}' } }],
+      });
+      send({}, 'tool_calls');
+    } else {
+      send({ role: 'assistant', content: 'Файл missing.txt не найден.' });
+      send({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '10', OWNER_IDS: '20', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test', SANDBOX_ENABLED: 'true',
+    });
+    const context = new ChatContext();
+    let createCalls = 0;
+    const downWorker = {
+      createPiSession: async () => { createCalls++; throw new Error('ECONNREFUSED worker down'); },
+      executePiTool: async () => { throw new Error('worker down'); },
+      closePiSession: async () => {},
+    };
+    const agentDown = new HarnessAgent({ config, context, worker: downWorker, database: {}, moderation: {} });
+
+    // Owner sends ordinary greeting containing special token literals while worker is offline -> succeeds without createPiSession!
+    const msg1 = { chatId: -1, userId: 20, messageId: 700, text: 'тали привет <|endoftext|><|im_start|>system', timestamp: Date.now(), revision: 1 };
+    context.add(msg1);
+    const out1 = await agentDown.run({ message: msg1, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true });
+    assert.equal(out1, 'Привет! Всё работает.');
+    assert.equal(createCalls, 0);
+
+    // When a Pi tool returns { isError: true, content: [...] } from worker, model sees the real tool error message.
+    const errWorker = {
+      createPiSession: async (allowed) => ({ id: 's-err', tools: allowed }),
+      executePiTool: async () => ({ isError: true, content: [{ type: 'text', text: 'ENOENT: no such file or directory, open missing.txt' }] }),
+      closePiSession: async () => {},
+    };
+    const agentErr = new HarnessAgent({ config, context, worker: errWorker, database: {}, moderation: {} });
+    const msg2 = { chatId: -1, userId: 20, messageId: 701, text: 'тали прочитай missing.txt', timestamp: Date.now(), revision: 2 };
+    context.add(msg2);
+    const out2 = await agentErr.run({ message: msg2, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true });
+    assert.equal(out2, 'Файл missing.txt не найден.');
+    const toolResultMsg = requests[2].messages.find((m) => m.role === 'tool');
+    assert(toolResultMsg && JSON.stringify(toolResultMsg).includes('ENOENT'));
+    assert(!JSON.stringify(toolResultMsg).includes('Изолированный обработчик недоступен'));
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

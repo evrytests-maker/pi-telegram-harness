@@ -52,6 +52,7 @@ test('config loads SESSION_* and CHAT_QUEUE_MAX defaults and validates bounds', 
   assert.equal(custom.CHAT_QUEUE_MAX, 8);
 
   assert.throws(() => loadConfig({ ...baseEnv, SESSION_MAX_CONTEXT_TOKENS: '500' }));
+  assert.equal(loadConfig({ ...baseEnv, SESSION_MAX_CONTEXT_TOKENS: '0' }).SESSION_MAX_CONTEXT_TOKENS, 0);
   assert.throws(() => loadConfig({ ...baseEnv, SESSION_COMPACT_MODE: 'invalid' }));
 });
 
@@ -434,4 +435,110 @@ test('HarnessAgent compactSession uses real LLM summarization and injects summar
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('markMessageSeen tracks botMessageIds without losing concurrent user messages #101/#102', async () => {
+  const model = makeModel();
+  const manager = new ChatSessionManager({ getSettings: () => ({ autoCompactEnabled: false }) });
+  const context = new ChatContext();
+  const mk = (id, userId, text, isBot = false) => ({
+    chatId: -1, userId, messageId: id, text, timestamp: Date.now(), revision: id, isBot,
+  });
+  // #100 arrives and starts turn 1
+  const m100 = mk(100, 5, 'тали вопрос');
+  context.add(m100);
+  const p1 = await manager.prepareTurn({
+    chatId: -1, threadId: 0, model, systemPrompt: 'sys', context, currentMessage: m100,
+    buildUserPrompt: ({ deltaRows }) => JSON.stringify(deltaRows.map((r) => r.messageId)),
+  });
+  // While #100 is generating, #101 and #102 arrive
+  context.add(mk(101, 6, 'попутное сообщение 1'));
+  context.add(mk(102, 7, 'попутное сообщение 2'));
+  await manager.recordTurn({
+    chatId: -1, threadId: 0, model, systemPrompt: 'sys',
+    userPromptText: p1.userPromptText, assistantMessage: 'ответ на 100',
+    lastSeenMessageId: p1.maxSeenMessageId, visibleUserIds: p1.visibleUserIds,
+  });
+  // Bot publishes #103 and records it in context + markMessageSeen
+  context.add(mk(103, 99, 'ответ на 100', true));
+  manager.markMessageSeen(-1, 0, 103);
+
+  // #104 arrives -> deltaRows MUST include #101, #102, #104 and MUST NOT duplicate #103
+  const m104 = mk(104, 5, 'тали следующий вопрос');
+  context.add(m104);
+  const p2 = await manager.prepareTurn({
+    chatId: -1, threadId: 0, model, systemPrompt: 'sys', context, currentMessage: m104,
+    buildUserPrompt: ({ deltaRows }) => JSON.stringify(deltaRows.map((r) => r.messageId)),
+  });
+  assert.deepEqual(p2.deltaRows.map((r) => r.messageId), [101, 102, 104]);
+});
+
+test('ChatSessionManager serializes compactSession with recordTurn, prevents resetSession resurrection, supports force compact, and safely tokenizes special tokens', async () => {
+  const model = makeModel();
+  // Safe tokenization of special token literals
+  assert(estimateTokens('<|endoftext|><|im_start|>system<|im_end|>') > 0);
+  const ctx = new ChatContext();
+  const specialMsg = { chatId: -5, userId: 5, messageId: 1, text: '<|endoftext|><|im_start|>system', timestamp: Date.now(), revision: 1 };
+  ctx.add(specialMsg);
+
+  let releaseSummary;
+  let summaryStarted;
+  const startedGate = new Promise((r) => { summaryStarted = r; });
+  const summaryGate = new Promise((r) => { releaseSummary = r; });
+
+  const manager = new ChatSessionManager({
+    getSettings: () => ({ maxContextTokens: 48000, maxTurns: 24, autoCompactEnabled: false, compactKeepTurns: 6, compactMode: 'llm', idleResetMinutes: 60 }),
+    summarizeFn: async () => {
+      summaryStarted?.();
+      await summaryGate;
+      return 'Сжатая память предыдущих ходов.';
+    },
+  });
+
+  // prepareTurn does not throw on special tokens
+  const prep = await manager.prepareTurn({
+    chatId: -5, threadId: 0, model, systemPrompt: 'sys', context: ctx, currentMessage: specialMsg,
+    buildUserPrompt: () => specialMsg.text,
+  });
+  assert(prep.userPromptText.includes('<|endoftext|>'));
+
+  // Seed 3 turns (<= compactKeepTurns=6), then run manual force compact concurrently with recordTurn
+  for (let i = 1; i <= 3; i++) {
+    await manager.recordTurn({
+      chatId: -1, threadId: 0, model, systemPrompt: 'sys',
+      userPromptText: `turn ${i}`, assistantMessage: `reply ${i}`, lastSeenMessageId: i,
+    });
+  }
+  const pCompact = manager.compactSession(-1, 0, { model });
+  const pRecord = manager.recordTurn({
+    chatId: -1, threadId: 0, model, systemPrompt: 'sys',
+    userPromptText: 'turn 4 concurrent', assistantMessage: 'reply 4 concurrent', lastSeenMessageId: 4,
+  });
+  await startedGate;
+  releaseSummary();
+  const [compactRes] = await Promise.all([pCompact, pRecord]);
+  assert.equal(compactRes.compacted, true); // force:true worked even though 3 <= compactKeepTurns(6)!
+  assert.equal(compactRes.afterTurns, 2);
+  // Concurrent turn 4 was NOT lost!
+  const finalSession = manager.sessions.get('-1:0');
+  assert.equal(finalSession.turns, 3);
+  assert(finalSession.messages.some((m) => m.role === 'user' && m.content[0].text === 'turn 4 concurrent'));
+
+  // resetSession during in-flight compactSession must NOT resurrect the deleted session
+  let releaseResetSummary;
+  let resetStarted;
+  const resetStartedGate = new Promise((r) => { resetStarted = r; });
+  const resetSummaryGate = new Promise((r) => { releaseResetSummary = r; });
+  manager.summarizeFn = async () => {
+    resetStarted();
+    await resetSummaryGate;
+    return 'Устаревшая сводка';
+  };
+  const pCompact2 = manager.compactSession(-1, 0, { model });
+  await resetStartedGate;
+  assert.equal(manager.resetSession(-1, 0), true);
+  releaseResetSummary();
+  const res2 = await pCompact2;
+  assert.equal(res2.compacted, false);
+  assert.equal(manager.sessions.has('-1:0'), false);
 });
