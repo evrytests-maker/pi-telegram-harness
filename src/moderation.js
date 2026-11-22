@@ -191,11 +191,24 @@ export class Moderation {
     return { muted: true, duplicate: false, seconds: directive.seconds, notified };
   }
 
-  async emergencyMute(run, category) {
-    return this.withTargetLock(run, () => this.applyEmergencyMute(run, category));
+  async emergencyMute(run, category, options = {}) {
+    return this.withTargetLock(run, () => this.applyEmergencyMute(run, category, options));
   }
 
-  async applyEmergencyMute(run, category) {
+  async _deleteEmergencyMessages(chatId, messageIds) {
+    const deletedMessageIds = [];
+    if (typeof this.api?.deleteMessage !== 'function') return deletedMessageIds;
+    for (const id of messageIds) {
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      try {
+        await this.api.deleteMessage(chatId, id);
+        deletedMessageIds.push(id);
+      } catch { /* best-effort deletion; never suppress protective mute */ }
+    }
+    return deletedMessageIds;
+  }
+
+  async applyEmergencyMute(run, category, options = {}) {
     this.prune();
     const isMotherInsult = category === 'mother_insult';
     if (!this.config.EMERGENCY_MUTE_ENABLED || !['threat', 'personal_data', 'mother_insult'].includes(category)) {
@@ -214,16 +227,41 @@ export class Moderation {
     if (this.now() - run.message.timestamp > 120000) throw new Error('Сообщение уже слишком старое для срочного мута');
     if (run.message.timestamp > this.now() + 5000) throw new Error('Недостоверное время сообщения');
     const { chatId, userId } = run.message;
+    const shouldDelete = !isMotherInsult && (options?.deleteMessage === true || (options?.deleteMessage !== false && category === 'personal_data'));
     const key = isMotherInsult ? `${chatId}:${userId}:mother:${run.message.messageId}` : `${chatId}:${userId}`;
-    if (this.emergencies.has(key)) throw new Error('Защитный мут уже применялся; повтор решает администратор');
+    const existing = this.emergencies.get(key);
+    if (existing) {
+      // If a sibling emergency Tali already muted this author seconds ago, still
+      // immediately delete any newly leaked personal_data message from them.
+      if (category === 'personal_data' && shouldDelete && existing.messageIds && !existing.messageIds.has(run.message.messageId)) {
+        await this.assertTarget(chatId, userId);
+        if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до удаления');
+        const deletedMessageIds = await this._deleteEmergencyMessages(chatId, [run.message.messageId]);
+        const deleted = deletedMessageIds.length > 0;
+        existing.messageIds.add(run.message.messageId);
+        let notified = false;
+        try {
+          await this.ping(run, category, false);
+          notified = true;
+        } catch { /* ignore notification errors */ }
+        run.onEmergencyAction?.({
+          userId, messageId: run.message.messageId, action: 'emergency_delete',
+          category, muted: false, deleted, deletedMessageIds, notified,
+        });
+        return { muted: false, alreadyMuted: true, deleted, deletedMessageIds, seconds: 0, notified };
+      }
+      throw new Error('Защитный мут уже применялся; повтор решает администратор');
+    }
     const member = await this.assertTarget(chatId, userId);
     if (run.isCurrent && !run.isCurrent()) throw new Error('Сообщение изменено до применения мута');
     if (member.status !== 'member') throw new Error('Участник уже ограничен; не заменяю существующие ограничения');
     const seconds = isMotherInsult ? 900 : this.config.EMERGENCY_MUTE_SECONDS;
     const until = Math.floor(this.now() / 1000) + seconds;
     await this.api.restrictChatMember(chatId, userId, { can_send_messages: false }, { until_date: until, use_independent_chat_permissions: true });
+    const deletedMessageIds = shouldDelete ? await this._deleteEmergencyMessages(chatId, [run.message.messageId]) : [];
+    const deleted = deletedMessageIds.length > 0;
     this.database?.recordSanction?.(chatId, userId, 0, 'auto_mute', REASONS[category] || category, seconds, until * 1000, this.now());
-    this.emergencies.set(key, { until });
+    this.emergencies.set(key, { until, messageIds: new Set([run.message.messageId]) });
     while (this.emergencies.size > 2000) this.emergencies.delete(this.emergencies.keys().next().value);
     if (isMotherInsult) run.motherInsultMuted = true;
     // Alert failure must not be mistaken for failure to mute: return both outcomes.
@@ -231,11 +269,20 @@ export class Moderation {
     try {
       await this.ping(run, category, true);
       if (!isMotherInsult) {
-        await this.api.sendMessage(chatId, `Применён защитный мут на ${seconds} секунд. Окончательное решение — за администратором.`, this.options(run));
+        const notice = deleted
+          ? (category === 'personal_data'
+            ? `Сообщение с личными данными удалено, применён защитный мут на ${seconds} секунд. Окончательное решение — за администратором.`
+            : `Нарушающее сообщение удалено, применён защитный мут на ${seconds} секунд. Окончательное решение — за администратором.`)
+          : `Применён защитный мут на ${seconds} секунд. Окончательное решение — за администратором.`;
+        await this.api.sendMessage(chatId, notice, this.options(run));
       }
       notified = true;
     } catch { /* caller will also receive notification status */ }
-    return { muted: true, seconds, notified };
+    run.onEmergencyAction?.({
+      userId, messageId: run.message.messageId, action: 'emergency_mute',
+      category, muted: true, deleted, deletedMessageIds, seconds, notified,
+    });
+    return { muted: true, deleted, deletedMessageIds, seconds, notified };
   }
 
   async propose(run, { action, userId, category, seconds = null }) {

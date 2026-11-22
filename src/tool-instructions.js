@@ -9,7 +9,7 @@ const definitions = {
   web_search: ['query'],
   read_web: ['url'],
   ping_admin: ['category'],
-  emergency_mute: ['category'],
+  emergency_mute: ['category', 'deleteMessage'],
   request_moderation: ['action', 'userId', 'category', 'seconds'],
   staff_moderate: ['action', 'userId', 'seconds', 'untilIso', 'reason'],
   read: ['path', 'offset', 'limit'],

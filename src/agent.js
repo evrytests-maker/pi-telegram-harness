@@ -29,6 +29,15 @@ function sanitizeTelegramFilename(name, fallback = 'file') {
   return (base && base !== '.' && base !== '..' ? base : fallback).slice(0, 128);
 }
 
+export function pickEmergencyThinkingLevel(model, currentLevel = 'off') {
+  if (['off', 'minimal', 'low'].includes(currentLevel)) return currentLevel;
+  const supported = model ? getSupportedThinkingLevels(model) : ['off'];
+  if (supported.includes('low')) return 'low';
+  if (supported.includes('minimal')) return 'minimal';
+  if (supported.includes('off')) return 'off';
+  return supported[0] || currentLevel;
+}
+
 export function createModelRuntime(config) {
   const identity = { userAgent: { custom: 'pi-telegram-harness/1.0' }, attribution: { name: 'pi-telegram-harness', url: 'https://pi.dev' } };
   let models; let model;
@@ -196,8 +205,13 @@ export class HarnessAgent {
     const toolInstructions = loadToolInstructions(c);
     const tool = (...args) => defineTool(toolInstructions, ...args);
     const active = this._getActiveRuntime();
-    const { models, model, thinkingLevel, isPiManaged } = active;
-    const { contextLimit, maxOut } = this._budgetContext(active);
+    const { models, model, isPiManaged } = active;
+    const emergencyMode = Boolean(run.emergencyMode);
+    const thinkingLevel = emergencyMode
+      ? pickEmergencyThinkingLevel(model, active.thinkingLevel)
+      : active.thinkingLevel;
+    const { contextLimit, maxOut: baseMaxOut } = this._budgetContext(active);
+    const maxOut = emergencyMode ? Math.min(baseMaxOut, 1024) : baseMaxOut;
     run.isCurrent = () => this.context.isCurrent(run.message);
     // 3-tier access control:
     // Level 1 (user): casual chat + web_search/read_web/read_context only (no moderation or sandbox tools on explicit /ai).
@@ -213,32 +227,45 @@ export class HarnessAgent {
       tool('read_context', {
         limit: number(1, c.CONTEXT_MAX_MESSAGES), before: number(1, Number.MAX_SAFE_INTEGER),
       }, ['limit'], ({ limit, before }) => {
-        const rows = this.context.get(run.message.chatId, { limit, before, through: run.message.messageId, threadId: run.message.threadId });
+        const rows = this.context.get(run.message.chatId, {
+          limit,
+          before,
+          through: emergencyMode ? Infinity : run.message.messageId,
+          threadId: run.message.threadId,
+        });
         rows.forEach((m) => run.visibleUserIds.add(m.userId));
         return { untrusted: true, messages: modelContext(rows), note: 'Only previously observed, retained messages are available' };
       }),
-      tool('web_search', { query: string(300) }, ['query'],
-        ({ query }, signal) => searchDuckDuckGo(query, signal)),
-      tool('read_web', { url: string(2000) }, ['url'],
-        ({ url }, signal) => readWebsite(url, signal)),
     ];
+    if (!emergencyMode) {
+      tools.push(
+        tool('web_search', { query: string(300) }, ['query'],
+          ({ query }, signal) => searchDuckDuckGo(query, signal)),
+        tool('read_web', { url: string(2000) }, ['url'],
+          ({ url }, signal) => readWebsite(url, signal)),
+      );
+    }
     // Moderation tools are available during automatic detector runs or explicit staff requests,
     // never during explicit chat requests from ordinary Level 1 users.
     // Autonomous bans are disabled at the system level: request_moderation never exposes 'ban'.
-    if (!run.explicit || isAdmin) {
+    if (!run.explicit || isAdmin || emergencyMode) {
       tools.push(
         tool('ping_admin', { category }, ['category'],
           ({ category: reason }) => this.moderation.ping(run, reason)),
         tool('emergency_mute',
-          { category: { type: 'string', enum: ['threat', 'personal_data', 'mother_insult'] } }, ['category'],
-          ({ category: reason }) => this.moderation.emergencyMute(run, reason)),
+          {
+            category: { type: 'string', enum: ['threat', 'personal_data', 'mother_insult'] },
+            deleteMessage: { type: 'boolean' },
+          },
+          ['category'],
+          ({ category: reason, deleteMessage }) => this.moderation.emergencyMute(run, reason, { deleteMessage })),
         tool('request_moderation', {
           action: { type: 'string', enum: ['warn', 'mute', 'delete'] }, userId: number(1, Number.MAX_SAFE_INTEGER),
           category, seconds: number(30, 31536000),
         }, ['action', 'userId', 'category'], (args) => this.moderation.propose(run, args)),
       );
     }
-    if (run.explicit && isAdmin) {
+    if (!emergencyMode && run.explicit && isAdmin) {
       // Ban/unban actions unlock ONLY when a configured admin/owner explicitly orders a ban.
       const staffActions = banUnlocked
         ? ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns']
@@ -253,7 +280,7 @@ export class HarnessAgent {
         }, ['action', 'userId'], (args) => this.moderation.staffModerate({ ...run, isAdmin, isOwner }, args)),
       );
     }
-    if (run.explicit && isOwner) {
+    if (!emergencyMode && run.explicit && isOwner) {
       if (!this.database) throw new Error('Administrator database is not configured');
       tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
     }
@@ -261,7 +288,7 @@ export class HarnessAgent {
     // Sandbox workspace task tools (bash/files) are restricted strictly to explicit owner requests.
     // Sessions persist across turns in the same chat until idle timeout or explicit reset.
     const chatKey = `${run.message.chatId}:${run.message.threadId || 0}`;
-    const allowedPi = (run.explicit && isOwner) ? allowedPiTools(c) : [];
+    const allowedPi = (!emergencyMode && run.explicit && isOwner) ? allowedPiTools(c) : [];
     const cachedPiSessionId = allowedPi.length ? this.piSessions.get(chatKey) : undefined;
     const pi = await createPiTools({
       worker: this.worker,
@@ -319,9 +346,13 @@ export class HarnessAgent {
     }
 
     const nowMs = Date.now();
+    const chatTemperature = run.chatTemperature || run.decision?.chatTemperature || null;
+    const chatSummary = emergencyMode
+      ? (this.chatSessions?.getSessionSummary?.(run.message.chatId, run.message.threadId || 0) || '')
+      : '';
     const buildPayload = (rows) => JSON.stringify({
       trustedServerMetadata: {
-        invocation: run.explicit ? 'explicit_request' : 'situation_detector',
+        invocation: emergencyMode ? 'emergency_parallel' : (run.explicit ? 'explicit_request' : 'situation_detector'),
         requesterId: run.message.userId,
         requesterRole,
         requesterIsConfiguredAdmin: isAdmin,
@@ -334,6 +365,13 @@ export class HarnessAgent {
         currentTimeIso: new Date(nowMs).toISOString(),
         moscowTime: formatDateRu(nowMs),
         urgentEligible: Boolean(run.decision.urgent),
+        ...(chatTemperature ? { chatTemperature } : {}),
+        ...(emergencyMode ? {
+          fastResponseMode: true,
+          emergencyWorkerId: run.emergencyWorkerId || null,
+          ...(run.emergencySwarm ? { emergencySwarm: run.emergencySwarm } : {}),
+          ...(chatSummary ? { chatSummary } : {}),
+        } : {}),
         detector: run.decision,
         availableContext: rows.length,
       },
@@ -347,7 +385,7 @@ export class HarnessAgent {
     let userPromptText = '';
     let maxSeenMessageId = 0;
 
-    if (run.explicit) {
+    if (run.explicit && !emergencyMode) {
       const toolsTokens = estimateTokens(tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })));
       const prepared = await this.chatSessions.prepareTurn({
         chatId: run.message.chatId,
@@ -366,6 +404,25 @@ export class HarnessAgent {
       sessionMessages = prepared.sessionMessages;
       userPromptText = prepared.userPromptText;
       maxSeenMessageId = prepared.maxSeenMessageId;
+    } else if (emergencyMode) {
+      // Emergency parallel workers read the shared live ChatContext: both the
+      // neighborhood around the trigger message and the latest live messages.
+      const aroundRows = this.context.getAround(run.message.chatId, run.message.messageId, {
+        before: Math.max(c.TRIGGER_CONTEXT_BEFORE, 15),
+        after: Math.max(c.TRIGGER_CONTEXT_AFTER, 10),
+        threadId: run.message.threadId,
+      });
+      const latestRows = this.context.get(run.message.chatId, {
+        limit: 15,
+        threadId: run.message.threadId,
+      });
+      const mergedMap = new Map();
+      for (const row of [...aroundRows, ...latestRows]) mergedMap.set(row.messageId, row);
+      const contextRows = [...mergedMap.values()].sort((a, b) => a.messageId - b.messageId);
+      run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
+      if (Number.isSafeInteger(run.message.replyToUserId)) run.visibleUserIds.add(run.message.replyToUserId);
+      for (const id of run.message.mentionedUserIds || []) if (Number.isSafeInteger(id)) run.visibleUserIds.add(id);
+      userPromptText = buildPayload(contextRows);
     } else {
       const contextRows = this.context.getAround(run.message.chatId, run.message.messageId, {
         before: c.TRIGGER_CONTEXT_BEFORE, after: c.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
@@ -378,13 +435,20 @@ export class HarnessAgent {
 
     let agent;
     let retries = 0;
-    const unlimitedStaff = Boolean(run.explicit && isAdmin);
-    const runTimeoutMs = unlimitedStaff ? Math.max(c.LLM_TIMEOUT_MS, 600000) : c.LLM_TIMEOUT_MS;
+    const unlimitedStaff = Boolean(!emergencyMode && run.explicit && isAdmin);
+    const runTimeoutMs = emergencyMode
+      ? Math.min(c.LLM_TIMEOUT_MS, c.EMERGENCY_TIMEOUT_MS ?? 30000)
+      : (unlimitedStaff ? Math.max(c.LLM_TIMEOUT_MS, 600000) : c.LLM_TIMEOUT_MS);
+    const maxTurns = emergencyMode ? Math.min(c.LLM_MAX_TURNS, 3) : c.LLM_MAX_TURNS;
+    const maxToolCalls = emergencyMode ? Math.min(c.MAX_TOOL_CALLS, 4) : c.MAX_TOOL_CALLS;
     const emitProgress = typeof run.onProgress === 'function'
       ? (payload) => { try { run.onProgress(payload); } catch {} }
       : null;
     const timer = setTimeout(() => agent?.abort(), runTimeoutMs);
     try {
+      const sessionId = emergencyMode
+        ? `telegram:${run.message.chatId}:${run.message.threadId || 0}:emergency:${run.emergencyWorkerId || run.message.messageId}`
+        : `telegram:${run.message.chatId}:${run.message.threadId || 0}`;
       agent = new Agent({
         initialState: {
           systemPrompt: prompt.text,
@@ -393,7 +457,7 @@ export class HarnessAgent {
           tools,
           ...(sessionMessages.length ? { messages: sessionMessages } : {}),
         },
-        sessionId: `telegram:${run.message.chatId}:${run.message.threadId || 0}`,
+        sessionId,
         getApiKey: async () => (isPiManaged ? undefined : c.LLM_API_KEY),
         streamFn: (m, ctx, options) => {
           const size = encoder.encode(JSON.stringify(ctx)).length;
@@ -401,17 +465,26 @@ export class HarnessAgent {
             throw new Error('Context token budget exceeded; ask for less context');
           }
           const headers = (model.provider === 'opencode-go' || c.LLM_PROVIDER === 'opencode-go')
-            ? { 'x-opencode-session': `telegram:${run.message.chatId}:${run.message.threadId || 0}` }
+            ? { 'x-opencode-session': sessionId }
             : undefined;
           return streamWithRetry({
             model: m,
             outerSignal: options?.signal,
             maxRetries: c.LLM_MAX_RETRIES ?? 2,
-            retryDelayMs: c.LLM_RETRY_DELAY_MS ?? 1500,
-            firstChunkTimeoutMs: c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000,
-            stallTimeoutMs: c.LLM_STALL_TIMEOUT_MS ?? 45000,
+            retryDelayMs: emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1500, 500) : (c.LLM_RETRY_DELAY_MS ?? 1500),
+            firstChunkTimeoutMs: emergencyMode
+              ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000, 15000)
+              : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000),
+            stallTimeoutMs: emergencyMode
+              ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 45000, 12000)
+              : (c.LLM_STALL_TIMEOUT_MS ?? 45000),
             logger: this.logger,
-            logContext: { chatId: run.message.chatId, messageId: run.message.messageId, turn: turns + 1 },
+            logContext: {
+              chatId: run.message.chatId,
+              messageId: run.message.messageId,
+              turn: turns + 1,
+              ...(emergencyMode ? { emergencyWorkerId: run.emergencyWorkerId } : {}),
+            },
             onRetry: (info) => {
               retries += 1;
               emitProgress?.({ type: 'retry', ...info });
@@ -430,12 +503,12 @@ export class HarnessAgent {
           if (!this.context.isCurrent(run.message)) return { block: true, reason: 'Message edited or expired; a fresh evaluation is required', terminate: true };
           ++calls;
           if (unlimitedStaff) return undefined;
-          return calls > c.MAX_TOOL_CALLS ? { block: true, reason: 'Tool budget exhausted', terminate: true } : undefined;
+          return calls > maxToolCalls ? { block: true, reason: 'Tool budget exhausted', terminate: true } : undefined;
         },
         finishTurn: () => {
           ++turns;
           if (unlimitedStaff) return undefined;
-          return turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined;
+          return turns >= maxTurns ? { action: 'end' } : undefined;
         },
       });
       let streamText = '';
@@ -511,6 +584,7 @@ export class HarnessAgent {
         turns,
         toolCalls: calls,
         retries,
+        ...(emergencyMode ? { emergencyMode: true, emergencyWorkerId: run.emergencyWorkerId || null } : {}),
         hadThinking: hadThinking || blocks.some((b) => b.type === 'thinking'),
         explicitSilent: text === 'SILENT',
         filesSent: run.filesSent || 0,
@@ -523,7 +597,7 @@ export class HarnessAgent {
         err.stopReason = last.stopReason;
         throw err;
       }
-      if (run.explicit && reply) {
+      if (run.explicit && !emergencyMode && reply) {
         await this.chatSessions.recordTurn({
           chatId: run.message.chatId,
           threadId: run.message.threadId || 0,

@@ -533,6 +533,15 @@ export class ChatSessionManager {
     return session;
   }
 
+  getSessionSummary(chatId, threadId = 0) {
+    const key = chatSessionKey(chatId, threadId);
+    const session = this.sessions.get(key);
+    if (!session || !session.summary) return '';
+    const settings = this.getEffectiveSettings();
+    if (this._isExpired(session, settings)) return '';
+    return session.summary;
+  }
+
   getSessionStats(chatId, threadId = 0, budgetCtx = {}) {
     const key = chatSessionKey(chatId, threadId);
     const settings = this.getEffectiveSettings(budgetCtx);

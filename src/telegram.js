@@ -2,6 +2,7 @@ import { duration, parseUntilDate, formatDateRu, formatDurationRu, sendText, Bou
 import { WARN_LIMIT } from './moderation.js';
 import { TelegramLiveStream, redactSecrets } from './stream.js';
 import { ChatRunQueue } from './chat-queue.js';
+import { EmergencySwarm } from './emergency.js';
 
 // Telegram offsets and JS slice both use UTF-16 code units. Preserve the actual
 // message for context, but do not attribute a formatted quotation to its sender.
@@ -194,6 +195,11 @@ export class TelegramController {
     this.queue = new ChatRunQueue({
       maxPerChat: config.CHAT_QUEUE_MAX ?? 5,
       maxConcurrent: config.MAX_CONCURRENT_RUNS ?? 2,
+    });
+    const maxNormal = config.MAX_CONCURRENT_RUNS ?? 2;
+    this.emergencySwarm = new EmergencySwarm({
+      maxConcurrent: maxNormal <= 0 ? 0 : (config.EMERGENCY_MAX_CONCURRENT ?? 3),
+      maxPerChat: config.EMERGENCY_PER_CHAT_MAX ?? 3,
     });
     this.active = new Set(); this.running = 0; this.ocrPending = 0; this.linkPending = 0;
     this.activeReviews = new Map(); this.followUps = new Map();
@@ -500,7 +506,13 @@ export class TelegramController {
       run = { ...run, decision: { ...run.decision, deterministicAction: null } };
     }
     if (!run.explicit && !run.decision.shouldInvoke) return;
-    if (!run.explicit && !run.decision.urgent && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
+    const chatTemperature = run.chatTemperature
+      || run.decision?.chatTemperature
+      || this.detector?.getChatTemperature?.(run.message.chatId)
+      || null;
+    run.chatTemperature = chatTemperature;
+    const isCriticalTemp = chatTemperature?.level === 'critical' || (chatTemperature?.score ?? 0) >= 75;
+    if (!run.explicit && !run.decision.urgent && !isCriticalTemp && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
       this.reactTriggered(run.message);
       this.scheduleTriggerContext(run);
       return;
@@ -513,6 +525,66 @@ export class TelegramController {
       this.logger.info?.({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, cooldownMs: explicitCooldownMs }, 'Explicit request skipped by cooldown');
       return;
     }
+
+    // Parallel Emergency Tali Swarm: activate immediately without waiting behind
+    // a busy primary Tali when urgent threats/doxxing or hot crisis incidents occur.
+    const primaryBusy = this.queue.isActive(chatKey);
+    const fastTrack = this.emergencySwarm.shouldFastTrack(run, { primaryBusy, chatTemperature });
+    if (fastTrack) {
+      if (run.decision.shouldInvoke
+        && (run.replacesActive || this.activeReviews.has(messageKey) || this.emergencySwarm.isMessageActive(messageKey))) {
+        this.followUps.set(messageKey, { ...run, explicit: false, replacesActive: false });
+        return;
+      }
+      const categories = run.decision.urgentCategories?.length
+        ? run.decision.urgentCategories
+        : (run.decision.reasons || []);
+      const acq = this.emergencySwarm.acquire(chatKey, {
+        chatId: run.message.chatId,
+        threadId: run.message.threadId || 0,
+        messageId: run.message.messageId,
+        userId: run.message.userId,
+        categories,
+        reason: run.decision.urgent ? 'urgent' : (chatTemperature?.level || 'hot'),
+      });
+      if (acq.acquired) {
+        this.reactTriggered(run.message, '😘');
+        const emergencyRun = {
+          ...run,
+          explicit: false,
+          emergencyMode: true,
+          emergencyWorkerId: acq.workerId,
+          chatTemperature,
+          emergencySwarm: this.emergencySwarm.getChatState(chatKey, run.message.chatId, {
+            primaryBusy,
+            excludeWorkerId: acq.workerId,
+          }),
+          onEmergencyAction: (action) => this.emergencySwarm.recordAction(run.message.chatId, action),
+        };
+        this.logger.info?.({
+          chatId: run.message.chatId,
+          messageId: run.message.messageId,
+          userId: run.message.userId,
+          workerId: acq.workerId,
+          activeInChat: acq.activeInChat,
+          activeTotal: acq.activeTotal,
+          primaryBusy,
+          urgent: Boolean(run.decision.urgent),
+          categories,
+          chatTemp: chatTemperature?.score ?? null,
+          chatTempLevel: chatTemperature?.level ?? null,
+        }, 'Emergency parallel Tali activated');
+        await this._executeEmergencyRun(chatKey, emergencyRun);
+        return;
+      }
+      this.logger.warn?.({
+        chatId: run.message.chatId,
+        messageId: run.message.messageId,
+        reason: acq.reason,
+        activeEmergency: this.emergencySwarm.activeCount(),
+      }, 'Emergency swarm saturated; falling back to urgent queue');
+    }
+
     if (this.queue.isActive(chatKey) && run.decision.shouldInvoke
       && (run.replacesActive || this.activeReviews.has(messageKey))) {
       this.followUps.set(messageKey, { ...run, explicit: false, replacesActive: false });
@@ -521,7 +593,7 @@ export class TelegramController {
     const enq = this.queue.enqueue(chatKey, {
       userId: run.message.userId,
       messageId: run.message.messageId,
-      urgent: Boolean(run.decision.urgent),
+      urgent: Boolean(run.decision.urgent || fastTrack),
       explicit: Boolean(run.explicit),
       isFollowUp: false,
       payload: run,
@@ -553,6 +625,58 @@ export class TelegramController {
       await this.moderation.ping(run, 'review');
     } else if (run.explicit && !run.decision.urgent) {
       this.logger.warn({ chatId: run.message.chatId, messageId: run.message.messageId, userId: run.message.userId, reason: enq.reason }, 'Explicit request dropped: chat queue full or overloaded');
+    }
+  }
+
+  async _executeEmergencyRun(chatKey, run) {
+    const messageKey = `${run.message.chatId}:${run.message.messageId}`;
+    const startedAt = Date.now();
+    try {
+      if (this.stopping || !this.context.isCurrent(run.message)) return;
+      this.activeReviews.set(messageKey, run);
+      const output = await this.agent.run(run);
+      const meta = run.meta || null;
+      this.logger.info?.({
+        chatId: run.message.chatId,
+        messageId: run.message.messageId,
+        workerId: run.emergencyWorkerId,
+        ms: Date.now() - startedAt,
+        ...(meta ? {
+          model: `${meta.provider}/${meta.model}`,
+          thinkingLevel: meta.thinkingLevel,
+          stopReason: meta.stopReason,
+          turns: meta.turns,
+          toolCalls: meta.toolCalls,
+        } : {}),
+      }, 'Emergency parallel Tali finished');
+      // Emergency/automatic moderation only speaks through fixed templates,
+      // except for a brief clapback after a confirmed personal mother-insult mute.
+      const allowClapback = Boolean(run.motherInsultMuted) && !run.decision.urgent;
+      if (output && allowClapback && !run.decision.urgent && this.context.isCurrent(run.message)) {
+        await sendText(this.bot.api, run.message.chatId, output.slice(0, 300), {
+          threadId: run.message.threadId,
+          replyTo: run.message.messageId,
+        });
+      }
+    } catch (error) {
+      const errMsg = redactSecrets(error?.description || error?.message || String(error)).slice(0, 300);
+      this.logger.error({
+        chatId: run.message.chatId,
+        messageId: run.message.messageId,
+        workerId: run.emergencyWorkerId,
+        err: errMsg,
+        ...(error?.stopReason ? { stopReason: error.stopReason } : {}),
+      }, 'Emergency parallel Tali failed; alerting administrators');
+      const fallbackCategory = run.decision?.urgentCategories?.[0] || 'review';
+      await this.moderation.ping(run, fallbackCategory, Boolean(run.decision?.urgent)).catch(() => {});
+    } finally {
+      if (this.activeReviews.get(messageKey) === run) this.activeReviews.delete(messageKey);
+      this.emergencySwarm.release(run.emergencyWorkerId);
+      const followUp = this.followUps.get(messageKey);
+      if (followUp) this.followUps.delete(messageKey);
+      if (followUp && !this.stopping && this.context.isCurrent(followUp.message)) {
+        this.launch(() => this.invoke({ ...followUp, contextReady: true }));
+      }
     }
   }
 
@@ -853,7 +977,10 @@ export class TelegramController {
           : '';
         const pingSummary = this.healthMonitor?.formatSummary?.() || '';
         const pingPart = pingSummary ? ` Провайдеры: ${pingSummary}.` : '';
-        out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.${pingPart}`;
+        const temp = this.detector?.getChatTemperature?.(message.chatId) || null;
+        const tempPart = temp ? ` Температура чата: ${temp.score}/100 (${temp.level}).` : '';
+        const emgPart = ` Экстр. Тали: ${this.emergencySwarm.activeForChat(chatKey)}/${this.emergencySwarm.maxPerChat}.`;
+        out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${emgPart}${tempPart}${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.${pingPart}`;
       }
       return reply(out);
     }
@@ -881,6 +1008,7 @@ export class TelegramController {
     for (const pending of this.pendingContext.values()) clearTimeout(pending.timer);
     this.pendingContext.clear();
     this.queue.clear();
+    this.emergencySwarm.clear();
     this.running = this.queue.runningCount();
     await Promise.allSettled([...this.tasks]);
     if (typeof this.agent?.close === 'function') {

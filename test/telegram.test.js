@@ -343,11 +343,11 @@ test('User B sending a second message while waiting replaces queued slot in-plac
   assert(f.reactions.some((r) => r[1] === 203 && r[2][0].emoji === '😘'));
 });
 
-test('urgent moderation jumps ahead of queued casual chat', async () => {
+test('urgent moderation activates immediately in parallel while primary Tali is busy, and falls back to urgent queue when swarm is full', async () => {
   let finishA;
   const gateA = new Promise((resolve) => { finishA = resolve; });
   const f = fixture({
-    decision: (msg) => (msg.text.includes('убью') ? { shouldInvoke: true, urgent: true } : { shouldInvoke: false, urgent: false }),
+    decision: (msg) => (msg.text.includes('убью') ? { shouldInvoke: true, urgent: true, urgentCategories: ['threat'] } : { shouldInvoke: false, urgent: false }),
     agentImpl: async (run) => {
       if (run.message.messageId === 301) await gateA;
       return `OUT_${run.message.messageId}`;
@@ -359,14 +359,45 @@ test('urgent moderation jumps ahead of queued casual chat', async () => {
   await f.dispatch('тали расскажи про погоду', { message_id: 302, from: { id: 11 } });
   await f.dispatch('я тебя убью', { message_id: 303, from: { id: 12 } });
   await new Promise((r) => setImmediate(r));
-  assert.equal(f.controller.queue.queueDepth('-1:0'), 2);
+  // 303 ran IMMEDIATELY via parallel emergency Tali without waiting in queue behind 301; only 302 is queued.
+  assert.equal(f.controller.queue.queueDepth('-1:0'), 1);
+  assert.deepEqual(f.runs.map((r) => r.message.messageId), [301, 303]);
+  assert.equal(f.runs[1].emergencyMode, true);
+  assert.equal(f.runs[1].emergencySwarm.primaryBusy, true);
 
   finishA();
   await f.drain();
-  // Execution order: active A (301), then urgent C (303), then queued casual B (302).
+  // 302 runs once 301 finishes; urgent 303 never published free-form model text.
   assert.deepEqual(f.runs.map((r) => r.message.messageId), [301, 303, 302]);
-  assert.equal(f.runs[1].decision.urgent, true);
   assert.deepEqual(f.sent.map((s) => s[1]), ['OUT_301', 'OUT_302']);
+
+  // When emergency swarm slots are saturated (EMERGENCY_MAX_CONCURRENT=1), a second urgent
+  // incident falls back to ChatRunQueue and still jumps ahead of queued casual chat.
+  let finishP; let finishE1;
+  const gateP = new Promise((r) => { finishP = r; });
+  const gateE1 = new Promise((r) => { finishE1 = r; });
+  const sat = fixture({
+    settings: { EMERGENCY_MAX_CONCURRENT: 1, EMERGENCY_PER_CHAT_MAX: 1 },
+    decision: (msg) => (msg.text.includes('убью') ? { shouldInvoke: true, urgent: true, urgentCategories: ['threat'] } : { shouldInvoke: false, urgent: false }),
+    agentImpl: async (run) => {
+      if (run.message.messageId === 401) await gateP;
+      if (run.message.messageId === 403) await gateE1;
+      return `OUT_${run.message.messageId}`;
+    },
+  });
+  await sat.dispatch('тали долгий вопрос', { message_id: 401, from: { id: 10 } });
+  await new Promise((r) => setImmediate(r));
+  await sat.dispatch('тали второй вопрос', { message_id: 402, from: { id: 11 } });
+  await sat.dispatch('я тебя убью раз', { message_id: 403, from: { id: 12 } });
+  await new Promise((r) => setImmediate(r));
+  // 403 took the 1 emergency slot; 404 overflows into queue and jumps ahead of 402.
+  await sat.dispatch('я тебя убью два', { message_id: 404, from: { id: 13 } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sat.controller.queue.queueDepth('-1:0'), 2);
+  finishE1();
+  finishP();
+  await sat.drain();
+  assert.deepEqual(sat.runs.map((r) => r.message.messageId), [401, 403, 404, 402]);
 });
 
 test('/context is restricted to OWNER_IDS, renders context menu, and wires session hooks', async () => {

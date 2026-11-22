@@ -513,6 +513,65 @@ export class SituationDetector {
     return { active, escalated };
   }
 
+  /**
+   * Computes a bounded 0..100 live "chat temperature" indicator for rapid
+   * crisis triage and parallel emergency Tali coordination.
+   */
+  getChatTemperature(chatId, nowInput = null, { flamewarActive = null, chatScore = null } = {}) {
+    const now = nowInput ?? this._time();
+    if (nowInput === null) this._prune(now);
+    const tempWindowMs = Math.min(300000, this.options.retentionMs);
+    const velocityWindowMs = Math.min(60000, this.options.retentionMs);
+    const records = this._chatRecords(chatId).filter((r) => r.timestamp > now - tempWindowMs && r.timestamp <= now);
+
+    let messagesPerMin = 0;
+    let hostileMessages = 0;
+    let severeMessages = 0;
+    let urgentSignals = 0;
+    const authors = new Set();
+
+    for (const r of records) {
+      authors.add(r.userId);
+      if (r.timestamp > now - velocityWindowMs) messagesPerMin++;
+      const f = r.facts || {};
+      if (f.negative || f.directedAggression || f.severeAggression || f.motherInsult || f.bullyingIncitement || f.hateIncitement || f.violenceCall) {
+        hostileMessages++;
+      }
+      if (f.severeAggression || f.urgentThreat || f.urgentDoxxing || f.threatReview || f.disclosureReview || f.violenceCall) {
+        severeMessages++;
+      }
+      if (f.urgentThreat || f.urgentDoxxing) {
+        urgentSignals++;
+      }
+    }
+
+    const fwActive = flamewarActive !== null ? Boolean(flamewarActive) : this._analyzeFlamewar(chatId, null, now).active;
+    const scoreMultiplier = fwActive ? 2 : 1;
+    const effectiveChatScore = chatScore !== null ? chatScore : this._meters(chatId, -1, now, scoreMultiplier).chatScore;
+
+    const rawScore = Math.min(15, Math.round(messagesPerMin * 1.2))
+      + Math.min(30, hostileMessages * 6)
+      + Math.min(25, severeMessages * 10)
+      + (fwActive ? 20 : 0)
+      + Math.min(15, Math.round(effectiveChatScore * 10))
+      + Math.min(40, urgentSignals * 25);
+    const score = Math.max(0, Math.min(100, rawScore));
+    const level = score >= 75 ? 'critical' : score >= 50 ? 'hot' : score >= 25 ? 'warm' : 'calm';
+
+    return {
+      score,
+      level,
+      messagesPerMin,
+      recentMessages: records.length,
+      activeUsers: authors.size,
+      hostileMessages,
+      severeMessages,
+      urgentSignals,
+      flamewarActive: fwActive,
+      chatScore: Number(effectiveChatScore.toFixed(2)),
+    };
+  }
+
   observe(message) {
     validateMessage(message);
     const now = this._time();
@@ -548,7 +607,8 @@ export class SituationDetector {
       const { active: flamewarActive } = this._analyzeFlamewar(message.chatId, null, now);
       const scoreMultiplier = flamewarActive ? 2 : 1;
       const { userScore, chatScore } = this._meters(message.chatId, message.userId, now, scoreMultiplier);
-      return this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, duplicate: true, edited: false });
+      const chatTemperature = this.getChatTemperature(message.chatId, now, { flamewarActive, chatScore });
+      return this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature, duplicate: true, edited: false });
     }
     state.touchedAt = now;
     state.touchedOrder = ++this.order;
@@ -574,7 +634,8 @@ export class SituationDetector {
     const { active: flamewarActive, escalated: flamewar } = this._analyzeFlamewar(message.chatId, message.messageId, now);
     const scoreMultiplier = flamewarActive ? 2 : 1;
     const { userScore, chatScore, pendingScore, contributors } = this._meters(message.chatId, message.userId, now, scoreMultiplier);
-    const result = this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, edited: !!old, duplicate: false });
+    const chatTemperature = this.getChatTemperature(message.chatId, now, { flamewarActive, chatScore });
+    const result = this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature, edited: !!old, duplicate: false });
     if (!state.records.has(message.messageId)) return { ...result, ignored: 'capacity' };
     const deterministicAction = old ? null : this._deterministicAction(state, record, now);
 
@@ -651,7 +712,8 @@ export class SituationDetector {
     const { active: flamewarActive } = this._analyzeFlamewar(chatId, null, now);
     const scoreMultiplier = flamewarActive ? 2 : 1;
     const { userScore, chatScore } = this._meters(chatId, userId, now, scoreMultiplier);
-    const result = this._result(state, now, { chatId, userId, userScore, chatScore, flamewarActive, scoreMultiplier });
+    const chatTemperature = this.getChatTemperature(chatId, now, { flamewarActive, chatScore });
+    const result = this._result(state, now, { chatId, userId, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature });
     return {
       ...result,
       retainedEvidenceCount: state?.records.size ?? 0,

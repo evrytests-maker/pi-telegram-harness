@@ -30,9 +30,10 @@
   },
   "emergency_mute": {
     "label": "Short protective mute",
-    "description": "Temporarily restrict only the author of the current message after a clear urgent disclosure of another person's data, a direct threat of physical harm or hacking, or a confirmed personal insult against a chat member's mother. The independent detector must confirm the matching signal (urgent for threat/personal_data, or mother_insult_candidate for mother_insult). The server sets the duration (15 minutes for mother_insult) and attempts to notify administrators; check the returned notified status rather than assuming notification succeeded. Never select another member, extend the mute, ban, or replace the administrators' final decision.",
+    "description": "Temporarily restrict only the author of the current message after a clear urgent disclosure of another person's data, a direct threat of physical harm or hacking, or a confirmed personal insult against a chat member's mother. The independent detector must confirm the matching signal (urgent for threat/personal_data, or mother_insult_candidate for mother_insult). For personal_data, the server also deletes the offending message by default to immediately stop the leak. The server sets the duration (15 minutes for mother_insult) and attempts to notify administrators; check the returned notified/deleted status rather than assuming success. Never select another member, extend the mute, ban, or replace the administrators' final decision.",
     "parameters": {
-      "category": "Only threat, personal_data, or mother_insult, matching the current situation confirmed by the independent detector."
+      "category": "Only threat, personal_data, or mother_insult, matching the current situation confirmed by the independent detector.",
+      "deleteMessage": "Optional boolean: delete the offending message immediately. Defaults to true for personal_data leaks and false otherwise; set true for threat only when removing the message is necessary."
     }
   },
   "request_moderation": {
