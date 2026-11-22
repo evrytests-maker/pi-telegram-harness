@@ -19,7 +19,7 @@ CMD ["node", "src/main.js"]
 
 FROM node:26-bookworm-slim AS sandbox
 ENV NODE_ENV=production
-RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find \
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find curl ca-certificates \
   && ln -s /usr/bin/fdfind /usr/local/bin/fd \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

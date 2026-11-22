@@ -16,7 +16,18 @@ test('Docker build ships no env secrets and worker only receives its own setting
   assert(!compose.includes('privileged: true'));
   assert(compose.includes('internal: true'));
   assert(dockerfile.includes('ripgrep fd-find'));
+  assert(dockerfile.includes('curl ca-certificates'));
   assert(sandbox.includes('PI_WORKER_TOOLS'));
+  assert(sandbox.includes('HTTP_PROXY: http://egress-proxy:3128'));
+  assert(sandbox.includes('HTTPS_PROXY: http://egress-proxy:3128'));
+  assert(sandbox.includes('networks: [worker, sandbox-egress]'));
+  assert(!sandbox.includes('internet'));
   assert(!sandbox.includes('ADMIN_IDS'));
   assert(!sandbox.includes('DATABASE_PATH'));
+  assert(compose.includes('egress-proxy:'));
+  assert(compose.includes('sandbox-egress:\n    internal: true'));
+  const squid = readFileSync('docker/squid.conf', 'utf8');
+  assert(squid.includes('dns_nameservers 9.9.9.9 1.1.1.2'));
+  assert(squid.includes('http_access deny direct_ipv4'));
+  assert(squid.includes('http_access deny private_dst'));
 });

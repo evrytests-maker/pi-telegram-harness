@@ -26,6 +26,7 @@ async function fixture(allowed = PI_TOOL_NAMES) {
 test('official Pi tools share write → edit → read → grep/find/ls → bash workspace and clean it', async () => {
   const { root, session } = await fixture();
   process.env.PI_TEST_SECRET = 'must-not-inherit';
+  process.env.HTTPS_PROXY = 'http://egress-proxy:3128';
   try {
     await session.execute('write', { path: 'notes/result.txt', content: 'alpha\nbeta\n' });
     const edited = await session.execute('edit', { path: 'notes/result.txt', edits: [{ oldText: 'alpha', newText: 'gamma' }] });
@@ -35,8 +36,8 @@ test('official Pi tools share write → edit → read → grep/find/ls → bash 
     assert.match(text(await session.execute('grep', { pattern: 'gamma', path: 'notes/result.txt' })), /result\.txt.*gamma/);
     assert.match(text(await session.execute('find', { pattern: '*.txt', path: 'notes' })), /result\.txt/);
     assert.match(text(await session.execute('ls', { path: 'notes' })), /result\.txt/);
-    const bash = await session.execute('bash', { command: 'cat notes/result.txt && printf "\\nSECRET=%s" "${PI_TEST_SECRET:-unset}"', timeout: 2 });
-    assert.match(text(bash), /gamma\nbeta\n+SECRET=unset/);
+    const bash = await session.execute('bash', { command: 'cat notes/result.txt && printf "\\nSECRET=%s\\nPROXY=%s" "${PI_TEST_SECRET:-unset}" "${HTTPS_PROXY:-unset}"', timeout: 2 });
+    assert.match(text(bash), /gamma\nbeta\n+SECRET=unset\nPROXY=http:\/\/egress-proxy:3128/);
     assert.equal(bash.structuredContent.exit_code, 0);
     await assert.rejects(session.execute('bash', { command: 'sleep 2', timeout: 0.1 }), /timed out/i);
   } finally {
@@ -45,6 +46,7 @@ test('official Pi tools share write → edit → read → grep/find/ls → bash 
     assert.equal(existsSync(workspace), false);
     await rm(root, { recursive: true, force: true });
     delete process.env.PI_TEST_SECRET;
+    delete process.env.HTTPS_PROXY;
   }
 });
 

@@ -14,10 +14,21 @@ import { guardPiToolGroups } from './group-guard.js';
 // before accepting any tool request. Production accepts only [] or [expectedGid].
 guardPiToolGroups();
 
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
+
+function proxyEnvironment() {
+  const env = {};
+  for (const key of PROXY_ENV_KEYS) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function cleanEnvironment(root) {
   return {
     PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
     HOME: root, TMPDIR: root, PWD: root, SHELL: '/bin/bash',
+    ...proxyEnvironment(),
   };
 }
 

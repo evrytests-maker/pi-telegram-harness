@@ -6,12 +6,23 @@ const childPath = fileURLToPath(new URL('./pi-tool-child.js', import.meta.url));
 // Module loading needs read access too. Production images contain no credentials under /app.
 const applicationRoot = fileURLToPath(new URL('../../', import.meta.url));
 
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
+
+function proxyEnvironment() {
+  const env = {};
+  for (const key of PROXY_ENV_KEYS) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function childEnvironment(root, gid, sharedUidForTests) {
   return {
     PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
     HOME: root, TMPDIR: root, PWD: root, SHELL: '/bin/bash',
     PI_EXPECTED_GID: String(gid), PI_SHARED_UID_TEST: sharedUidForTests ? '1' : '0',
     PI_PRODUCTION: process.env.NODE_ENV === 'production' ? '1' : '0',
+    ...proxyEnvironment(),
   };
 }
 

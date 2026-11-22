@@ -4,8 +4,8 @@ services:
       context: .
       target: bot
     env_file: .env
-    # Cloudflare security-filtered upstreams; Docker still resolves sandbox locally.
-    dns: [1.1.1.2, 1.0.0.2]
+    # Quad9 + Cloudflare security-filtered upstreams; Docker still resolves sandbox locally.
+    dns: [9.9.9.9, 1.1.1.2]
     restart: unless-stopped
     init: true
     read_only: true
@@ -28,6 +28,35 @@ services:
       driver: json-file
       options: { max-size: 10m, max-file: "3" }
 
+  egress-proxy:
+    image: ubuntu/squid:latest
+    dns: [9.9.9.9, 1.1.1.2]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /run:size=4m,mode=1777,noexec,nosuid,nodev
+      - /tmp:size=8m,mode=1777,noexec,nosuid,nodev
+      - /var/log/squid:size=16m,mode=1777,noexec,nosuid,nodev
+      - /var/spool/squid:size=16m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - ./docker/squid.conf:/etc/squid/squid.conf:ro
+    networks: [internet, sandbox-egress]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 32
+    healthcheck:
+      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128'"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "2" }
+
   sandbox:
     build:
       context: .
@@ -43,6 +72,13 @@ services:
       PI_SESSION_MAX: ${PI_SESSION_MAX:-4}
       PI_SESSION_IDLE_MS: ${PI_SESSION_IDLE_MS:-1800000}
       PI_MAX_FILE_BYTES: ${PI_MAX_FILE_BYTES:-4194304}
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1,sandbox
+      no_proxy: localhost,127.0.0.1,sandbox
+      NODE_USE_ENV_PROXY: "1"
     restart: unless-stopped
     init: true
     read_only: true
@@ -52,7 +88,10 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
       - /workspace:size=64m,mode=1777,noexec,nosuid,nodev
-    networks: [worker]
+    networks: [worker, sandbox-egress]
+    depends_on:
+      egress-proxy:
+        condition: service_healthy
     mem_limit: 768m
     cpus: 1
     pids_limit: 48
@@ -68,6 +107,8 @@ services:
 networks:
   internet: {}
   worker:
+    internal: true
+  sandbox-egress:
     internal: true
 
 volumes:
