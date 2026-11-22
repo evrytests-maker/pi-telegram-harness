@@ -35,17 +35,23 @@ export class EmergencySwarm {
 
     const marks = Array.isArray(decision.marks) ? decision.marks : [];
     const hasMotherInsult = marks.some((m) => m.rule === 'mother_insult_candidate');
-    const tempScore = Number(chatTemperature?.score ?? decision.chatTemperature?.score ?? 0);
-    const tempLevel = chatTemperature?.level ?? decision.chatTemperature?.level ?? 'calm';
+    const temp = chatTemperature || decision.chatTemperature || null;
+    const chatTempScore = Number(temp?.score ?? 0);
+    const chatTempLevel = temp?.level ?? 'calm';
+    const personTempScore = Math.max(
+      Number(temp?.user?.score ?? 0),
+      Number(temp?.target?.score ?? 0),
+    );
+    const isPileOnCrisis = Number(temp?.target?.attackers ?? 0) >= 2 && Number(temp?.target?.score ?? 0) >= 75;
 
-    // Critical chat temperature triggers immediate parallel triage even if primary is idle.
-    if (tempLevel === 'critical' || tempScore >= 75) return true;
+    // Critical tension on the chat OR multi-attacker pile-on crisis on a person triggers immediate parallel triage.
+    if (chatTempLevel === 'critical' || chatTempScore >= 75 || isPileOnCrisis) return true;
 
     // When primary Tali is busy in this chat, spin up a parallel emergency Tali
-    // for mother insults, hot chats, active flamewars, or chat-wide escalations.
+    // for mother insults, hot chat tension, hot per-person tension, flamewars, or chat-wide escalations.
     if (primaryBusy) {
       if (hasMotherInsult) return true;
-      if (tempScore >= 50 || decision.flamewarActive || decision.activation === 'chat') return true;
+      if (chatTempScore >= 50 || personTempScore >= 50 || decision.flamewarActive || decision.activation === 'chat') return true;
     }
     return false;
   }

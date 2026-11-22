@@ -508,11 +508,15 @@ export class TelegramController {
     if (!run.explicit && !run.decision.shouldInvoke) return;
     const chatTemperature = run.chatTemperature
       || run.decision?.chatTemperature
-      || this.detector?.getChatTemperature?.(run.message.chatId)
+      || this.detector?.getChatTemperature?.(run.message.chatId, null, {
+        userId: run.message.userId,
+        targetUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
+      })
       || null;
     run.chatTemperature = chatTemperature;
-    const isCriticalTemp = chatTemperature?.level === 'critical' || (chatTemperature?.score ?? 0) >= 75;
-    if (!run.explicit && !run.decision.urgent && !isCriticalTemp && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
+    const isCriticalChat = chatTemperature?.level === 'critical' || (chatTemperature?.score ?? 0) >= 75;
+    const isPileOnCrisis = (chatTemperature?.target?.attackers ?? 0) >= 2 && (chatTemperature?.target?.score ?? 0) >= 75;
+    if (!run.explicit && !run.decision.urgent && !isCriticalChat && !isPileOnCrisis && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
       this.reactTriggered(run.message);
       this.scheduleTriggerContext(run);
       return;
@@ -573,6 +577,8 @@ export class TelegramController {
           categories,
           chatTemp: chatTemperature?.score ?? null,
           chatTempLevel: chatTemperature?.level ?? null,
+          userTemp: chatTemperature?.user?.score ?? null,
+          targetTemp: chatTemperature?.target?.score ?? null,
         }, 'Emergency parallel Tali activated');
         await this._executeEmergencyRun(chatKey, emergencyRun);
         return;
@@ -964,6 +970,12 @@ export class TelegramController {
         }
       }
       let out = this.formatUserStatus(message.chatId, targetId, fallback);
+      if (message.isAdmin && wantsOther) {
+        const personTemp = this.detector?.getUserTemperature?.(message.chatId, targetId) || null;
+        if (personTemp) {
+          out += `\nНапряжение на участнике: ${personTemp.score}/100 (${personTemp.level}; от него: ${personTemp.outgoingScore}, на него: ${personTemp.incomingScore}${personTemp.attackers ? `, атакующих: ${personTemp.attackers}` : ''}).`;
+        }
+      }
       if (message.isAdmin && !wantsOther) {
         const chatKey = `${message.chatId}:${message.threadId || 0}`;
         const tracked = typeof this.database?.countTrackedUsers === 'function' ? this.database.countTrackedUsers(message.chatId) : 0;
@@ -977,8 +989,8 @@ export class TelegramController {
           : '';
         const pingSummary = this.healthMonitor?.formatSummary?.() || '';
         const pingPart = pingSummary ? ` Провайдеры: ${pingSummary}.` : '';
-        const temp = this.detector?.getChatTemperature?.(message.chatId) || null;
-        const tempPart = temp ? ` Температура чата: ${temp.score}/100 (${temp.level}).` : '';
+        const temp = this.detector?.getChatTemperature?.(message.chatId, null, { userId: message.userId }) || null;
+        const tempPart = temp ? ` Напряжение чата: ${temp.score}/100 (${temp.level}, горячих участников: ${temp.hotUsers?.length || 0}).` : '';
         const emgPart = ` Экстр. Тали: ${this.emergencySwarm.activeForChat(chatKey)}/${this.emergencySwarm.maxPerChat}.`;
         out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${emgPart}${tempPart}${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.${pingPart}`;
       }

@@ -35,9 +35,24 @@ test('SituationDetector.getChatTemperature rises from calm to critical on hostil
   assert(dox.chatTemperature.score >= 75);
   assert(dox.chatTemperature.urgentSignals >= 1);
 
-  // snapshot() also exposes live chatTemperature
+  // Per-person tension captures BOTH outgoing tension from attacker (13) AND incoming pressure on victim (10)
+  assert.equal(dox.chatTemperature.user.userId, 13);
+  assert(dox.chatTemperature.user.outgoingScore >= 50);
+  assert.equal(dox.chatTemperature.target.userId, 10);
+  assert(dox.chatTemperature.target.incomingScore >= 50);
+  assert(dox.chatTemperature.hotUsers.some((u) => u.userId === 13));
+  assert(dox.chatTemperature.hotUsers.some((u) => u.userId === 10));
+
+  // Multiple attackers piling on victim 10 increases victim's incoming tension & attackers count
+  send('ты мразь и уебок', 14, 5, 10);
+  const victimTemp = detector.getUserTemperature(-1, 10);
+  assert(victimTemp.attackers >= 2);
+  assert.equal(victimTemp.level, 'critical');
+
+  // snapshot() also exposes live chatTemperature with user tension
   const snap = detector.snapshot(-1, 13);
   assert.equal(snap.chatTemperature.level, 'critical');
+  assert.equal(snap.chatTemperature.user.userId, 13);
 });
 
 test('EmergencySwarm coordinates multiple parallel workers per chat, enforces caps, and shares recent actions', () => {
@@ -48,6 +63,9 @@ test('EmergencySwarm coordinates multiple parallel workers per chat, enforces ca
   assert.equal(swarm.shouldFastTrack({ explicit: true, decision: { shouldInvoke: true, urgent: false } }, { primaryBusy: true }), false);
   assert.equal(swarm.shouldFastTrack({ explicit: false, decision: { shouldInvoke: true, urgent: false, flamewarActive: true } }, { primaryBusy: true }), true);
   assert.equal(swarm.shouldFastTrack({ explicit: false, decision: { shouldInvoke: true, urgent: false } }, { primaryBusy: false, chatTemperature: { score: 80, level: 'critical' } }), true);
+  // Multi-attacker pile-on on a specific target also fast-tracks even if chat overall is warm!
+  assert.equal(swarm.shouldFastTrack({ explicit: false, decision: { shouldInvoke: true, urgent: false } }, { primaryBusy: false, chatTemperature: { score: 35, level: 'warm', target: { score: 80, level: 'critical', attackers: 2 } } }), true);
+  assert.equal(swarm.shouldFastTrack({ explicit: false, decision: { shouldInvoke: true, urgent: false } }, { primaryBusy: true, chatTemperature: { score: 30, level: 'warm', user: { score: 55, level: 'hot' } } }), true);
 
   const w1 = swarm.acquire('-1:0', { chatId: -1, messageId: 10, userId: 100, categories: ['personal_data'] });
   assert.equal(w1.acquired, true);
