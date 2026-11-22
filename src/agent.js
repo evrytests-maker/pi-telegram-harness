@@ -116,6 +116,18 @@ export class HarnessAgent {
       : { ...this.runtime, thinkingLevel: this.config.LLM_THINKING_LEVEL || 'off', isPiManaged: false };
   }
 
+  _getEmergencyRuntime() {
+    if (this.modelManager && typeof this.modelManager.getEmergencyActive === 'function') {
+      return this.modelManager.getEmergencyActive();
+    }
+    const active = this._getActiveRuntime();
+    return {
+      ...active,
+      thinkingLevel: pickEmergencyThinkingLevel(active.model, active.thinkingLevel),
+      isEmergencyModel: false,
+    };
+  }
+
   _budgetContext(active = this._getActiveRuntime()) {
     const c = this.config;
     const { model, isPiManaged } = active;
@@ -204,11 +216,11 @@ export class HarnessAgent {
     const prompt = buildPrompt(c);
     const toolInstructions = loadToolInstructions(c);
     const tool = (...args) => defineTool(toolInstructions, ...args);
-    const active = this._getActiveRuntime();
-    const { models, model, isPiManaged } = active;
     const emergencyMode = Boolean(run.emergencyMode);
+    const active = emergencyMode ? this._getEmergencyRuntime() : this._getActiveRuntime();
+    const { models, model, isPiManaged } = active;
     const thinkingLevel = emergencyMode
-      ? pickEmergencyThinkingLevel(model, active.thinkingLevel)
+      ? (active.isEmergencyModel ? active.thinkingLevel : pickEmergencyThinkingLevel(model, active.thinkingLevel))
       : active.thinkingLevel;
     const { contextLimit, maxOut: baseMaxOut } = this._budgetContext(active);
     const maxOut = emergencyMode ? Math.min(baseMaxOut, 1024) : baseMaxOut;

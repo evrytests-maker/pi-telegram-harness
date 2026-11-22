@@ -344,6 +344,51 @@ export class PiModelManager {
     };
   }
 
+  /**
+   * Resolves the dedicated fast model for parallel emergency Tali triage
+   * (defaults to kimi-ai/k3.1-pro-highspeed with `low` reasoning effort).
+   * Falls back to the active model if the preferred model is unavailable.
+   */
+  getEmergencyActive() {
+    const prefProvider = String(this.config.EMERGENCY_LLM_PROVIDER || '').trim();
+    const prefModel = String(this.config.EMERGENCY_LLM_MODEL || '').trim();
+    const prefThinking = this.config.EMERGENCY_LLM_THINKING_LEVEL || 'low';
+    if (prefModel) {
+      const raw = this.readModelsJson();
+      const hasAuth = (pid) => Boolean(raw.providers?.[pid]?.apiKey || this.runtime.hasConfiguredAuth(pid));
+      if (prefProvider) {
+        const exact = this.runtime.getModel(prefProvider, prefModel);
+        if (exact && hasAuth(prefProvider)) {
+          return {
+            models: this.runtime,
+            model: exact,
+            thinkingLevel: clampThinkingLevel(exact, prefThinking),
+            isPiManaged: true,
+            isEmergencyModel: true,
+          };
+        }
+      }
+      for (const pid of Object.keys(raw.providers || {})) {
+        const matched = this.runtime.getModel(pid, prefModel);
+        if (matched && hasAuth(pid)) {
+          return {
+            models: this.runtime,
+            model: matched,
+            thinkingLevel: clampThinkingLevel(matched, prefThinking),
+            isPiManaged: true,
+            isEmergencyModel: true,
+          };
+        }
+      }
+    }
+    const active = this.getActive();
+    return {
+      ...active,
+      thinkingLevel: clampThinkingLevel(active.model, prefThinking),
+      isEmergencyModel: false,
+    };
+  }
+
   async listProviders() {
     const raw = this.readModelsJson();
     const customIds = new Set(Object.keys(raw.providers || {}));

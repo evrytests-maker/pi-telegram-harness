@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { EmergencySwarm } from '../src/emergency.js';
 import { SituationDetector } from '../src/triggers/index.js';
 import { Moderation } from '../src/moderation.js';
 import { TelegramController } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
 import { HarnessAgent, pickEmergencyThinkingLevel } from '../src/agent.js';
+import { PiModelManager } from '../src/model-manager.js';
 import { loadConfig } from '../src/config.js';
 
 test('SituationDetector.getChatTemperature rises from calm to critical on hostility, flamewar, and urgent doxxing/threats', () => {
@@ -358,5 +362,54 @@ test('HarnessAgent emergencyMode uses fast thinking level, lean tools, live shar
   } finally {
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
+  }
+});
+
+test('PiModelManager.getEmergencyActive selects kimi-ai/k3.1-pro-highspeed (low) even when primary model is another provider on high', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-emg-model-'));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
+      ADMIN_IDS: '10', OWNER_IDS: '10', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: 'https://api.example.test/v1', LLM_MODEL: 'fallback-model',
+      PI_AGENT_DIR: dir, SANDBOX_ENABLED: 'false',
+    });
+    const mgr = await PiModelManager.create(config);
+    await mgr.upsertProvider('sekret', {
+      baseUrl: 'https://api.sekret.test',
+      api: 'anthropic-messages',
+      apiKey: 'sk-sekret-test',
+    });
+    await mgr.upsertModel('sekret', 'glm-5.3-flash', { name: 'glm-5.3-flash', reasoning: true });
+    await mgr.upsertProvider('kimi-ai', {
+      baseUrl: 'https://api.kimi.test/v1',
+      api: 'openai-completions',
+      apiKey: 'sk-kimi-test',
+    });
+    await mgr.upsertModel('kimi-ai', 'k3.1-pro-highspeed', { name: 'Kimi K3.1 Pro Highspeed', reasoning: true });
+    await mgr.selectModel('sekret', 'glm-5.3-flash');
+    await mgr.setThinkingLevel('high');
+
+    const primary = mgr.getActive();
+    assert.equal(primary.model.provider, 'sekret');
+    assert.equal(primary.model.id, 'glm-5.3-flash');
+    assert.equal(primary.thinkingLevel, 'high');
+
+    const emg = mgr.getEmergencyActive();
+    assert.equal(emg.isEmergencyModel, true);
+    assert.equal(emg.model.provider, 'kimi-ai');
+    assert.equal(emg.model.id, 'k3.1-pro-highspeed');
+    assert.equal(emg.thinkingLevel, 'low');
+
+    // Removing kimi-ai falls back cleanly to active model with low thinking level
+    await mgr.deleteProvider('kimi-ai');
+    const fallback = mgr.getEmergencyActive();
+    assert.equal(fallback.isEmergencyModel, false);
+    assert.equal(fallback.model.provider, 'sekret');
+    assert.equal(fallback.model.id, 'glm-5.3-flash');
+    assert.equal(fallback.thinkingLevel, 'low');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

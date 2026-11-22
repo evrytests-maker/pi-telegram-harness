@@ -991,7 +991,9 @@ export class TelegramController {
         const pingPart = pingSummary ? ` Провайдеры: ${pingSummary}.` : '';
         const temp = this.detector?.getChatTemperature?.(message.chatId, null, { userId: message.userId }) || null;
         const tempPart = temp ? ` Напряжение чата: ${temp.score}/100 (${temp.level}, горячих участников: ${temp.hotUsers?.length || 0}).` : '';
-        const emgPart = ` Экстр. Тали: ${this.emergencySwarm.activeForChat(chatKey)}/${this.emergencySwarm.maxPerChat}.`;
+        const emgInfo = this.modelManager?.getEmergencyActive?.();
+        const emgModelTag = emgInfo ? ` (${emgInfo.model.provider}/${emgInfo.model.id}, ${emgInfo.thinkingLevel})` : '';
+        const emgPart = ` Экстр. Тали: ${this.emergencySwarm.activeForChat(chatKey)}/${this.emergencySwarm.maxPerChat}${emgModelTag}.`;
         out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${emgPart}${tempPart}${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.${pingPart}`;
       }
       return reply(out);
