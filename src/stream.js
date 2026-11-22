@@ -311,10 +311,11 @@ export class TelegramLiveStream {
     if (!event || this.stopped || !this.isCurrent()) return;
 
     if (event.type === 'retry') {
-      if (this.latestText) return;
       this._clearThinkingTimer();
       const attempt = Number(event.attempt) || 2;
       const total = Number(event.totalAttempts) || attempt;
+      // Reset partial draft text from the failed attempt so the retry streams cleanly.
+      this.latestText = '';
       this.retryNotice = `модель подвисла, пробую снова (${attempt}/${total})`;
       this.thinkingActive = true;
       this._scheduleFlush(false);

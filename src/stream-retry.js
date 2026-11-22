@@ -1,16 +1,17 @@
 import { createAssistantMessageEventStream, isRetryableAssistantError } from '@earendil-works/pi-ai';
 import { redactSecrets } from './stream.js';
 
-const EXTRA_RETRYABLE_PATTERN = /\b(429|500|502|503|504|520|522|524|overloaded|rate.?limit|temporar|timeout|timed.?out|stall|econnreset|econnrefused|epipe|etimedout|socket|network|fetch failed|premature close|unexpected end|stream closed|connection closed|connection interrupted|other side closed|terminated|bad gateway|service unavailable)\b/i;
-const NON_RETRYABLE_STATUS = /\b(400|401|403|404|422)\b/;
+const NON_RETRYABLE_PATTERN = /(?:^|[^0-9])(400|401|403|404|422)(?:$|[^0-9])|invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|context token budget exceeded|credit balance|insufficient_quota|billing|invalid api key/i;
+const RETRYABLE_PATTERN = /(?:^|[^0-9])(408|429|500|502|503|504|520|522|524|529)(?:$|[^0-9])|overloaded|rate[_ -]?limit|too many requests|api_error|server_error|internal[_ -]?error|internal server error|temporar|timeout|timed[_ -]?out|headers_timeout|body_timeout|stall|econnreset|econnrefused|epipe|etimedout|enotfound|ehostunreach|socket|network|fetch failed|undici|err_stream|premature close|unexpected end|\beof\b|stream closed|stream aborted|connection closed|connection interrupted|connection reset|other side closed|terminated|bad[_ -]?gateway|service[_ -]?unavailable|gateway[_ -]?timeout|upstream|downstream|try again|capacity|busy|empty response/i;
 
 export function isRetryableStreamError(message) {
   if (!message) return false;
   if (isRetryableAssistantError(message)) return true;
-  const err = String(message.errorMessage || '');
-  if (!err) return false;
-  if (NON_RETRYABLE_STATUS.test(err) && !/\b(429|5\d\d)\b/.test(err)) return false;
-  return EXTRA_RETRYABLE_PATTERN.test(err);
+  const err = String(message.errorMessage || '').trim();
+  if (!err) return message.stopReason === 'error' || message.stopReason === 'aborted';
+  const hasTransientStatus = /(?:^|[^0-9])(408|429|5\d\d)(?:$|[^0-9])/.test(err);
+  if (NON_RETRYABLE_PATTERN.test(err) && !hasTransientStatus) return false;
+  return RETRYABLE_PATTERN.test(err);
 }
 
 function sleepAbortable(ms, signal) {
@@ -30,6 +31,61 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+function raceWithTimeout(promise, ms, signal, onTimeout) {
+  if ((!ms || ms <= 0) && !signal) return promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(signal.reason || new Error('Request aborted'));
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (ms && ms > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = onTimeout?.() || new Error(`Stream stalled after ${ms}ms`);
+        reject(err);
+      }, ms);
+      timer.unref?.();
+    }
+
+    Promise.resolve(promise).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 function makeErrorMessage(model, stopReason, errorMessage) {
   return {
     role: 'assistant',
@@ -45,18 +101,20 @@ function makeErrorMessage(model, stopReason, errorMessage) {
 }
 
 /**
- * Wraps a Pi `streamSimple` call with per-attempt stall detection and automatic
- * retries on transient provider errors / hangs before substantive output is emitted.
+ * Wraps a Pi `streamSimple` call with active per-chunk stall breaking and
+ * automatic retries on transient provider errors, disconnects, or hangs anywhere
+ * before `done` (including mid-stream text/toolcall drops, since no tool executes
+ * and no final message is committed until `done`).
  * Guarantees at most one `start` event is forwarded to `pi-agent-core`.
  */
 export function streamWithRetry({
   streamFactory,
   model,
   outerSignal,
-  maxRetries = 2,
-  retryDelayMs = 1500,
-  firstChunkTimeoutMs = 90000,
-  stallTimeoutMs = 45000,
+  maxRetries = 3,
+  retryDelayMs = 1000,
+  firstChunkTimeoutMs = 45000,
+  stallTimeoutMs = 30000,
   onRetry = null,
   logger = null,
   logContext = {},
@@ -67,7 +125,6 @@ export function streamWithRetry({
   const effectiveStallMs = Number.isFinite(stallTimeoutMs) && stallTimeoutMs > 0 ? stallTimeoutMs : 0;
 
   (async () => {
-    let forwardedSubstantive = false;
     let emittedStart = false;
 
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
@@ -81,27 +138,7 @@ export function streamWithRetry({
       const attemptController = new AbortController();
       let stalled = false;
       let stalledPhase = 'first_chunk';
-      let stalledAfterMs = effectiveFirstMs;
-      let stallTimer = null;
-
-      const clearStall = () => {
-        if (stallTimer) {
-          clearTimeout(stallTimer);
-          stallTimer = null;
-        }
-      };
-
-      const armStall = (ms, phase) => {
-        clearStall();
-        if (!ms) return;
-        stallTimer = setTimeout(() => {
-          stalled = true;
-          stalledPhase = phase;
-          stalledAfterMs = ms;
-          attemptController.abort(new Error(`Stream stalled (${phase}) after ${ms}ms`));
-        }, ms);
-        stallTimer.unref?.();
-      };
+      let stalledAfterMs = effectiveFirstMs || effectiveStallMs;
 
       const onOuterAbort = () => attemptController.abort(new Error('Request aborted'));
       outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
@@ -109,13 +146,44 @@ export function streamWithRetry({
       let terminalEvent = null;
       let thrownError = null;
       let receivedEvents = 0;
+      let iter = null;
 
       try {
-        armStall(effectiveFirstMs || effectiveStallMs, 'first_chunk');
-        const inner = await streamFactory(attemptController.signal);
-        for await (const event of inner) {
+        const firstMs = effectiveFirstMs || effectiveStallMs;
+        const inner = await raceWithTimeout(
+          Promise.resolve().then(() => streamFactory(attemptController.signal)),
+          firstMs,
+          outerSignal,
+          () => {
+            stalled = true;
+            stalledPhase = 'first_chunk';
+            stalledAfterMs = firstMs;
+            const err = new Error(`Stream stalled (first_chunk) after ${firstMs}ms`);
+            attemptController.abort(err);
+            return err;
+          },
+        );
+        iter = inner[Symbol.asyncIterator]();
+
+        while (true) {
+          const waitMs = receivedEvents === 0 ? firstMs : (effectiveStallMs || effectiveFirstMs);
+          const phase = receivedEvents === 0 ? 'first_chunk' : 'mid_stream';
+          const step = await raceWithTimeout(
+            iter.next(),
+            waitMs,
+            outerSignal,
+            () => {
+              stalled = true;
+              stalledPhase = phase;
+              stalledAfterMs = waitMs;
+              const err = new Error(`Stream stalled (${phase}) after ${waitMs}ms`);
+              attemptController.abort(err);
+              return err;
+            },
+          );
+          if (step.done) break;
+          const event = step.value;
           receivedEvents += 1;
-          armStall(effectiveStallMs || effectiveFirstMs, 'mid_stream');
 
           if (event.type === 'error') {
             terminalEvent = event;
@@ -133,21 +201,16 @@ export function streamWithRetry({
             continue;
           }
 
-          if (
-            event.type === 'text_delta'
-            || event.type === 'toolcall_start'
-            || event.type === 'toolcall_delta'
-            || event.type === 'toolcall_end'
-          ) {
-            forwardedSubstantive = true;
-          }
           outer.push(event);
         }
       } catch (err) {
         thrownError = err;
       } finally {
-        clearStall();
         outerSignal?.removeEventListener('abort', onOuterAbort);
+        if (stalled || thrownError) {
+          // Non-blocking cleanup so a stuck upstream iterator cannot block retry.
+          Promise.resolve().then(() => iter?.return?.()).catch(() => {});
+        }
       }
 
       // Clean completion!
@@ -173,11 +236,21 @@ export function streamWithRetry({
         ? { ...terminalEvent.error, ...(stalled ? { stopReason: 'error', errorMessage: errorText } : {}) }
         : makeErrorMessage(model, 'error', errorText);
 
-      const canRetry = attempt < totalAttempts
-        && !forwardedSubstantive
-        && (stalled || Boolean(thrownError) || isRetryableStreamError(syntheticErrMsg));
+      const retryable = stalled || Boolean(thrownError) || isRetryableStreamError(syntheticErrMsg);
+      const canRetry = attempt < totalAttempts && retryable;
 
       if (!canRetry) {
+        logger?.warn?.({
+          ...logContext,
+          model: `${model?.provider || 'custom'}/${model?.id || 'unknown'}`,
+          attempt,
+          totalAttempts,
+          stalled,
+          retryable,
+          receivedEvents,
+          stopReason: syntheticErrMsg.stopReason,
+          err: errorText,
+        }, 'LLM stream failed permanently');
         const reason = syntheticErrMsg.stopReason === 'aborted' ? 'aborted' : 'error';
         outer.push({ type: 'error', reason, error: syntheticErrMsg });
         outer.end(syntheticErrMsg);

@@ -447,6 +447,9 @@ export class HarnessAgent {
 
     let agent;
     let retries = 0;
+    let streamText = '';
+    let thinkingEmitted = false;
+    let hadThinking = false;
     const unlimitedStaff = Boolean(!emergencyMode && run.explicit && isAdmin);
     const runTimeoutMs = emergencyMode
       ? Math.min(c.LLM_TIMEOUT_MS, c.EMERGENCY_TIMEOUT_MS ?? 30000)
@@ -482,14 +485,14 @@ export class HarnessAgent {
           return streamWithRetry({
             model: m,
             outerSignal: options?.signal,
-            maxRetries: c.LLM_MAX_RETRIES ?? 2,
-            retryDelayMs: emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1500, 500) : (c.LLM_RETRY_DELAY_MS ?? 1500),
+            maxRetries: c.LLM_MAX_RETRIES ?? 3,
+            retryDelayMs: emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1000, 500) : (c.LLM_RETRY_DELAY_MS ?? 1000),
             firstChunkTimeoutMs: emergencyMode
-              ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000, 15000)
-              : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000),
+              ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 45000, 15000)
+              : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 45000),
             stallTimeoutMs: emergencyMode
-              ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 45000, 12000)
-              : (c.LLM_STALL_TIMEOUT_MS ?? 45000),
+              ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 30000, 12000)
+              : (c.LLM_STALL_TIMEOUT_MS ?? 30000),
             logger: this.logger,
             logContext: {
               chatId: run.message.chatId,
@@ -499,6 +502,8 @@ export class HarnessAgent {
             },
             onRetry: (info) => {
               retries += 1;
+              streamText = '';
+              thinkingEmitted = false;
               emitProgress?.({ type: 'retry', ...info });
             },
             streamFactory: (attemptSignal) => models.streamSimple(m, ctx, {
@@ -523,9 +528,6 @@ export class HarnessAgent {
           return turns >= maxTurns ? { action: 'end' } : undefined;
         },
       });
-      let streamText = '';
-      let thinkingEmitted = false;
-      let hadThinking = false;
       const toolStartedAt = new Map();
       const unsubscribe = (emitProgress || this.logger) ? agent.subscribe((event) => {
         if (event.type === 'tool_execution_start') {
