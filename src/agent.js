@@ -376,7 +376,9 @@ export class HarnessAgent {
     }
 
     let agent;
-    const timer = setTimeout(() => agent?.abort(), c.LLM_TIMEOUT_MS);
+    const unlimitedStaff = Boolean(run.explicit && isAdmin);
+    const runTimeoutMs = unlimitedStaff ? Math.max(c.LLM_TIMEOUT_MS, 300000) : c.LLM_TIMEOUT_MS;
+    const timer = setTimeout(() => agent?.abort(), runTimeoutMs);
     try {
       agent = new Agent({
         initialState: {
@@ -403,9 +405,15 @@ export class HarnessAgent {
         toolExecution: 'sequential',
         beforeToolCall: () => {
           if (!this.context.isCurrent(run.message)) return { block: true, reason: 'Message edited or expired; a fresh evaluation is required', terminate: true };
-          return ++calls > c.MAX_TOOL_CALLS ? { block: true, reason: 'Tool budget exhausted', terminate: true } : undefined;
+          ++calls;
+          if (unlimitedStaff) return undefined;
+          return calls > c.MAX_TOOL_CALLS ? { block: true, reason: 'Tool budget exhausted', terminate: true } : undefined;
         },
-        finishTurn: () => ++turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined,
+        finishTurn: () => {
+          ++turns;
+          if (unlimitedStaff) return undefined;
+          return turns >= c.LLM_MAX_TURNS ? { action: 'end' } : undefined;
+        },
       });
       let streamText = '';
       let thinkingEmitted = false;

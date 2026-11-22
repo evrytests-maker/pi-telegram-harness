@@ -326,3 +326,59 @@ test('owner send_file delivers sandbox files to Telegram and sandbox session per
     assert.deepEqual(closedIds, ['sess-1']);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });
+
+test('explicit admin/owner requests have unlimited turns and tool calls while ordinary users remain capped', async () => {
+  let reqCount = 0;
+  let mode = 'admin';
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    reqCount++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: 'turns-test', object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    const targetCalls = mode === 'admin' ? 4 : 4;
+    if (reqCount <= targetCalls) {
+      send({
+        role: 'assistant',
+        tool_calls: [{ index: 0, id: `call_${reqCount}`, type: 'function', function: { name: 'read_context', arguments: '{"limit":1}' } }],
+      });
+      send({}, 'tool_calls');
+    } else {
+      send({ role: 'assistant', content: `DONE_AFTER_${reqCount}` });
+      send({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '10', OWNER_IDS: '20', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test',
+      LLM_MAX_TURNS: '2', MAX_TOOL_CALLS: '2', SANDBOX_ENABLED: 'false',
+    });
+    const context = new ChatContext();
+    const agent = new HarnessAgent({ config, context, worker: {}, database: {}, moderation: {} });
+
+    // Admin explicit request exceeds LLM_MAX_TURNS=2 and MAX_TOOL_CALLS=2 cleanly.
+    const adminMsg = { chatId: -1, userId: 10, messageId: 500, text: 'тали сделай 4 шага', timestamp: Date.now(), revision: 1 };
+    context.add(adminMsg);
+    const adminRun = { message: adminMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: false };
+    const adminOut = await agent.run(adminRun);
+    assert.equal(adminOut, 'DONE_AFTER_5');
+    assert.equal(adminRun.meta.toolCalls, 4);
+    assert.equal(adminRun.meta.turns, 5);
+
+    // Ordinary user explicit request stops at LLM_MAX_TURNS=2 / MAX_TOOL_CALLS=2.
+    mode = 'user';
+    reqCount = 0;
+    const userMsg = { chatId: -1, userId: 99, messageId: 501, text: 'тали сделай 4 шага', timestamp: Date.now(), revision: 2 };
+    context.add(userMsg);
+    const userRun = { message: userMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false, isOwner: false };
+    await agent.run(userRun);
+    assert(userRun.meta.turns <= 2, `Expected user turns <= 2, got ${userRun.meta.turns}`);
+    assert(userRun.meta.toolCalls <= 2, `Expected user toolCalls <= 2, got ${userRun.meta.toolCalls}`);
+  } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+});

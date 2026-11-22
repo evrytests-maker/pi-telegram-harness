@@ -176,7 +176,7 @@ export class PiModelManager {
       return fallback;
     };
     const maxContextTokens = parseIntOpt(c.SESSION_MAX_CONTEXT_TOKENS, 2000, 500000, DEFAULT_SESSION_SETTINGS.maxContextTokens, true);
-    const maxTurns = parseIntOpt(c.SESSION_MAX_TURNS, 2, 100, DEFAULT_SESSION_SETTINGS.maxTurns);
+    const maxTurns = parseIntOpt(c.SESSION_MAX_TURNS, 2, 100, DEFAULT_SESSION_SETTINGS.maxTurns, true);
     const autoCompactEnabled = parseBoolOpt(c.SESSION_AUTO_COMPACT, DEFAULT_SESSION_SETTINGS.autoCompactEnabled);
     const compactThresholdPct = parseIntOpt(c.SESSION_COMPACT_THRESHOLD_PCT, 50, 95, DEFAULT_SESSION_SETTINGS.compactThresholdPct);
     const compactKeepTurnsRaw = parseIntOpt(c.SESSION_COMPACT_KEEP_TURNS, 1, 30, DEFAULT_SESSION_SETTINGS.compactKeepTurns);
@@ -190,7 +190,7 @@ export class PiModelManager {
       maxTurns,
       autoCompactEnabled,
       compactThresholdPct,
-      compactKeepTurns: Math.min(compactKeepTurnsRaw, maxTurns),
+      compactKeepTurns: maxTurns > 0 ? Math.min(compactKeepTurnsRaw, maxTurns) : compactKeepTurnsRaw,
       compactMode,
       stripOldToolResults,
       idleResetMinutes,
@@ -205,8 +205,8 @@ export class PiModelManager {
         }
         return value;
       case 'maxTurns':
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 2 || value > 100) {
-          throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100.');
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value !== 0 && (value < 2 || value > 100))) {
+          throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100 (или 0 — безлимит).');
         }
         return value;
       case 'autoCompactEnabled':
@@ -268,7 +268,7 @@ export class PiModelManager {
   getSessionSettings() {
     if (!this._sessionSettings) {
       const merged = { ...this._configSessionDefaults(), ...this._readSessionSettingsJson() };
-      merged.compactKeepTurns = Math.min(merged.compactKeepTurns, merged.maxTurns);
+      if (merged.maxTurns > 0) merged.compactKeepTurns = Math.min(merged.compactKeepTurns, merged.maxTurns);
       this._sessionSettings = merged;
     }
     return { ...this._sessionSettings };
@@ -285,7 +285,7 @@ export class PiModelManager {
       }
     }
     const next = { ...this.getSessionSettings(), ...validated };
-    next.compactKeepTurns = Math.min(next.compactKeepTurns, next.maxTurns);
+    if (next.maxTurns > 0) next.compactKeepTurns = Math.min(next.compactKeepTurns, next.maxTurns);
     if (this.sessionSettingsPath) {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       writeFileSync(this.sessionSettingsPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
@@ -575,7 +575,7 @@ export class PiModelManager {
       `Активная: ${model.provider} / ${model.id}${activePing ? ` (${activePing})` : ''}`,
       `Effort: ${thinkingLevel} | API: ${model.api}`,
       `Контекст: ${model.contextWindow} | MaxOut: ${model.maxTokens}`,
-      `Сессия: лимит ${tokSummary} / ${session.maxTurns} ходов | автокомпакт: ${compactSummary}`,
+      `Сессия: лимит ${tokSummary} / ${session.maxTurns === 0 ? 'безлимит ходов' : `${session.maxTurns} ходов`} | автокомпакт: ${compactSummary}`,
       ...(pingSummary ? [`Пинг провайдеров: ${pingSummary}`] : []),
     ].join('\n');
     const keyboard = [];
@@ -622,7 +622,7 @@ export class PiModelManager {
     const lines = [
       'Настройки контекста и автокомпакта',
       `Лимит контекста: ${tokLabel}`,
-      `Макс. ходов в окне: ${s.maxTurns}`,
+      `Макс. ходов в окне: ${s.maxTurns === 0 ? 'безлимит' : s.maxTurns}`,
       `Автокомпакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'} | Порог: ${s.compactThresholdPct}% | Оставить: ${s.compactKeepTurns} ходов | Режим: ${modeLabel}`,
       `Очистка старых tool-ответов: ${s.stripOldToolResults ? 'вкл' : 'выкл'}`,
       `Сброс при простое: ${idleLabel}`,
@@ -655,7 +655,7 @@ export class PiModelManager {
         { text: 'Ввести...', callback_data: this._tok({ op: 'ask', field: 'ctx_tokens' }) },
       ],
       [
-        { text: `Ходы: ${s.maxTurns}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }) },
+        { text: `Ходы: ${s.maxTurns === 0 ? '∞' : s.maxTurns}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }) },
         { text: `Порог: ${s.compactThresholdPct}%`, callback_data: this._tok({ op: 'ctx_cycle_thresh' }) },
         { text: `Оставлять: ${s.compactKeepTurns}`, callback_data: this._tok({ op: 'ctx_cycle_keep' }) },
       ],
@@ -802,8 +802,8 @@ export class PiModelManager {
     }
     if (action.op === 'ctx_cycle_turns') {
       const cur = this.getSessionSettings();
-      const next = this.updateSessionSettings({ maxTurns: this._cycleValue([12, 20, 24, 36, 50], cur.maxTurns) });
-      return { toast: `Макс. ходов: ${next.maxTurns}`, view: this.renderContextMenu(getStats()) };
+      const next = this.updateSessionSettings({ maxTurns: this._cycleValue([12, 20, 24, 36, 50, 0], cur.maxTurns) });
+      return { toast: `Макс. ходов: ${next.maxTurns === 0 ? 'безлимит' : next.maxTurns}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_cycle_thresh') {
       const cur = this.getSessionSettings();
@@ -812,7 +812,7 @@ export class PiModelManager {
     }
     if (action.op === 'ctx_cycle_keep') {
       const cur = this.getSessionSettings();
-      const candidates = [4, 6, 8, 12].filter((v) => v <= cur.maxTurns);
+      const candidates = cur.maxTurns > 0 ? [4, 6, 8, 12].filter((v) => v <= cur.maxTurns) : [4, 6, 8, 12];
       const next = this.updateSessionSettings({ compactKeepTurns: this._cycleValue(candidates.length ? candidates : [1], cur.compactKeepTurns) });
       return { toast: `Оставлять: ${next.compactKeepTurns}`, view: this.renderContextMenu(getStats()) };
     }
@@ -907,7 +907,7 @@ export class PiModelManager {
         m_max: `Отправьте новый maxTokens для ${action.p}/${action.m} (число 128..65536):`,
         m_name: `Отправьте новое отображаемое имя для ${action.p}/${action.m}:`,
         ctx_tokens: 'Отправьте лимит контекста сессии в токенах (целое число 2000..500000, либо 0 / «авто»):',
-        ctx_turns: 'Отправьте макс. число ходов в окне сессии (целое число 2..100):',
+        ctx_turns: 'Отправьте макс. число ходов в окне сессии (целое число 2..100, либо 0 / «безлимит»):',
         ctx_idle: 'Отправьте таймаут сброса при простое в минутах (целое число 0..1440, где 0 — выкл):',
       };
       const ret = action.field?.startsWith('ctx_') ? 'ctx' : 'home';
@@ -994,12 +994,16 @@ export class PiModelManager {
       };
     }
     if (entry.field === 'ctx_turns') {
-      if (!/^\d+$/.test(val)) throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100.');
-      const updated = this.updateSessionSettings({ maxTurns: Number(val) });
+      const lower = val.toLowerCase();
+      let turns;
+      if (lower === 'безлимит' || lower === 'unlimited' || lower === 'off' || lower === '∞') turns = 0;
+      else if (/^\d+$/.test(val)) turns = Number(val);
+      else throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100 (или 0 — безлимит).');
+      const updated = this.updateSessionSettings({ maxTurns: turns });
       return {
         sensitive: false,
         view: this.renderContextMenu(getStats()),
-        summary: `Обновлён лимит ходов: ${updated.maxTurns}`,
+        summary: `Обновлён лимит ходов: ${updated.maxTurns === 0 ? 'безлимит' : updated.maxTurns}`,
       };
     }
     if (entry.field === 'ctx_idle') {

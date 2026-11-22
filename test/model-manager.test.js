@@ -261,6 +261,10 @@ test('PiModelManager context menu UI, inline toggles/presets/cycles, pending inp
     res = await clickBtn(tokCustom.view, (b) => b.text === 'Задать ходы');
     await assert.rejects(() => mgr.consumePendingInput(-1, 20, '150', hooks), /2 до 100/);
     await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Задать ходы');
+    const turnsUnlimited = await mgr.consumePendingInput(-1, 20, 'безлимит', hooks);
+    assert.equal(mgr.getSessionSettings().maxTurns, 0);
+    assert(turnsUnlimited.view.text.includes('Макс. ходов в окне: безлимит'));
+    await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Задать ходы');
     const turnsCustom = await mgr.consumePendingInput(-1, 20, '25', hooks);
     assert.equal(mgr.getSessionSettings().maxTurns, 25);
     assert(turnsCustom.view.text.includes('Макс. ходов в окне: 25'));

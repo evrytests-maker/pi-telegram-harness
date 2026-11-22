@@ -138,7 +138,7 @@ export class ChatSessionManager {
     const rawKeep = Number.isInteger(live.compactKeepTurns)
       ? live.compactKeepTurns
       : (c.SESSION_COMPACT_KEEP_TURNS ?? 6);
-    const compactKeepTurns = Math.max(1, Math.min(rawKeep, maxTurns));
+    const compactKeepTurns = maxTurns > 0 ? Math.max(1, Math.min(rawKeep, maxTurns)) : Math.max(1, rawKeep);
     const compactMode = live.compactMode === 'trim' || live.compactMode === 'llm'
       ? live.compactMode
       : (c.SESSION_COMPACT_MODE ?? 'llm');
@@ -322,7 +322,8 @@ export class ChatSessionManager {
     const beforeTokens = this.estimateSessionTokens(session, model);
     const beforeTurns = session.turns;
     const thresholdTokens = Math.floor(settings.maxContextTokens * (settings.compactThresholdPct / 100));
-    const overThreshold = beforeTokens >= thresholdTokens || beforeTurns > settings.maxTurns;
+    const overTurns = settings.maxTurns > 0 && beforeTurns > settings.maxTurns;
+    const overThreshold = beforeTokens >= thresholdTokens || overTurns;
 
     if (!force && !overThreshold) {
       return {

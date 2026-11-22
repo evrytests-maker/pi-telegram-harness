@@ -141,7 +141,7 @@ export function loadConfig(env = process.env) {
     PI_AGENT_DIR: z.string().default(''),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
     SESSION_MAX_CONTEXT_TOKENS: integer(48000, 2000, 500000),
-    SESSION_MAX_TURNS: integer(24, 2, 100),
+    SESSION_MAX_TURNS: z.coerce.number().int().refine((v) => v === 0 || (v >= 2 && v <= 100), { message: 'Expected 0 (unlimited) or integer 2..100' }).default(24),
     SESSION_AUTO_COMPACT: bool(true),
     SESSION_COMPACT_THRESHOLD_PCT: integer(80, 50, 95),
     SESSION_COMPACT_KEEP_TURNS: integer(6, 1, 30),
