@@ -131,6 +131,10 @@ export class HarnessAgent {
     return this.chatSessions.resetSession(chatId, threadId);
   }
 
+  markMessageSeen(chatId, threadId = 0, messageId) {
+    this.chatSessions.markMessageSeen(chatId, threadId, messageId);
+  }
+
   async closePiSession(chatId, threadId = 0) {
     const chatKey = `${chatId}:${threadId || 0}`;
     const id = this.piSessions.get(chatKey);
@@ -324,6 +328,7 @@ export class HarnessAgent {
         banToolsUnlocked: banUnlocked,
         chatId: run.message.chatId,
         replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
+        replyToMessageId: Number.isSafeInteger(run.message.replyToMessageId) ? run.message.replyToMessageId : null,
         mentionedUserIds: run.message.mentionedUserIds || [],
         currentTimeIso: new Date(nowMs).toISOString(),
         moscowTime: formatDateRu(nowMs),

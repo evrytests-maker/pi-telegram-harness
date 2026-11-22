@@ -29,11 +29,15 @@ export function normalizeMessage(raw) {
     return [];
   }).slice(0, 32);
   const media = raw.photo ? { kind: 'photo' } : raw.document ? { kind: 'document' } : raw.voice ? { kind: 'voice', duration: raw.voice.duration } : undefined;
+  const replyRaw = raw.reply_to_message;
+  const replyTextRaw = replyRaw ? String(replyRaw.text || replyRaw.caption || '').trim() : '';
   return {
     chatId: raw.chat.id, chatType: raw.chat?.type || 'group', userId: raw.from?.id || 0, messageId: raw.message_id,
     threadId: raw.message_thread_id || 0, timestamp: raw.date * 1000, editedAt: raw.edit_date ? raw.edit_date * 1000 : undefined,
     text: text.slice(0, 12000), name: [raw.from?.first_name, raw.from?.last_name].filter(Boolean).join(' ').slice(0, 100),
-    replyToUserId: raw.reply_to_message?.from?.id,
+    replyToUserId: replyRaw?.from?.id,
+    ...(Number.isSafeInteger(replyRaw?.message_id) ? { replyToMessageId: replyRaw.message_id } : {}),
+    ...(replyTextRaw ? { replyToText: replyTextRaw.slice(0, 600) } : {}),
     username: raw.from?.username?.slice(0, 32),
     mentionedUserIds: mentions, mentionedUsernames, hasMentions: mentions.length > 0 || mentionedUsernames.length > 0,
     urls, media, forwarded: Boolean(raw.forward_origin), authoredText: outsideQuotes(text, entities).slice(0, 12000), isBot: Boolean(raw.from?.is_bot),
@@ -606,6 +610,31 @@ export class TelegramController {
             : 'Модель вернула пустой ответ — попробуй переспросить :(';
         }
         const published = await stream.finalize(finalText);
+        if (published && Number.isSafeInteger(stream.publishedMessageId) && stream.publishedMessageId > 0) {
+          this.context.add({
+            chatId: run.message.chatId,
+            chatType: run.message.chatType,
+            userId: this.bot.botInfo?.id || 0,
+            messageId: stream.publishedMessageId,
+            threadId: run.message.threadId || 0,
+            timestamp: Date.now(),
+            revision: ++this.sequence,
+            text: finalText.slice(0, 12000),
+            name: this.bot.botInfo?.first_name || 'tali',
+            username: this.bot.botInfo?.username,
+            replyToUserId: run.message.userId,
+            replyToMessageId: run.message.messageId,
+            mentionedUserIds: [],
+            mentionedUsernames: [],
+            hasMentions: false,
+            urls: [],
+            forwarded: false,
+            authoredText: finalText.slice(0, 12000),
+            isBot: true,
+            anonymous: false,
+          });
+          this.agent?.markMessageSeen?.(run.message.chatId, run.message.threadId, stream.publishedMessageId);
+        }
         this.logger.info?.({
           chatId: run.message.chatId,
           messageId: run.message.messageId,

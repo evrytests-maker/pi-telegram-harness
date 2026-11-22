@@ -195,6 +195,26 @@ test('group stream with default static status sends thinking once without dot-cy
   assert.equal(calls.filter((c) => c.m === 'editMessageText').at(-1).text, 'Готовый ответ!');
 });
 
+test('group stream coalesces rapid multi-tool bursts within editIntervalMs to avoid Telegram 429', async () => {
+  const { api, calls } = mockApi();
+  const stream = new TelegramLiveStream({
+    api, chatId: -1001, replyTo: 90, chatType: 'supergroup',
+    editIntervalMs: 120, typingIntervalMs: 60000, thinkingDelayMs: 60000,
+  });
+  stream.start();
+  // Fire 10 tool starts in rapid succession (<20ms total).
+  for (let i = 1; i <= 10; i++) {
+    stream.onProgress({ type: 'tool', toolName: 'web_search', args: { query: `q${i}` } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  // Only the very first preview sendMessage should have fired; the other 9 tool updates wait for editIntervalMs.
+  assert.equal(calls.filter((c) => c.m === 'sendMessage').length, 1);
+  assert.equal(calls.filter((c) => c.m === 'editMessageText').length, 0);
+  await stream.finalize('Готово после 10 поисков');
+  assert.equal(calls.filter((c) => c.m === 'editMessageText').length, 1);
+  assert.equal(stream.publishedMessageId, 101);
+});
+
 test('formatToolStatus supports send_file', () => {
   assert.equal(formatToolStatus('send_file', { path: 'out/result.pdf' }), 'отправляю файл: out/result.pdf');
   assert.equal(formatToolStatus('send_file', { path: 'out/a.bin', filename: 'report.pdf' }), 'отправляю файл: report.pdf');

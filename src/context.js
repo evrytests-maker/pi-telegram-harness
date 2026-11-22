@@ -81,7 +81,11 @@ export class ChatContext {
 export function modelContext(messages) {
   return messages.map((m) => ({
     messageId: m.messageId, userId: m.userId, name: m.name,
-    username: m.username, replyToUserId: m.replyToUserId, mentionedUserIds: m.mentionedUserIds, text: m.text,
+    username: m.username, replyToUserId: m.replyToUserId,
+    ...(Number.isSafeInteger(m.replyToMessageId) ? { replyToMessageId: m.replyToMessageId } : {}),
+    ...(m.replyToText ? { replyToText: m.replyToText } : {}),
+    ...(m.isBot ? { isBot: true } : {}),
+    mentionedUserIds: m.mentionedUserIds, text: m.text,
     media: m.media, timestamp: new Date(m.timestamp).toISOString(),
   }));
 }

@@ -202,12 +202,12 @@ export class ChatSessionManager {
     if (
       !session
       || this._isExpired(session, settings)
-      || (session.modelKey && modelKey && session.modelKey !== modelKey)
       || (session.promptHash && promptHash && session.promptHash !== promptHash)
     ) {
       session = this._createFreshSession(chatId, threadId, { modelKey, promptHash });
     } else {
-      if (!session.modelKey && modelKey) session.modelKey = modelKey;
+      // Preserve clean text-only conversation history across model/provider switches.
+      if (modelKey && session.modelKey !== modelKey) session.modelKey = modelKey;
       if (!session.promptHash && promptHash) session.promptHash = promptHash;
     }
 
@@ -239,7 +239,28 @@ export class ChatSessionManager {
 
   buildHistoryMessages(session, model) {
     if (!session) return [];
-    return [...this._buildSummaryMessages(session, model), ...session.messages];
+    const targetApi = model?.api;
+    const targetProvider = model?.provider;
+    const targetModelId = model?.id;
+    const adapted = session.messages.map((m) => {
+      if (m.role !== 'assistant' || !targetModelId) return m;
+      if (m.api === targetApi && m.provider === targetProvider && m.model === targetModelId) return m;
+      return {
+        ...m,
+        api: targetApi || m.api,
+        provider: targetProvider || m.provider,
+        model: targetModelId,
+      };
+    });
+    return [...this._buildSummaryMessages(session, model), ...adapted];
+  }
+
+  markMessageSeen(chatId, threadId = 0, messageId) {
+    if (!Number.isSafeInteger(messageId) || messageId <= 0) return;
+    const session = this.sessions.get(chatSessionKey(chatId, threadId));
+    if (session && messageId > session.lastSeenMessageId) {
+      session.lastSeenMessageId = messageId;
+    }
   }
 
   estimateSessionTokens(session, model) {

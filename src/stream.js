@@ -225,6 +225,7 @@ export class TelegramLiveStream {
     this.latestText = '';
     this.lastSentText = '';
     this.previewMessageId = null;
+    this.publishedMessageId = null;
     this.stopped = false;
     this.typingTimer = null;
     this.flushTimer = null;
@@ -422,9 +423,12 @@ export class TelegramLiveStream {
   _scheduleFlush(immediate = false) {
     if (this.stopped || !this.isCurrent()) return;
     if (!this.useDraft && !this.useGroupEdit) return;
+    // In groups, only allow immediate bypass for the initial preview send;
+    // subsequent edits must respect editIntervalMs so multi-tool bursts don't hit Telegram 429.
+    const allowImmediate = immediate && (this.useDraft || (!this.previewMessageId && this.lastFlushAt === 0));
     if (this.inFlight) {
       this.pendingFlush = true;
-      if (immediate) this.pendingImmediate = true;
+      if (allowImmediate) this.pendingImmediate = true;
       return;
     }
     const now = Date.now();
@@ -432,7 +436,7 @@ export class TelegramLiveStream {
     const rateBackoff = Math.max(0, this._getRetryUntil() - now);
 
     if (this.flushTimer) {
-      if (!immediate || rateBackoff > 0) return;
+      if (!allowImmediate || rateBackoff > 0) return;
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
       this._runFlush();
@@ -440,7 +444,7 @@ export class TelegramLiveStream {
     }
 
     const elapsed = now - this.lastFlushAt;
-    const intervalDelay = (immediate || this.lastFlushAt === 0 || elapsed >= interval) ? 0 : (interval - elapsed);
+    const intervalDelay = (allowImmediate || this.lastFlushAt === 0 || elapsed >= interval) ? 0 : (interval - elapsed);
     const delay = Math.max(rateBackoff, intervalDelay);
 
     if (delay === 0) {
@@ -601,16 +605,19 @@ export class TelegramLiveStream {
       }
       if (!editedOk) {
         await this._deletePreview();
-        await sendText(this.api, this.chatId, input, { threadId: this.threadId, replyTo: this.replyTo });
+        const sent = await sendText(this.api, this.chatId, input, { threadId: this.threadId, replyTo: this.replyTo });
+        this.publishedMessageId = sent?.[0]?.message_id || null;
         return true;
       }
+      this.publishedMessageId = this.previewMessageId;
       this.previewMessageId = null;
       if (chunks.length > 1) {
         await sendText(this.api, this.chatId, chunks.slice(1).join(''), { threadId: this.threadId, replyTo: this.replyTo });
       }
       return true;
     }
-    await sendText(this.api, this.chatId, input, { threadId: this.threadId, replyTo: this.replyTo });
+    const sent = await sendText(this.api, this.chatId, input, { threadId: this.threadId, replyTo: this.replyTo });
+    this.publishedMessageId = sent?.[0]?.message_id || null;
     return true;
   }
 

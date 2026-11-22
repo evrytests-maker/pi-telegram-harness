@@ -94,7 +94,7 @@ test('sanitizeAssistantMessage strips thinking and toolCall blocks', () => {
   assert.equal(sanitized.timestamp, 12345);
 });
 
-test('soft-reset triggers on idle timeout, model change, and prompt change; 0 disables idle reset', async () => {
+test('soft-reset triggers on idle timeout and prompt change while preserving history across model switches', async () => {
   let now = 100_000;
   let idleResetMinutes = 30;
   const manager = new ChatSessionManager({
@@ -131,9 +131,16 @@ test('soft-reset triggers on idle timeout, model change, and prompt change; 0 di
   s = manager.ensureSession({ chatId: -1, model: modelA, systemPrompt: 'prompt-v1' });
   assert.equal(s.turns, 1);
 
-  // Model change -> soft reset.
+  // Model change -> preserves clean text-only turns and adapts assistant metadata to new model.
   s = manager.ensureSession({ chatId: -1, model: modelB, systemPrompt: 'prompt-v1' });
-  assert.equal(s.turns, 0);
+  assert.equal(s.turns, 1);
+  const adaptedHistory = manager.buildHistoryMessages(s, modelB);
+  assert.equal(adaptedHistory.length, 2);
+  assert.equal(adaptedHistory[1].role, 'assistant');
+  assert.equal(adaptedHistory[1].api, 'anthropic-messages');
+  assert.equal(adaptedHistory[1].provider, 'anthropic');
+  assert.equal(adaptedHistory[1].model, 'model-b');
+  assert.equal(adaptedHistory[1].content[0].text, 'reply 2');
 
   // Prompt change -> soft reset.
   await manager.recordTurn({

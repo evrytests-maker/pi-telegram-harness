@@ -497,3 +497,32 @@ test('explicit empty non-SILENT response posts fallback unless files were sent',
   await fileOnly.update('тали скинь файл', { message_id: 602 });
   assert.equal(fileOnly.sent.length, 0);
 });
+
+test('normalizeMessage preserves replyToMessageId/replyToText and controller stores bot replies in ChatContext', async () => {
+  const seen = [];
+  const f = fixture({
+    agentExtras: { markMessageSeen: (chatId, threadId, msgId) => seen.push([chatId, threadId, msgId]) },
+  });
+  // Make mock sendMessage return a message_id like real Telegram API.
+  let nextId = 700;
+  const origSend = f.controller.bot.api.sendMessage;
+  f.controller.bot.api.sendMessage = async (...args) => {
+    await origSend(...args);
+    return { message_id: ++nextId };
+  };
+
+  await f.update('тали да, именно так', {
+    message_id: 650,
+    reply_to_message: { message_id: 640, from: { id: 99, is_bot: true, first_name: 'tali' }, text: 'Мне Луну, пожалуйста :3' },
+  });
+  const storedUser = f.controller.context.getMessage(-1, 650);
+  assert.equal(storedUser.replyToMessageId, 640);
+  assert.equal(storedUser.replyToText, 'Мне Луну, пожалуйста :3');
+
+  const storedBot = f.controller.context.getMessage(-1, 701);
+  assert(storedBot, 'Expected bot reply to be stored in ChatContext');
+  assert.equal(storedBot.isBot, true);
+  assert.equal(storedBot.text, 'MODEL_OUTPUT');
+  assert.equal(storedBot.replyToMessageId, 650);
+  assert.deepEqual(seen, [[-1, 0, 701]]);
+});
