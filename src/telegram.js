@@ -184,8 +184,8 @@ export function parseDirectStaffOrder(text, { targetId, now = Date.now(), tzOffs
 }
 
 export class TelegramController {
-  constructor({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger }) {
-    Object.assign(this, { bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger });
+  constructor({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, healthMonitor, logger }) {
+    Object.assign(this, { bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, healthMonitor, logger });
     this.cooldown = new BoundedCooldown();
     this.queue = new ChatRunQueue({
       maxPerChat: config.CHAT_QUEUE_MAX ?? 5,
@@ -821,7 +821,9 @@ export class TelegramController {
         const sessionPart = stats
           ? ` Сессия: ${stats.turns} ходов (~${stats.estimatedTokens}/${stats.maxContextTokens} ток, сжатий: ${stats.compactions}).`
           : '';
-        out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.`;
+        const pingSummary = this.healthMonitor?.formatSummary?.() || '';
+        const pingPart = pingSummary ? ` Провайдеры: ${pingSummary}.` : '';
+        out += `\n\nБот: готов. Задач: ${this.running}. Очередь: ${queueDepth}.${sessionPart} Пользователей в базе: ${tracked}. SQL-заметки: ${sqlEnabled ? 'вкл' : 'выкл'}. OCR: ${this.config.OCR_ENABLED ? 'вкл' : 'выкл'}. Модель: ${activeModel}.${pingPart}`;
       }
       return reply(out);
     }

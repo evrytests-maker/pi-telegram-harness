@@ -136,13 +136,13 @@ test('PiModelManager loads default and config-overridden session settings and pe
     });
 
     // Strict validation errors (Russian)
-    assert.throws(() => mgrOverride.updateSessionSettings({ maxContextTokens: 1000 }), /2000.*200000/);
+    assert.throws(() => mgrOverride.updateSessionSettings({ maxContextTokens: 1000 }), /2000.*500000/);
     assert.throws(() => mgrOverride.updateSessionSettings({ maxContextTokens: 12000.5 }), /maxContextTokens/);
-    assert.throws(() => mgrOverride.updateSessionSettings({ maxTurns: 1 }), /2 до 60/);
-    assert.throws(() => mgrOverride.updateSessionSettings({ maxTurns: 61 }), /2 до 60/);
+    assert.throws(() => mgrOverride.updateSessionSettings({ maxTurns: 1 }), /2 до 100/);
+    assert.throws(() => mgrOverride.updateSessionSettings({ maxTurns: 101 }), /2 до 100/);
     assert.throws(() => mgrOverride.updateSessionSettings({ autoCompactEnabled: 'yes' }), /boolean|true|false/i);
     assert.throws(() => mgrOverride.updateSessionSettings({ compactThresholdPct: 45 }), /50 до 95/);
-    assert.throws(() => mgrOverride.updateSessionSettings({ compactKeepTurns: 0 }), /1 до 20/);
+    assert.throws(() => mgrOverride.updateSessionSettings({ compactKeepTurns: 0 }), /1 до 30/);
     assert.throws(() => mgrOverride.updateSessionSettings({ compactMode: 'invalid' }), /llm.*trim/);
     assert.throws(() => mgrOverride.updateSessionSettings({ stripOldToolResults: 1 }), /true.*false/);
     assert.throws(() => mgrOverride.updateSessionSettings({ idleResetMinutes: 2000 }), /0 до 1440/);
@@ -181,14 +181,14 @@ test('PiModelManager context menu UI, inline toggles/presets/cycles, pending inp
 
     // Home view shows session summary and context menu button
     const home = await mgr.renderHome();
-    assert(home.text.includes('Сессия: лимит 12k ток / 14 ходов | автокомпакт: вкл (80%, llm)'));
+    assert(home.text.includes('Сессия: лимит 48k ток / 24 ходов | автокомпакт: вкл (80%, llm)'));
     const ctxBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '⚙ Контекст и компакт');
     assert(ctxBtn, 'Expected context menu button on /models home screen');
 
     // Backwards compatibility: handleCallback without hooks
     const openNoHooks = await mgr.handleCallback(ctxBtn.callback_data.slice(4), -1, 20);
     assert(openNoHooks.view.text.includes('Настройки контекста и автокомпакта'));
-    assert(openNoHooks.view.text.includes('Лимит контекста: 12k токенов'));
+    assert(openNoHooks.view.text.includes('Лимит контекста: 48k токенов'));
     assert(!openNoHooks.view.text.includes('Текущий чат:'));
 
     // With live stats and hooks
@@ -229,28 +229,28 @@ test('PiModelManager context menu UI, inline toggles/presets/cycles, pending inp
     res = await clickBtn(res.view, (b) => b.text.startsWith('Очистка tools:'));
     assert.equal(mgr.getSessionSettings().stripOldToolResults, false);
 
-    // Token presets (32k and авто)
-    res = await clickBtn(res.view, (b) => b.text === '32k');
-    assert.equal(mgr.getSessionSettings().maxContextTokens, 32000);
-    assert(res.view.reply_markup.inline_keyboard.flat().some((b) => b.text === '✅ 32k'));
+    // Token presets (64k and авто)
+    res = await clickBtn(res.view, (b) => b.text === '64k');
+    assert.equal(mgr.getSessionSettings().maxContextTokens, 64000);
+    assert(res.view.reply_markup.inline_keyboard.flat().some((b) => b.text === '✅ 64k'));
     res = await clickBtn(res.view, (b) => b.text === 'авто');
     assert.equal(mgr.getSessionSettings().maxContextTokens, 0);
     assert(res.view.text.includes('Лимит контекста: авто'));
 
     // Cycle buttons: maxTurns, threshold, keepTurns, idleReset
     res = await clickBtn(res.view, (b) => b.text.startsWith('Ходы:'));
-    assert.equal(mgr.getSessionSettings().maxTurns, 20);
+    assert.equal(mgr.getSessionSettings().maxTurns, 36);
     res = await clickBtn(res.view, (b) => b.text.startsWith('Порог:'));
     assert.equal(mgr.getSessionSettings().compactThresholdPct, 85);
     res = await clickBtn(res.view, (b) => b.text.startsWith('Оставлять:'));
-    assert.equal(mgr.getSessionSettings().compactKeepTurns, 6);
+    assert.equal(mgr.getSessionSettings().compactKeepTurns, 8);
     res = await clickBtn(res.view, (b) => b.text.startsWith('Простой:'));
-    assert.equal(mgr.getSessionSettings().idleResetMinutes, 60);
+    assert.equal(mgr.getSessionSettings().idleResetMinutes, 120);
 
     // Custom numeric input via ask + consumePendingInput (with validation errors & backwards-compat)
     res = await clickBtn(res.view, (b) => b.text === 'Ввести...');
     assert.equal(mgr.hasPendingInput(-1, 20), true);
-    await assert.rejects(() => mgr.consumePendingInput(-1, 20, '500', hooks), /2000.*200000/);
+    await assert.rejects(() => mgr.consumePendingInput(-1, 20, '500', hooks), /2000.*500000/);
     await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Ввести...');
     await assert.rejects(() => mgr.consumePendingInput(-1, 20, '12.5', hooks), /maxContextTokens/);
     await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Ввести...');
@@ -259,7 +259,7 @@ test('PiModelManager context menu UI, inline toggles/presets/cycles, pending inp
     assert(tokCustom.view.text.includes('Лимит контекста: 16k токенов'));
 
     res = await clickBtn(tokCustom.view, (b) => b.text === 'Задать ходы');
-    await assert.rejects(() => mgr.consumePendingInput(-1, 20, '99', hooks), /2 до 60/);
+    await assert.rejects(() => mgr.consumePendingInput(-1, 20, '150', hooks), /2 до 100/);
     await clickBtn(mgr.renderContextMenu(stats), (b) => b.text === 'Задать ходы');
     const turnsCustom = await mgr.consumePendingInput(-1, 20, '25', hooks);
     assert.equal(mgr.getSessionSettings().maxTurns, 25);

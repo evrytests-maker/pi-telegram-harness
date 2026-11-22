@@ -8,14 +8,14 @@ import { createModelRuntime } from './agent.js';
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
 
 export const DEFAULT_SESSION_SETTINGS = {
-  maxContextTokens: 12000,      // integer 2000..200000, or 0 for 'auto'
-  maxTurns: 14,                 // integer 2..60
+  maxContextTokens: 48000,      // integer 2000..500000, or 0 for 'auto'
+  maxTurns: 24,                 // integer 2..100
   autoCompactEnabled: true,     // boolean
   compactThresholdPct: 80,      // integer 50..95
-  compactKeepTurns: 4,          // integer 1..20
+  compactKeepTurns: 6,          // integer 1..30
   compactMode: 'llm',           // 'llm' | 'trim'
   stripOldToolResults: true,    // boolean
-  idleResetMinutes: 30,         // integer 0..1440 (0 = off)
+  idleResetMinutes: 60,         // integer 0..1440 (0 = off)
 };
 
 const SESSION_SETTING_FIELDS = Object.keys(DEFAULT_SESSION_SETTINGS);
@@ -32,7 +32,7 @@ export function normalizeBaseUrl(url, api = 'openai-completions') {
  * and active model/thinking selection in settings.json.
  */
 export class PiModelManager {
-  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, runtime, settings, fallback }) {
+  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, runtime, settings, fallback, healthMonitor = null }) {
     Object.assign(this, {
       config,
       dir,
@@ -42,10 +42,15 @@ export class PiModelManager {
       runtime,
       settings,
       fallback,
+      healthMonitor,
     });
     this.tokens = new Map();
     this.pendingInputs = new Map();
     this._sessionSettings = null;
+  }
+
+  setHealthMonitor(monitor) {
+    this.healthMonitor = monitor || null;
   }
 
   _tok(payload) {
@@ -148,11 +153,11 @@ export class PiModelManager {
       if (val === 'false') return false;
       return fallback;
     };
-    const maxContextTokens = parseIntOpt(c.SESSION_MAX_CONTEXT_TOKENS, 2000, 200000, DEFAULT_SESSION_SETTINGS.maxContextTokens, true);
-    const maxTurns = parseIntOpt(c.SESSION_MAX_TURNS, 2, 60, DEFAULT_SESSION_SETTINGS.maxTurns);
+    const maxContextTokens = parseIntOpt(c.SESSION_MAX_CONTEXT_TOKENS, 2000, 500000, DEFAULT_SESSION_SETTINGS.maxContextTokens, true);
+    const maxTurns = parseIntOpt(c.SESSION_MAX_TURNS, 2, 100, DEFAULT_SESSION_SETTINGS.maxTurns);
     const autoCompactEnabled = parseBoolOpt(c.SESSION_AUTO_COMPACT, DEFAULT_SESSION_SETTINGS.autoCompactEnabled);
     const compactThresholdPct = parseIntOpt(c.SESSION_COMPACT_THRESHOLD_PCT, 50, 95, DEFAULT_SESSION_SETTINGS.compactThresholdPct);
-    const compactKeepTurnsRaw = parseIntOpt(c.SESSION_COMPACT_KEEP_TURNS, 1, 20, DEFAULT_SESSION_SETTINGS.compactKeepTurns);
+    const compactKeepTurnsRaw = parseIntOpt(c.SESSION_COMPACT_KEEP_TURNS, 1, 30, DEFAULT_SESSION_SETTINGS.compactKeepTurns);
     const compactMode = c.SESSION_COMPACT_MODE === 'llm' || c.SESSION_COMPACT_MODE === 'trim'
       ? c.SESSION_COMPACT_MODE
       : DEFAULT_SESSION_SETTINGS.compactMode;
@@ -173,13 +178,13 @@ export class PiModelManager {
   _validateSessionField(key, value) {
     switch (key) {
       case 'maxContextTokens':
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value !== 0 && (value < 2000 || value > 200000))) {
-          throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 200000 (или 0 для «авто»).');
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value !== 0 && (value < 2000 || value > 500000))) {
+          throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 500000 (или 0 для «авто»).');
         }
         return value;
       case 'maxTurns':
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 2 || value > 60) {
-          throw new Error('Макс. ходов (maxTurns): целое число от 2 до 60.');
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 2 || value > 100) {
+          throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100.');
         }
         return value;
       case 'autoCompactEnabled':
@@ -193,8 +198,8 @@ export class PiModelManager {
         }
         return value;
       case 'compactKeepTurns':
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 20) {
-          throw new Error('Оставлять свежих ходов (compactKeepTurns): целое число от 1 до 20.');
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 30) {
+          throw new Error('Оставлять свежих ходов (compactKeepTurns): целое число от 1 до 30.');
         }
         return value;
       case 'compactMode':
@@ -491,12 +496,15 @@ export class PiModelManager {
     const compactSummary = session.autoCompactEnabled
       ? `вкл (${session.compactThresholdPct}%, ${session.compactMode})`
       : 'выкл';
+    const activePing = this.healthMonitor?.formatStatus?.(model.provider) || '';
+    const pingSummary = this.healthMonitor?.formatSummary?.() || '';
     const text = [
       'Модели и effort (Pi ModelRuntime)',
-      `Активная: ${model.provider} / ${model.id}`,
+      `Активная: ${model.provider} / ${model.id}${activePing ? ` (${activePing})` : ''}`,
       `Effort: ${thinkingLevel} | API: ${model.api}`,
       `Контекст: ${model.contextWindow} | MaxOut: ${model.maxTokens}`,
       `Сессия: лимит ${tokSummary} / ${session.maxTurns} ходов | автокомпакт: ${compactSummary}`,
+      ...(pingSummary ? [`Пинг провайдеров: ${pingSummary}`] : []),
     ].join('\n');
     const keyboard = [];
     const effortRow = this._effortRow('home');
@@ -517,14 +525,18 @@ export class PiModelManager {
       }]);
     }
     for (let i = 0; i < providers.length; i += 2) {
-      keyboard.push(providers.slice(i, i + 2).map((p) => ({
-        text: `⚙ ${p.id} (${p.count})${p.hasApiKey ? '' : ' 🔑'}`,
-        callback_data: this._tok({ op: 'prov', p: p.id }),
-      })));
+      keyboard.push(providers.slice(i, i + 2).map((p) => {
+        const badge = this.healthMonitor?.formatStatus?.(p.id) || '';
+        return {
+          text: `⚙ ${p.id} (${p.count})${badge ? ` ${badge}` : ''}${p.hasApiKey ? '' : ' 🔑'}`.slice(0, 48),
+          callback_data: this._tok({ op: 'prov', p: p.id }),
+        };
+      }));
     }
     keyboard.push([{ text: '⚙ Контекст и компакт', callback_data: this._tok({ op: 'ctx_menu' }) }]);
     keyboard.push([
       { text: '+ Добавить модель', callback_data: this._tok({ op: 'ask', field: 'add_model' }) },
+      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all' }) }] : []),
       { text: 'Обновить', callback_data: this._tok({ op: 'refresh' }) },
     ]);
     return { text, reply_markup: { inline_keyboard: keyboard } };
@@ -551,10 +563,11 @@ export class PiModelManager {
       lines.push(`Текущий чат: ${turns} ходов, ~${est} / ${maxTok} ток, сжатий: ${comp}${stats.hasSummary ? ' (есть память)' : ''}`);
     }
     const tokenPresets = [
-      { label: '8k', value: 8000 },
-      { label: '12k', value: 12000 },
       { label: '16k', value: 16000 },
       { label: '32k', value: 32000 },
+      { label: '48k', value: 48000 },
+      { label: '64k', value: 64000 },
+      { label: '128k', value: 128000 },
       { label: 'авто', value: 0 },
     ];
     const keyboard = [
@@ -599,8 +612,9 @@ export class PiModelManager {
     if (!info) return this.renderHome();
     const { model: activeModel, thinkingLevel } = this.getActive();
     const models = this.listModels(providerId);
+    const provPing = this.healthMonitor?.formatStatus?.(providerId) || '';
     const text = [
-      `Провайдер: ${providerId}${info.editable ? ' (models.json)' : ' (встроенный / .env)'}`,
+      `Провайдер: ${providerId}${info.editable ? ' (models.json)' : ' (встроенный / .env)'}${provPing ? ` | ${provPing}` : ''}`,
       `URL: ${info.baseUrl || 'по умолчанию Pi'}`,
       `API: ${info.api} | Ключ: ${info.hasApiKey ? 'задан' : 'нет'}`,
       `Активная: ${activeModel.provider} / ${activeModel.id} | Effort: ${thinkingLevel}`,
@@ -682,6 +696,11 @@ export class PiModelManager {
     const getStats = () => hooks?.getSessionStats?.() ?? null;
     if (action.op === 'home') return { toast: 'Ок', view: await this.renderHome() };
     if (action.op === 'refresh') { await this.refresh(); return { toast: 'models.json обновлён', view: await this.renderHome() }; }
+    if (action.op === 'ping_all') {
+      if (this.healthMonitor) await this.healthMonitor.pingAll({ reason: 'manual' });
+      const summary = this.healthMonitor?.formatSummary?.();
+      return { toast: summary ? summary.slice(0, 180) : 'Пинг выполнен', view: await this.renderHome() };
+    }
     if (action.op === 'ctx_menu') return { toast: 'Контекст и компакт', view: this.renderContextMenu(getStats()) };
     if (action.op === 'ctx_toggle_auto') {
       const cur = this.getSessionSettings();
@@ -700,7 +719,7 @@ export class PiModelManager {
     }
     if (action.op === 'ctx_cycle_turns') {
       const cur = this.getSessionSettings();
-      const next = this.updateSessionSettings({ maxTurns: this._cycleValue([8, 12, 14, 20, 30], cur.maxTurns) });
+      const next = this.updateSessionSettings({ maxTurns: this._cycleValue([12, 20, 24, 36, 50], cur.maxTurns) });
       return { toast: `Макс. ходов: ${next.maxTurns}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_cycle_thresh') {
@@ -710,13 +729,13 @@ export class PiModelManager {
     }
     if (action.op === 'ctx_cycle_keep') {
       const cur = this.getSessionSettings();
-      const candidates = [2, 4, 6, 8].filter((v) => v <= cur.maxTurns);
+      const candidates = [4, 6, 8, 12].filter((v) => v <= cur.maxTurns);
       const next = this.updateSessionSettings({ compactKeepTurns: this._cycleValue(candidates.length ? candidates : [1], cur.compactKeepTurns) });
       return { toast: `Оставлять: ${next.compactKeepTurns}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_cycle_idle') {
       const cur = this.getSessionSettings();
-      const next = this.updateSessionSettings({ idleResetMinutes: this._cycleValue([15, 30, 60, 120, 0], cur.idleResetMinutes) });
+      const next = this.updateSessionSettings({ idleResetMinutes: this._cycleValue([30, 60, 120, 240, 0], cur.idleResetMinutes) });
       return { toast: `Простой: ${next.idleResetMinutes === 0 ? 'выкл' : `${next.idleResetMinutes} мин`}`, view: this.renderContextMenu(getStats()) };
     }
     if (action.op === 'ctx_toggle_strip') {
@@ -804,8 +823,8 @@ export class PiModelManager {
         m_ctx: `Отправьте новый contextWindow для ${action.p}/${action.m} (число 4096..2000000):`,
         m_max: `Отправьте новый maxTokens для ${action.p}/${action.m} (число 128..65536):`,
         m_name: `Отправьте новое отображаемое имя для ${action.p}/${action.m}:`,
-        ctx_tokens: 'Отправьте лимит контекста сессии в токенах (целое число 2000..200000, либо 0 / «авто»):',
-        ctx_turns: 'Отправьте макс. число ходов в окне сессии (целое число 2..60):',
+        ctx_tokens: 'Отправьте лимит контекста сессии в токенах (целое число 2000..500000, либо 0 / «авто»):',
+        ctx_turns: 'Отправьте макс. число ходов в окне сессии (целое число 2..100):',
         ctx_idle: 'Отправьте таймаут сброса при простое в минутах (целое число 0..1440, где 0 — выкл):',
       };
       const ret = action.field?.startsWith('ctx_') ? 'ctx' : 'home';
@@ -883,7 +902,7 @@ export class PiModelManager {
       if (lower === 'авто' || lower === 'auto') tokens = 0;
       else if (/^\d+$/.test(val)) tokens = Number(val);
       else if (/^(\d+)\s*[kк]$/iu.test(val)) tokens = Number(val.match(/^(\d+)\s*[kк]$/iu)[1]) * 1000;
-      else throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 200000 (или 0 / «авто»).');
+      else throw new Error('Лимит контекста (maxContextTokens): укажите целое число от 2000 до 500000 (или 0 / «авто»).');
       const updated = this.updateSessionSettings({ maxContextTokens: tokens });
       return {
         sensitive: false,
@@ -892,7 +911,7 @@ export class PiModelManager {
       };
     }
     if (entry.field === 'ctx_turns') {
-      if (!/^\d+$/.test(val)) throw new Error('Макс. ходов (maxTurns): целое число от 2 до 60.');
+      if (!/^\d+$/.test(val)) throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100.');
       const updated = this.updateSessionSettings({ maxTurns: Number(val) });
       return {
         sensitive: false,

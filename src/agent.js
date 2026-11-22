@@ -103,11 +103,15 @@ export class HarnessAgent {
       : { ...this.runtime, thinkingLevel: this.config.LLM_THINKING_LEVEL || 'off', isPiManaged: false };
   }
 
-  _budgetContext() {
+  _budgetContext(active = this._getActiveRuntime()) {
     const c = this.config;
-    const { model } = this._getActiveRuntime();
-    const contextLimit = Math.min(c.LLM_CONTEXT_WINDOW, model?.contextWindow || c.LLM_CONTEXT_WINDOW);
-    const maxOut = Math.min(c.LLM_MAX_OUTPUT_TOKENS, model?.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
+    const { model, isPiManaged } = active;
+    const contextLimit = isPiManaged && model?.contextWindow
+      ? model.contextWindow
+      : Math.min(c.LLM_CONTEXT_WINDOW, model?.contextWindow || c.LLM_CONTEXT_WINDOW);
+    const maxOut = isPiManaged && model?.maxTokens
+      ? Math.min(model.maxTokens, Math.max(c.LLM_MAX_OUTPUT_TOKENS, 16384))
+      : Math.min(c.LLM_MAX_OUTPUT_TOKENS, model?.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
     return { model, contextLimit, maxOut };
   }
 
@@ -155,7 +159,7 @@ export class HarnessAgent {
       .map((m) => `${m.role === 'assistant' ? 'Тали' : 'Чат'}: ${extractReadablePromptSnippet(m)}`)
       .join('\n\n');
     if (transcript) parts.push(`Новые реплики для сжатия:\n${transcript}`);
-    const systemPrompt = 'Сожми историю диалога чата в краткую сводку на русском языке (строго до 400 токенов). Сохрани факты, участников, темы, договорённости и текущий контекст. Не включай HTML, JSON и технические метаданные. Отвечай только текстом сводки.';
+    const systemPrompt = 'Сожми историю диалога чата в краткую сводку на русском языке (строго до 800 токенов). Сохрани факты, участников, темы, договорённости и текущий контекст. Не включай HTML, JSON и технические метаданные. Отвечай только текстом сводки.';
     const ctx = normalizeContext({
       systemPrompt,
       messages: [{ role: 'user', content: [{ type: 'text', text: parts.join('\n\n') }], timestamp: Date.now() }],
@@ -185,8 +189,7 @@ export class HarnessAgent {
     const tool = (...args) => defineTool(toolInstructions, ...args);
     const active = this._getActiveRuntime();
     const { models, model, thinkingLevel, isPiManaged } = active;
-    const contextLimit = Math.min(c.LLM_CONTEXT_WINDOW, model.contextWindow || c.LLM_CONTEXT_WINDOW);
-    const maxOut = Math.min(c.LLM_MAX_OUTPUT_TOKENS, model.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
+    const { contextLimit, maxOut } = this._budgetContext(active);
     run.isCurrent = () => this.context.isCurrent(run.message);
     // 3-tier access control:
     // Level 1 (user): casual chat + web_search/read_web/read_context only (no moderation or sandbox tools on explicit /ai).

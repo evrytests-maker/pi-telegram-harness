@@ -11,7 +11,7 @@ const EMPTY_USAGE = Object.freeze({
   cost: Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }),
 });
 
-const SUMMARY_MAX_TOKENS = 400;
+const SUMMARY_MAX_TOKENS = 800;
 
 let sharedEncoder = null;
 function getEncoder() {
@@ -122,13 +122,13 @@ export class ChatSessionManager {
     const live = (typeof this.getSettings === 'function' ? this.getSettings() : null) || {};
     const rawMaxContextTokens = Number.isInteger(live.maxContextTokens)
       ? live.maxContextTokens
-      : (c.SESSION_MAX_CONTEXT_TOKENS ?? 12000);
-    const contextLimit = budgetCtx.contextLimit || c.LLM_CONTEXT_WINDOW || 32768;
+      : (c.SESSION_MAX_CONTEXT_TOKENS ?? 48000);
+    const contextLimit = budgetCtx.contextLimit || c.LLM_CONTEXT_WINDOW || 128000;
     const maxOut = budgetCtx.maxOut || c.LLM_MAX_OUTPUT_TOKENS || 1800;
     const overhead = CONTEXT_OUTPUT_RESERVE_TOKENS + INSTRUCTIONS_TOKEN_LIMIT;
-    const autoBudget = Math.max(2000, Math.min(32000, Math.floor((contextLimit - maxOut - overhead) * 0.6)));
+    const autoBudget = Math.max(2000, Math.min(128000, Math.floor((contextLimit - maxOut - overhead) * 0.6)));
     const maxContextTokens = rawMaxContextTokens === 0 ? autoBudget : rawMaxContextTokens;
-    const maxTurns = Number.isInteger(live.maxTurns) ? live.maxTurns : (c.SESSION_MAX_TURNS ?? 14);
+    const maxTurns = Number.isInteger(live.maxTurns) ? live.maxTurns : (c.SESSION_MAX_TURNS ?? 24);
     const autoCompactEnabled = typeof live.autoCompactEnabled === 'boolean'
       ? live.autoCompactEnabled
       : (c.SESSION_AUTO_COMPACT ?? true);
@@ -137,7 +137,7 @@ export class ChatSessionManager {
       : (c.SESSION_COMPACT_THRESHOLD_PCT ?? 80);
     const rawKeep = Number.isInteger(live.compactKeepTurns)
       ? live.compactKeepTurns
-      : (c.SESSION_COMPACT_KEEP_TURNS ?? 4);
+      : (c.SESSION_COMPACT_KEEP_TURNS ?? 6);
     const compactKeepTurns = Math.max(1, Math.min(rawKeep, maxTurns));
     const compactMode = live.compactMode === 'trim' || live.compactMode === 'llm'
       ? live.compactMode
@@ -145,7 +145,7 @@ export class ChatSessionManager {
     const stripOldToolResults = typeof live.stripOldToolResults === 'boolean' ? live.stripOldToolResults : true;
     const idleResetMinutes = Number.isInteger(live.idleResetMinutes)
       ? live.idleResetMinutes
-      : (c.SESSION_IDLE_RESET_MIN ?? 30);
+      : (c.SESSION_IDLE_RESET_MIN ?? 60);
 
     return {
       rawMaxContextTokens,
@@ -408,13 +408,13 @@ export class ChatSessionManager {
     let deltaRows;
     if (session.lastSeenMessageId === 0) {
       deltaRows = context.get(chatId, {
-        limit: c.CONTEXT_MESSAGES ?? 10,
+        limit: c.CONTEXT_MESSAGES ?? 20,
         through: currentMessage.messageId,
         threadId,
       });
     } else {
       const recent = context.get(chatId, {
-        limit: c.CONTEXT_MAX_MESSAGES ?? 100,
+        limit: c.CONTEXT_MAX_MESSAGES ?? 150,
         through: currentMessage.messageId,
         threadId,
       });

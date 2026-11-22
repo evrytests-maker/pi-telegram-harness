@@ -22,14 +22,17 @@ function makeModel(id = 'test-model', provider = 'custom', api = 'openai-complet
 
 test('config loads SESSION_* and CHAT_QUEUE_MAX defaults and validates bounds', () => {
   const def = loadConfig(baseEnv);
-  assert.equal(def.SESSION_MAX_CONTEXT_TOKENS, 12000);
-  assert.equal(def.SESSION_MAX_TURNS, 14);
+  assert.equal(def.SESSION_MAX_CONTEXT_TOKENS, 48000);
+  assert.equal(def.SESSION_MAX_TURNS, 24);
   assert.equal(def.SESSION_AUTO_COMPACT, true);
   assert.equal(def.SESSION_COMPACT_THRESHOLD_PCT, 80);
-  assert.equal(def.SESSION_COMPACT_KEEP_TURNS, 4);
+  assert.equal(def.SESSION_COMPACT_KEEP_TURNS, 6);
   assert.equal(def.SESSION_COMPACT_MODE, 'llm');
-  assert.equal(def.SESSION_IDLE_RESET_MIN, 30);
+  assert.equal(def.SESSION_IDLE_RESET_MIN, 60);
   assert.equal(def.CHAT_QUEUE_MAX, 5);
+  assert.equal(def.PROVIDER_PING_ENABLED, true);
+  assert.equal(def.PROVIDER_PING_INTERVAL_MS, 300000);
+  assert.equal(def.PROVIDER_PING_TIMEOUT_MS, 8000);
 
   const custom = loadConfig({
     ...baseEnv,

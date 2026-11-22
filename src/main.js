@@ -9,6 +9,7 @@ import { SituationDetector } from './triggers/index.js';
 import { Moderation } from './moderation.js';
 import { HarnessAgent } from './agent.js';
 import { PiModelManager } from './model-manager.js';
+import { ProviderHealthMonitor } from './provider-health.js';
 import { WorkerClient } from './worker-client.js';
 import { TelegramController } from './telegram.js';
 import { LinkSafetyChecker, createGoogleSafeBrowsingProvider, createUrlhausProvider } from './link-safety.js';
@@ -37,14 +38,17 @@ const linkSafety = linkProviders.length ? new LinkSafetyChecker({ providers: lin
   maxResponseBytes: config.LINK_CHECK_MAX_RESPONSE_BYTES, minConfirmations: config.LINK_CHECK_MIN_CONFIRMATIONS }) : null;
 const worker = new WorkerClient(config);
 const modelManager = await PiModelManager.create(config);
+const healthMonitor = new ProviderHealthMonitor({ modelManager, config, logger });
+modelManager.setHealthMonitor(healthMonitor);
 const moderation = new Moderation({ config, api: bot.api, database });
 const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database, modelManager, api: bot.api, logger });
-const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, logger });
+const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, healthMonitor, logger });
 controller.install();
 bot.catch(() => logger.error('Telegram update failed; sensitive payload omitted'));
 let stopping = false;
 const shutdown = async () => {
   if (stopping) return; stopping = true;
+  healthMonitor.stop();
   if (bot.isRunning()) await bot.stop();
   await controller.stop(); database.close();
 };
@@ -65,4 +69,5 @@ if (config.LLM_PROVIDER === 'opencode-go') logger.warn('OpenCode Go targets codi
 if (!config.LINK_CHECK_ENABLED) logger.warn('Link reputation checks disabled; no phishing protection is claimed');
 else if (!config.LINK_CHECK_PROVIDERS.includes('google_safe_browsing')) logger.warn('URLhaus provides malware review only; no phishing-capable provider is configured');
 logger.info({ promptTokens: prompt.tokens, model: config.LLM_MODEL, provider: config.LLM_PROVIDER }, 'Harness ready; awaiting Telegram updates');
+healthMonitor.start();
 await bot.start({ allowed_updates: ['message', 'edited_message', 'callback_query'], drop_pending_updates: true });
