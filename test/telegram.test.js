@@ -167,17 +167,24 @@ test('confirmed phishing produces an unsafe-link mute, while ordinary links are 
   assert.equal(clean.runs.length, 0); assert.equal(clean.sent.length, 0);
 });
 
-test('3-tier command access restricts /db and notes to OWNER_IDS while /status works for all roles', async () => {
-  const f = fixture({ settings: { adminIds: new Set([10, 11, 12, 20]), ownerIds: new Set([20, 30]) } });
-  // Level 1 ordinary user gets their own /status card, but cannot view others or run /marks or /db
+test('4-tier command access restricts /db and notes to OWNER_IDS, grants sandbox to L3, and /status works for all roles', async () => {
+  const f = fixture({ settings: { adminIds: new Set([10, 11, 12, 20]), ownerIds: new Set([20, 30]), sandboxIds: new Set([40]) } });
+  // Level 4 ordinary user gets their own /status card, but cannot view others or run /marks or /db
   await f.update('/status', { from: { id: 5, first_name: 'Oleg', username: 'oleg' }, message_id: 11 });
-  assert(f.sent.at(-1)[1].includes('Уровень 1 — Обычный участник'));
+  assert(f.sent.at(-1)[1].includes('Уровень 4 — Обычный участник'));
   assert(f.sent.at(-1)[1].includes('Активные варны: 0 / 3'));
   await f.update('/status 10', { from: { id: 6 }, message_id: 111 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/marks', { from: { id: 7 }, message_id: 112 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
-  // Level 2 admin (id=10/11/12) can view target /status, but is blocked from /db on and /models
+  // Level 3 sandbox user gets sandbox flag without admin/owner rights
+  await f.update('/status', { from: { id: 40, first_name: 'Dev' }, message_id: 114 });
+  assert(f.sent.at(-1)[1].includes('Уровень 3 — Песочница'));
+  await f.update('/ai run python', { from: { id: 40 }, message_id: 115 });
+  assert.equal(f.runs.at(-1).hasSandbox, true);
+  assert.equal(f.runs.at(-1).isAdmin, false);
+  assert.equal(f.runs.at(-1).isOwner, false);
+  // Level 2 admin (id=10/11/12) can view target /status and use sandbox, but is blocked from /db on and /models
   await f.update('/status', { from: { id: 10 }, message_id: 113, reply_to_message: { from: { id: 5, first_name: 'Oleg', username: 'oleg' } } });
   assert(f.sent.at(-1)[1].includes('ID: 5'));
   await f.update('/db on', { from: { id: 11 }, message_id: 12 });
@@ -191,13 +198,80 @@ test('3-tier command access restricts /db and notes to OWNER_IDS while /status w
   // /help explains calling Tali via Тали/Tali/@username and minimal commands
   await f.update('/help', { from: { id: 9 }, message_id: 17 });
   assert(f.sent.at(-1)[1].includes('/report') && f.sent.at(-1)[1].includes('Тали'));
-  // Level 3 owner (id=30, not in adminIds) gets both isAdmin=true and isOwner=true
+  // Level 1 owner (id=30, not in adminIds) gets isOwner=true, isAdmin=true, hasSandbox=true
   await f.update('/ai hi', { from: { id: 30 }, message_id: 14 });
   assert.equal(f.runs.at(-1).isAdmin, true);
   assert.equal(f.runs.at(-1).isOwner, true);
-  // Level 2 admin (id=10) gets isAdmin=true and isOwner=false
+  assert.equal(f.runs.at(-1).hasSandbox, true);
+  // Level 2 admin (id=10) gets isAdmin=true, hasSandbox=true, isOwner=false
   await f.update('/ai hi', { from: { id: 10 }, message_id: 15 });
   assert.equal(f.runs.at(-1).isAdmin, true);
+  assert.equal(f.runs.at(-1).hasSandbox, true);
+  assert.equal(f.runs.at(-1).isOwner, false);
+});
+
+test('trusted ADMIN_SENDER_CHAT_IDS grant Level 2 (admin + sandbox) to anonymous group & channel senders, never to untrusted or auto-forwarded posts', async () => {
+  const f = fixture({
+    settings: {
+      allowedChats: new Set([-1002725067700]),
+      adminIds: new Set([10]),
+      ownerIds: new Set([20]),
+      adminSenderChatIds: new Set([-1002725067700, -1002783916744]),
+    },
+  });
+  // Trusted anonymous group admin (-1002725067700) -> Level 2
+  await f.update('тали проверь чат', {
+    chat: { id: -1002725067700, type: 'supergroup' },
+    message_id: 501,
+    from: { id: 1087968824, is_bot: true, username: 'GroupAnonymousBot' },
+    sender_chat: { id: -1002725067700, type: 'supergroup', title: 'Main Chat' },
+  });
+  assert.equal(f.runs.at(-1).isAdmin, true);
+  assert.equal(f.runs.at(-1).hasSandbox, true);
+  assert.equal(f.runs.at(-1).isOwner, false);
+  assert.equal(f.runs.at(-1).message.isTrustedAdminChat, true);
+
+  // Trusted channel sender (-1002783916744 via @Channel_Bot) -> Level 2
+  await f.update('тали запусти скрипт', {
+    chat: { id: -1002725067700, type: 'supergroup' },
+    message_id: 502,
+    from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
+    sender_chat: { id: -1002783916744, type: 'channel', title: 'Owner Channel' },
+  });
+  assert.equal(f.runs.at(-1).isAdmin, true);
+  assert.equal(f.runs.at(-1).hasSandbox, true);
+  assert.equal(f.runs.at(-1).isOwner, false);
+  assert.equal(f.runs.at(-1).message.senderChatId, -1002783916744);
+
+  // Trusted channel sender cannot access Level 1 /models
+  await f.update('/models', {
+    chat: { id: -1002725067700, type: 'supergroup' },
+    message_id: 503,
+    from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
+    sender_chat: { id: -1002783916744, type: 'channel', title: 'Owner Channel' },
+  });
+  assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
+
+  // Auto-forwarded channel post from trusted channel -> NO admin/sandbox privileges
+  await f.update('тали автопост', {
+    chat: { id: -1002725067700, type: 'supergroup' },
+    message_id: 504,
+    from: { id: 777000, is_bot: false, first_name: 'Telegram' },
+    sender_chat: { id: -1002783916744, type: 'channel', title: 'Owner Channel' },
+    is_automatic_forward: true,
+  });
+  assert.equal(f.runs.at(-1).isAdmin, false);
+  assert.equal(f.runs.at(-1).hasSandbox, false);
+
+  // Random user's personal channel (-1009999999999) -> Level 4 (NO privileges)
+  await f.update('тали привет от чужого канала', {
+    chat: { id: -1002725067700, type: 'supergroup' },
+    message_id: 505,
+    from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
+    sender_chat: { id: -1009999999999, type: 'channel', title: 'Random Channel' },
+  });
+  assert.equal(f.runs.at(-1).isAdmin, false);
+  assert.equal(f.runs.at(-1).hasSandbox, false);
   assert.equal(f.runs.at(-1).isOwner, false);
 });
 

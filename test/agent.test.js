@@ -74,9 +74,14 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     await agent.close();
     assert.equal(closed, 1);
 
-    // 3-tier RBAC: user (L1) gets web/context only; admin (L2) gets moderation but no DB/sandbox; owner (L3) gets everything.
+    // 4-tier RBAC:
+    // L4 (user): web/context only;
+    // L3 (sandbox): + sandbox tools (bash/files), no moderation/DB;
+    // L2 (admin + trusted ADMIN_SENDER_CHAT_IDS): + moderation + sandbox, no DB;
+    // L1 (owner): full control including admin_database.
     const rbacConfig = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
-      ADMIN_IDS: '10,20', OWNER_IDS: '20,30', ALLOWED_CHAT_IDS: '-1',
+      ADMIN_IDS: '10,20', OWNER_IDS: '20,30', SANDBOX_IDS: '40',
+      ADMIN_SENDER_CHAT_IDS: '-1002725067700,-1002783916744', ALLOWED_CHAT_IDS: '-1',
       LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
       LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test', SANDBOX_ENABLED: 'true' });
     const rbacAgent = new HarnessAgent({ config: rbacConfig, context, moderation: { ping: async () => ({ notified: true }) },
@@ -84,26 +89,34 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     const reqBefore = requests.length;
     const uMsg = { ...message, userId: 999, messageId: 21, text: '/ai hello', revision: 5 }; context.add(uMsg);
     await rbacAgent.run({ message: uMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false, isOwner: false });
+    const sMsg = { ...message, userId: 40, messageId: 211, text: '/ai run script', revision: 51 }; context.add(sMsg);
+    await rbacAgent.run({ message: sMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false, isOwner: false, hasSandbox: true });
     const aMsg = { ...message, userId: 10, messageId: 22, text: '/ai check', revision: 6 }; context.add(aMsg);
-    await rbacAgent.run({ message: aMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: false });
+    await rbacAgent.run({ message: aMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: false, hasSandbox: true });
     const oMsg = { ...message, userId: 30, messageId: 23, text: '/ai run bash', revision: 7 }; context.add(oMsg);
-    await rbacAgent.run({ message: oMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true });
+    await rbacAgent.run({ message: oMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: true, hasSandbox: true });
+    const chMsg = { ...message, userId: 136817688, anonymous: true, senderChatId: -1002783916744, isTrustedAdminChat: true, messageId: 231, text: '/ai channel admin check', revision: 71 }; context.add(chMsg);
+    await rbacAgent.run({ message: chMsg, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: true, isOwner: false, hasSandbox: true });
 
     const userTools = requests[reqBefore].tools.map((t) => t.function.name);
-    const adminTools = requests[reqBefore + 1].tools.map((t) => t.function.name);
-    const ownerTools = requests[reqBefore + 2].tools.map((t) => t.function.name);
+    const sandboxTools = requests[reqBefore + 1].tools.map((t) => t.function.name);
+    const adminTools = requests[reqBefore + 2].tools.map((t) => t.function.name);
+    const ownerTools = requests[reqBefore + 3].tools.map((t) => t.function.name);
+    const chAdminTools = requests[reqBefore + 4].tools.map((t) => t.function.name);
     assert.deepEqual(userTools.sort(), ['read_context', 'read_web', 'web_search']);
-    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation') && adminTools.includes('staff_moderate'));
-    assert(!adminTools.includes('admin_database') && !adminTools.includes('bash'));
+    assert(sandboxTools.includes('bash') && !sandboxTools.includes('staff_moderate') && !sandboxTools.includes('admin_database'));
+    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation') && adminTools.includes('staff_moderate') && adminTools.includes('bash'));
+    assert(!adminTools.includes('admin_database'));
     assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin') && ownerTools.includes('staff_moderate'));
-    const adminPayload = JSON.stringify(requests[reqBefore + 1].messages);
+    assert(chAdminTools.includes('staff_moderate') && chAdminTools.includes('bash') && !chAdminTools.includes('admin_database'));
+    const adminPayload = JSON.stringify(requests[reqBefore + 2].messages);
     assert(adminPayload.includes('currentTimeIso') && adminPayload.includes('moscowTime') && adminPayload.includes('requesterRole'));
 
     // System-level ban lock: automatic runs & non-ban admin requests never expose 'ban' in tool schemas;
-    // 'ban'/'unban' unlock ONLY when a configured admin/owner explicitly addresses Tali with a ban order.
+    // 'ban'/'unban' unlock ONLY when a configured admin/owner/trusted-chat explicitly addresses Tali with a ban order.
     const autoReqMod = requests[0].tools.find((t) => t.function.name === 'request_moderation');
     assert.deepEqual(autoReqMod.function.parameters.properties.action.enum, ['warn', 'mute', 'delete']);
-    const adminChatStaff = requests[reqBefore + 1].tools.find((t) => t.function.name === 'staff_moderate');
+    const adminChatStaff = requests[reqBefore + 2].tools.find((t) => t.function.name === 'staff_moderate');
     assert.deepEqual(adminChatStaff.function.parameters.properties.action.enum, ['mute', 'warn', 'unmute', 'clearwarns']);
 
     const banOrderMsg = { ...message, userId: 10, messageId: 24, text: 'Тали, забань этого спамера', authoredText: 'Тали, забань этого спамера', revision: 8 };

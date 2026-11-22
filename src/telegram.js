@@ -32,18 +32,26 @@ export function normalizeMessage(raw) {
   const media = raw.photo ? { kind: 'photo' } : raw.document ? { kind: 'document' } : raw.voice ? { kind: 'voice', duration: raw.voice.duration } : undefined;
   const replyRaw = raw.reply_to_message;
   const replyTextRaw = replyRaw ? String(replyRaw.text || replyRaw.caption || '').trim() : '';
+  const senderChatId = Number.isSafeInteger(raw.sender_chat?.id) ? raw.sender_chat.id : null;
+  const displayName = raw.sender_chat?.title
+    ? String(raw.sender_chat.title).slice(0, 100)
+    : [raw.from?.first_name, raw.from?.last_name].filter(Boolean).join(' ').slice(0, 100);
+  const displayUsername = (raw.sender_chat?.username || raw.from?.username)?.slice(0, 32);
   return {
     chatId: raw.chat.id, chatType: raw.chat?.type || 'group', userId: raw.from?.id || 0, messageId: raw.message_id,
     threadId: raw.message_thread_id || 0, timestamp: raw.date * 1000, editedAt: raw.edit_date ? raw.edit_date * 1000 : undefined,
-    text: text.slice(0, 12000), name: [raw.from?.first_name, raw.from?.last_name].filter(Boolean).join(' ').slice(0, 100),
+    text: text.slice(0, 12000), name: displayName,
     replyToUserId: replyRaw?.from?.id,
     ...(Number.isSafeInteger(replyRaw?.message_id) ? { replyToMessageId: replyRaw.message_id } : {}),
     ...(replyTextRaw ? { replyToText: replyTextRaw.slice(0, 600) } : {}),
-    username: raw.from?.username?.slice(0, 32),
+    username: displayUsername,
     mentionedUserIds: mentions, mentionedUsernames, hasMentions: mentions.length > 0 || mentionedUsernames.length > 0,
     urls, media, forwarded: Boolean(raw.forward_origin), authoredText: outsideQuotes(text, entities).slice(0, 12000), isBot: Boolean(raw.from?.is_bot),
     // Anonymous/sender-chat messages must never borrow privileges from from.id.
+    // Trusted chat/channel IDs are verified explicitly against ADMIN_SENDER_CHAT_IDS.
     anonymous: Boolean(raw.sender_chat),
+    ...(senderChatId !== null ? { senderChatId } : {}),
+    ...(raw.is_automatic_forward ? { isAutomaticForward: true } : {}),
   };
 }
 
@@ -340,14 +348,23 @@ export class TelegramController {
     this.bot.on(['message', 'edited_message'], async (ctx) => {
       const raw = ctx.message || ctx.editedMessage;
       const isGroupAnonymousBot = raw.from?.id === 1087968824 && raw.sender_chat?.id === raw.chat?.id;
-      if (!raw.from || (raw.from.is_bot && !isGroupAnonymousBot)) return;
+      const isChannelSenderBot = raw.from?.id === 136817688 && raw.sender_chat?.type === 'channel';
+      if (!raw.from || (raw.from.is_bot && !isGroupAnonymousBot && !isChannelSenderBot)) return;
       const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
       const isPrivateOwner = raw.chat.type === 'private' && !raw.sender_chat && effectiveOwners.has(raw.from.id);
       if (!this.config.allowedChats.has(raw.chat.id) && !isPrivateOwner) return;
       const message = normalizeMessage(raw);
       message.revision = ++this.sequence;
+      const isTrustedAdminChat = Boolean(
+        !message.isAutomaticForward
+        && Number.isSafeInteger(message.senderChatId)
+        && this.config.adminSenderChatIds?.has(message.senderChatId),
+      );
+      message.isTrustedAdminChat = isTrustedAdminChat;
       message.isOwner = !message.anonymous && effectiveOwners.has(message.userId);
-      message.isAdmin = !message.anonymous && (message.isOwner || this.config.adminIds.has(message.userId));
+      message.isAdmin = message.isOwner || isTrustedAdminChat || (!message.anonymous && this.config.adminIds.has(message.userId));
+      message.hasSandbox = message.isAdmin || (!message.anonymous && Boolean(this.config.sandboxIds?.has(message.userId)));
+      message.accessLevel = message.isOwner ? 1 : message.isAdmin ? 2 : message.hasSandbox ? 3 : 4;
       // Owner pending input for /models inline editor (works safely in private DM or group; auto-deletes secrets).
       if (message.isOwner && !raw.edit_date && this.modelManager?.hasPendingInput?.(message.chatId, message.userId) && !message.text.startsWith('/')) {
         this.launch(async () => {
@@ -405,6 +422,7 @@ export class TelegramController {
           explicit: true,
           isAdmin: true,
           isOwner: true,
+          hasSandbox: true,
           replacesActive: false,
           isCurrent: () => this.context.isCurrent(message),
         }));
@@ -442,7 +460,7 @@ export class TelegramController {
       const decision = preservePendingReview(previousPending?.decision || previousActive?.decision,
         this.detector.observe(message), message.messageId, message.timestamp);
       const run = { message, decision, explicit: explicit && !knownCommand, isAdmin: message.isAdmin, isOwner: message.isOwner,
-        replacesActive: Boolean(previousActive), isCurrent: () => this.context.isCurrent(message) };
+        hasSandbox: message.hasSandbox, replacesActive: Boolean(previousActive), isCurrent: () => this.context.isCurrent(message) };
       if (decision.deterministicAction) {
         const evidence = decision.deterministicAction.evidenceMessageIds.map((id) => this.context.getMessage(message.chatId, id));
         run.isEvidenceCurrent = () => evidence.length > 0 && evidence.every((row) => row && this.context.isCurrent(row));
@@ -840,40 +858,48 @@ export class TelegramController {
     }
   }
 
-  roleInfo(userId) {
+  roleInfo(userId, { senderChatId = null, isTrustedAdminChat = false } = {}) {
     const effectiveOwners = this.config.ownerIds?.size ? this.config.ownerIds : this.config.adminIds;
-    if (effectiveOwners.has(userId)) {
+    if (!senderChatId && effectiveOwners.has(userId)) {
       return {
-        level: 3,
-        title: 'Уровень 3 — Владелец бота',
-        rights: 'полный доступ (модерация через Тали, /models, /context, /db, sandbox-инструменты, иммунитет от детектора и санкций)',
+        level: 1,
+        title: 'Уровень 1 — Полный контроль (Владелец)',
+        rights: 'полный доступ (модерация через Тали, песочница + файлы, /models, /context, /db, иммунитет от детектора и санкций)',
       };
     }
-    if (this.config.adminIds.has(userId)) {
+    if (isTrustedAdminChat || (Number.isSafeInteger(senderChatId) && this.config.adminSenderChatIds?.has(senderChatId)) || (!senderChatId && this.config.adminIds.has(userId))) {
       return {
         level: 2,
-        title: 'Уровень 2 — Администратор',
-        rights: 'модерация участников через Тали (мут/варн/бан/размут), подтверждение санкций, /status, /marks, защита от автомутов',
+        title: 'Уровень 2 — Администратор + Песочница',
+        rights: 'модерация участников через Тали (мут/варн/бан/размут), песочница + файлы, подтверждение санкций, /status, /marks, защита от автомутов',
+      };
+    }
+    if (!senderChatId && this.config.sandboxIds?.has(userId)) {
+      return {
+        level: 3,
+        title: 'Уровень 3 — Песочница',
+        rights: 'общение с Тали, веб-поиск, песочница (bash/файлы/send_file), /status (свой профиль), /report, /help',
       };
     }
     return {
-      level: 1,
-      title: 'Уровень 1 — Обычный участник',
-      rights: 'общение с Тали (Тали/Tali/@username/реплай), /status (свой профиль), /report, /help',
+      level: 4,
+      title: 'Уровень 4 — Обычный участник',
+      rights: 'базовое общение с Тали (Тали/Tali/@username/реплай), /status (свой профиль), /report, /help',
     };
   }
 
   formatUserStatus(chatId, userId, fallback = {}) {
-    const role = this.roleInfo(userId);
+    const role = this.roleInfo(userId, { senderChatId: fallback.senderChatId ?? null, isTrustedAdminChat: Boolean(fallback.isTrustedAdminChat) });
+    const displayId = fallback.senderChatId ?? userId;
     const profile = typeof this.database?.getUserProfile === 'function'
       ? this.database.getUserProfile(chatId, userId)
       : { userId, username: null, displayName: null, firstSeen: null, lastSeen: null, messageCount: 0, totalWarns: 0, totalMutes: 0, totalBans: 0, mutedUntil: null, activeWarnings: [], recentSanctions: [] };
     const warnings = typeof this.moderation?.warnings === 'function'
       ? this.moderation.warnings(chatId, userId)
       : (profile.activeWarnings || []);
-    const name = profile.displayName || fallback.name || `Пользователь ${userId}`;
-    const uname = profile.username || fallback.username;
-    const header = uname ? `${name} (@${uname}, ID: ${userId})` : `${name} (ID: ${userId})`;
+    const name = fallback.senderChatId ? (fallback.name || `Чат/канал ${displayId}`) : (profile.displayName || fallback.name || `Пользователь ${userId}`);
+    const uname = fallback.senderChatId ? fallback.username : (profile.username || fallback.username);
+    const header = uname ? `${name} (@${uname}, ID: ${displayId})` : `${name} (ID: ${displayId})`;
     const statusLine = profile.mutedUntil ? `Мут до ${formatDateRu(profile.mutedUntil)}` : 'Активен';
     const lines = [
       `Профиль: ${header}`,
@@ -947,7 +973,11 @@ export class TelegramController {
     }
     if (name === 'status') {
       let targetId = message.userId;
-      let fallback = { name: message.name, username: message.username };
+      let fallback = {
+        name: message.name,
+        username: message.username,
+        ...(message.senderChatId ? { senderChatId: message.senderChatId, isTrustedAdminChat: message.isTrustedAdminChat } : {}),
+      };
       const arg = args.trim();
       const repliedUser = raw.reply_to_message?.from;
       const wantsOther = Boolean((repliedUser && !raw.reply_to_message?.sender_chat && repliedUser.id !== message.userId) || arg);

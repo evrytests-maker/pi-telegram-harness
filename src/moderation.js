@@ -11,8 +11,11 @@ const EXPLICIT_BAN_RE = /(?:^|[^\p{L}\p{N}_])(забан\p{L}*|бан|бань|�
  * (ADMIN_IDS or OWNER_IDS) explicitly addresses Tali with an unquoted ban/unban order.
  */
 export function canUnlockBan(run, isStaff) {
-  if (!run?.explicit || !run?.isAdmin || run.message?.anonymous) return false;
-  if (typeof isStaff === 'function' && !isStaff(run.message?.userId)) return false;
+  if (!run?.explicit || !run?.isAdmin) return false;
+  const trustedSender = Boolean(run.message?.isTrustedAdminChat && Number.isSafeInteger(run.message?.senderChatId) && run.message.senderChatId < 0);
+  if (run.message?.anonymous && !trustedSender) return false;
+  const actorId = trustedSender ? run.message.senderChatId : run.message?.userId;
+  if (typeof isStaff === 'function' && !isStaff(actorId)) return false;
   const authored = String(run.message?.authoredText ?? run.message?.text ?? '');
   return EXPLICIT_BAN_RE.test(authored);
 }
@@ -66,8 +69,12 @@ export class Moderation {
     return Boolean(this.config.ownerIds?.has(userId));
   }
 
-  isStaff(userId) {
-    return this.config.adminIds.has(userId) || this.isOwner(userId);
+  isTrustedAdminChat(senderChatId) {
+    return Number.isSafeInteger(senderChatId) && senderChatId < 0 && Boolean(this.config.adminSenderChatIds?.has(senderChatId));
+  }
+
+  isStaff(actorId) {
+    return this.config.adminIds.has(actorId) || this.isOwner(actorId) || this.isTrustedAdminChat(actorId);
   }
 
   async assertTarget(chatId, userId) {
@@ -326,10 +333,16 @@ export class Moderation {
   }
 
   async staffModerate(run, { action, userId, seconds = null, untilIso = null, reason } = {}) {
-    if (!run.explicit || !run.isAdmin || run.message?.anonymous) {
+    const trustedSender = Boolean(
+      run.message?.isTrustedAdminChat
+      && !run.message?.isAutomaticForward
+      && this.isTrustedAdminChat(run.message?.senderChatId),
+    );
+    if (!run.explicit || !run.isAdmin || (run.message?.anonymous && !trustedSender)) {
       throw new Error('Прямая модерация через Тали доступна только администраторам (ADMIN_IDS) и владельцу (OWNER_IDS).');
     }
-    this.requireAdmin(run.message.userId);
+    const actorId = trustedSender ? run.message.senderChatId : run.message.userId;
+    this.requireAdmin(actorId);
     if ((action === 'ban' || action === 'unban') && !canUnlockBan(run, (id) => this.isStaff(id))) {
       throw new Error('Бан заблокирован на уровне системы: требуется прямое обращение от администратора (ADMIN_IDS) или владельца (OWNER_IDS) с явной командой бана.');
     }
@@ -340,7 +353,7 @@ export class Moderation {
     return this.adminAction({
       chatId: run.message.chatId,
       userId,
-      actorId: run.message.userId,
+      actorId,
       action,
       seconds,
       untilIso,

@@ -225,16 +225,29 @@ export class HarnessAgent {
     const { contextLimit, maxOut: baseMaxOut } = this._budgetContext(active);
     const maxOut = emergencyMode ? Math.min(baseMaxOut, 1024) : baseMaxOut;
     run.isCurrent = () => this.context.isCurrent(run.message);
-    // 3-tier access control:
-    // Level 1 (user): casual chat + web_search/read_web/read_context only (no moderation or sandbox tools on explicit /ai).
-    // Level 2 (admin): + moderation tools/commands (no SQL DB or sandbox bash/files).
-    // Level 3 (owner): full access including admin_database and Pi sandbox tools.
+    // 4-tier access control:
+    // Level 1 (owner): full control (moderation, /models, /context, /db, admin_database, sandbox + send_file).
+    // Level 2 (admin + trusted ADMIN_SENDER_CHAT_IDS): moderation + sandbox + send_file (no SQL DB or /models).
+    // Level 3 (sandbox, SANDBOX_IDS): sandbox + send_file + web/context only (no moderation or SQL DB).
+    // Level 4 (user): minimal access — casual chat + read_context/web_search/read_web only.
+    const isTrustedAdminChat = Boolean(
+      !run.message.isAutomaticForward
+      && Number.isSafeInteger(run.message.senderChatId)
+      && c.adminSenderChatIds?.has(run.message.senderChatId),
+    );
     const isOwner = !run.message.anonymous && (run.isOwner === true
       || (run.isOwner === undefined && run.isAdmin === true
         && (!c.configuredOwnerIds?.size || Boolean(c.ownerIds?.has(run.message.userId)))));
-    const isAdmin = !run.message.anonymous && (isOwner || Boolean(run.isAdmin));
-    const requesterRole = isOwner ? 'owner' : isAdmin ? 'admin' : 'user';
-    const banUnlocked = canUnlockBan({ ...run, isAdmin }, (id) => c.adminIds.has(id) || Boolean(c.ownerIds?.has(id)));
+    const isAdmin = isOwner || isTrustedAdminChat || (!run.message.anonymous && Boolean(run.isAdmin));
+    const hasSandbox = isAdmin || (!run.message.anonymous && (run.hasSandbox === true || Boolean(c.sandboxIds?.has(run.message.userId))));
+    const accessLevel = isOwner ? 1 : isAdmin ? 2 : hasSandbox ? 3 : 4;
+    const requesterRole = isOwner ? 'owner' : isAdmin ? 'admin' : hasSandbox ? 'sandbox' : 'user';
+    const staffCheck = (id) => c.adminIds.has(id) || Boolean(c.ownerIds?.has(id)) || Boolean(c.adminSenderChatIds?.has(id));
+    const banUnlocked = canUnlockBan({
+      ...run,
+      isAdmin,
+      message: { ...run.message, isTrustedAdminChat },
+    }, staffCheck);
     const tools = [
       tool('read_context', {
         limit: number(1, c.CONTEXT_MAX_MESSAGES), before: number(1, Number.MAX_SAFE_INTEGER),
@@ -289,7 +302,12 @@ export class HarnessAgent {
           seconds: number(30, 31536000),
           untilIso: string(64),
           reason: string(500),
-        }, ['action', 'userId'], (args) => this.moderation.staffModerate({ ...run, isAdmin, isOwner }, args)),
+        }, ['action', 'userId'], (args) => this.moderation.staffModerate({
+          ...run,
+          isAdmin,
+          isOwner,
+          message: { ...run.message, isTrustedAdminChat },
+        }, args)),
       );
     }
     if (!emergencyMode && run.explicit && isOwner) {
@@ -297,10 +315,10 @@ export class HarnessAgent {
       tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
     }
     const encoder = get_encoding('cl100k_base');
-    // Sandbox workspace task tools (bash/files) are restricted strictly to explicit owner requests.
+    // Sandbox workspace task tools (bash/files/send_file) are available to explicit Level 1..3 requests.
     // Sessions persist across turns in the same chat until idle timeout or explicit reset.
     const chatKey = `${run.message.chatId}:${run.message.threadId || 0}`;
-    const allowedPi = (!emergencyMode && run.explicit && isOwner) ? allowedPiTools(c) : [];
+    const allowedPi = (!emergencyMode && run.explicit && hasSandbox) ? allowedPiTools(c) : [];
     const cachedPiSessionId = allowedPi.length ? this.piSessions.get(chatKey) : undefined;
     const pi = await createPiTools({
       worker: this.worker,
@@ -365,10 +383,12 @@ export class HarnessAgent {
     const buildPayload = (rows) => JSON.stringify({
       trustedServerMetadata: {
         invocation: emergencyMode ? 'emergency_parallel' : (run.explicit ? 'explicit_request' : 'situation_detector'),
-        requesterId: run.message.userId,
+        requesterId: isTrustedAdminChat ? run.message.senderChatId : run.message.userId,
         requesterRole,
+        accessLevel,
         requesterIsConfiguredAdmin: isAdmin,
         requesterIsOwner: isOwner,
+        requesterHasSandbox: hasSandbox,
         banToolsUnlocked: banUnlocked,
         chatId: run.message.chatId,
         replyToUserId: Number.isSafeInteger(run.message.replyToUserId) ? run.message.replyToUserId : null,
