@@ -507,19 +507,13 @@ export class HarnessAgent {
             throw new Error('Context token budget exceeded; ask for less context');
           }
           const retryDelayMs = emergencyMode ? Math.min(c.LLM_RETRY_DELAY_MS ?? 1000, 500) : (c.LLM_RETRY_DELAY_MS ?? 1000);
-          const firstChunkTimeoutMs = emergencyMode
-            ? Math.min(c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000, 15000)
-            : (c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 90000);
-          const stallTimeoutMs = emergencyMode
-            ? Math.min(c.LLM_STALL_TIMEOUT_MS ?? 45000, 12000)
-            : (c.LLM_STALL_TIMEOUT_MS ?? 45000);
           return streamWithRetry({
             model: m,
             outerSignal: options?.signal,
             maxRetries,
             retryDelayMs,
-            firstChunkTimeoutMs,
-            stallTimeoutMs,
+            firstChunkTimeoutMs: 0,
+            stallTimeoutMs: 0,
             logger: this.logger,
             logContext: {
               chatId: run.message.chatId,
@@ -532,7 +526,7 @@ export class HarnessAgent {
               streamText = '';
               thinkingEmitted = false;
               if (retryHeadroomMs > 0 && retries <= maxRetries) {
-                resetRunTimer(Math.max(firstChunkTimeoutMs + (info?.delayMs || 0) + 2000, retryHeadroomMs));
+                resetRunTimer(Math.max(baseRunTimeoutMs, (info?.delayMs || 0) + 2000, retryHeadroomMs));
               }
               emitProgress?.({ type: 'retry', ...info });
             },
