@@ -118,10 +118,25 @@ test('PiModelManager inherits .env API key for matching models.json provider bas
     const vilao = providers.find((p) => p.id === 'vilao');
     assert(vilao);
     assert.equal(vilao.hasApiKey, true);
+    assert.equal(providers.some((p) => p.id === 'custom'), false);
     assert.equal(mgr.getActive().model.provider, 'vilao');
     assert.equal(mgr.getActive().model.id, 'gpt-4.1-mini');
     assert.equal(mgr.getActive().isPiManaged, true);
     assert(mgr.getSupportedThinkingLevelsForActive().includes('high'));
+
+    // Also matches anthropic-messages provider without /v1 suffix against .env /v1 URL (no ghost custom provider)
+    await mgr.writeModelsJson({
+      providers: {
+        sekret: {
+          baseUrl: 'https://api.vilao.ai',
+          api: 'anthropic-messages',
+          models: [{ id: 'gpt-4.1-mini', name: 'gpt-4.1-mini', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 }],
+        },
+      },
+    });
+    const providersAnthropic = await mgr.listProviders();
+    assert.equal(providersAnthropic.some((p) => p.id === 'custom'), false);
+    assert.equal(mgr.getActive().model.provider, 'sekret');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

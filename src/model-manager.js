@@ -54,6 +54,12 @@ export function normalizeBaseUrl(url, api = 'openai-completions') {
   return trimmed.replace(/\/chat\/completions$/iu, '');
 }
 
+function sameBaseEndpoint(a, b) {
+  const na = normalizeBaseUrl(a, 'anthropic-messages');
+  const nb = normalizeBaseUrl(b, 'anthropic-messages');
+  return Boolean(na && nb && na === nb);
+}
+
 /**
  * Thin wrapper over official Pi ModelRuntime + SettingsManager.
  * Stores custom providers/models in standard Pi models.json, credentials in auth.json,
@@ -152,7 +158,7 @@ export class PiModelManager {
       const envUrl = normalizeBaseUrl(c.LLM_BASE_URL, c.LLM_API);
       let matchedProviderWithModel = false;
       for (const [pid, prov] of Object.entries(raw.providers || {})) {
-        if (normalizeBaseUrl(prov?.baseUrl, prov?.api || c.LLM_API) === envUrl) {
+        if (sameBaseEndpoint(prov?.baseUrl, envUrl)) {
           if (!prov.apiKey && c.LLM_API_KEY) {
             await this.runtime.setRuntimeApiKey(pid, c.LLM_API_KEY).catch(() => {});
           }
@@ -174,6 +180,8 @@ export class PiModelManager {
             ...(Object.keys(c.llmCompat || {}).length ? { compat: c.llmCompat } : {}),
           }],
         });
+      } else if (!raw.providers?.custom && matchedProviderWithModel) {
+        this.runtime.unregisterProvider?.('custom');
       }
     } else if (c.LLM_PROVIDER && c.LLM_API_KEY && !this.runtime.hasConfiguredAuth(c.LLM_PROVIDER)) {
       await this.runtime.setRuntimeApiKey(c.LLM_PROVIDER, c.LLM_API_KEY).catch(() => {});
@@ -553,7 +561,7 @@ export class PiModelManager {
       const envUrl = normalizeBaseUrl(this.config.LLM_BASE_URL, this.config.LLM_API);
       const raw = this.readModelsJson();
       for (const [pid, prov] of Object.entries(raw.providers || {})) {
-        if (normalizeBaseUrl(prov?.baseUrl, prov?.api || this.config.LLM_API) === envUrl) {
+        if (sameBaseEndpoint(prov?.baseUrl, envUrl)) {
           const matched = this.runtime.getModel(pid, this.config.LLM_MODEL);
           if (matched && (prov.apiKey || this.runtime.hasConfiguredAuth(pid))) {
             return {

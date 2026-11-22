@@ -149,8 +149,9 @@ export class ProviderHealthMonitor {
       if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) continue;
       let fallbackKey = typeof prov?.apiKey === 'string' ? prov.apiKey.trim() : '';
       if (!fallbackKey && this.config?.LLM_BASE_URL && this.config?.LLM_API_KEY) {
-        const envUrl = normalizeBaseUrl(this.config.LLM_BASE_URL, this.config.LLM_API || api);
-        if (envUrl === baseUrl) fallbackKey = String(this.config.LLM_API_KEY).trim();
+        const envRoot = normalizeBaseUrl(this.config.LLM_BASE_URL, 'anthropic-messages');
+        const targetRoot = normalizeBaseUrl(baseUrl, 'anthropic-messages');
+        if (envRoot && envRoot === targetRoot) fallbackKey = String(this.config.LLM_API_KEY).trim();
       }
       const apiKey = await this._resolveApiKey(id, fallbackKey);
       targets.set(id, { id, api, baseUrl, apiKey, editable: true });
