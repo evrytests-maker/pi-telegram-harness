@@ -2,10 +2,105 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { createModelRuntime } from './agent.js';
 
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+
+const CANONICAL_CATALOG_PROVIDERS = [
+  'openai', 'anthropic', 'google', 'kimi-coding', 'zai', 'deepseek',
+  'xai', 'mistral', 'opencode', 'opencode-go', 'openrouter', 'azure',
+  'cloudflare-ai-gateway', 'github-copilot', 'vercel-ai-gateway',
+];
+
+let _builtinCatalogCache = null;
+function getBuiltinCatalogModels() {
+  if (!_builtinCatalogCache) {
+    _builtinCatalogCache = builtinModels().getModels();
+  }
+  return _builtinCatalogCache;
+}
+
+function catalogProviderRank(provider) {
+  const idx = CANONICAL_CATALOG_PROVIDERS.indexOf(provider);
+  return idx >= 0 ? idx : CANONICAL_CATALOG_PROVIDERS.length;
+}
+
+function modelHasExtendedThinking(map) {
+  if (!map || typeof map !== 'object') return false;
+  return Boolean((typeof map.xhigh === 'string' && map.xhigh) || (typeof map.max === 'string' && map.max));
+}
+
+/**
+ * Resolves Pi's own built-in catalog thinkingLevelMap for custom/proxy model definitions
+ * whose provider ID differs from the canonical Pi catalog provider (or overrides a catalog provider).
+ * Returns null if the model is not in Pi's catalog (never fabricates levels).
+ */
+export function resolvePiCatalogThinking(providerId, modelId, api = '') {
+  const pid = String(providerId || '').trim().toLowerCase();
+  const mid = String(modelId || '').trim().toLowerCase();
+  if (!mid) return null;
+  const catalog = getBuiltinCatalogModels();
+
+  const pickBest = (candidates) => {
+    const withMap = candidates.filter((m) => m.reasoning && m.thinkingLevelMap && Object.keys(m.thinkingLevelMap).length > 0);
+    if (!withMap.length) return null;
+    withMap.sort((a, b) => {
+      const rankDiff = catalogProviderRank(a.provider) - catalogProviderRank(b.provider);
+      if (rankDiff !== 0) return rankDiff;
+      const apiDiff = (a.api === api ? 0 : 1) - (b.api === api ? 0 : 1);
+      if (apiDiff !== 0) return apiDiff;
+      return b.id.localeCompare(a.id, undefined, { numeric: true });
+    });
+    return {
+      thinkingLevelMap: { ...withMap[0].thinkingLevelMap },
+      forceAdaptiveThinking: Boolean(
+        api === 'anthropic-messages'
+        && (withMap[0].compat?.forceAdaptiveThinking === true || modelHasExtendedThinking(withMap[0].thinkingLevelMap)),
+      ),
+      source: `${withMap[0].provider}/${withMap[0].id}`,
+    };
+  };
+
+  // 1. Exact provider + modelId match in Pi catalog (e.g. kimi-coding/k3.1-pro)
+  const exactProv = catalog.find((m) => m.provider.toLowerCase() === pid && m.id.toLowerCase() === mid);
+  if (exactProv?.reasoning && exactProv.thinkingLevelMap) {
+    return {
+      thinkingLevelMap: { ...exactProv.thinkingLevelMap },
+      forceAdaptiveThinking: Boolean(
+        api === 'anthropic-messages'
+        && (exactProv.compat?.forceAdaptiveThinking === true || modelHasExtendedThinking(exactProv.thinkingLevelMap)),
+      ),
+      source: `${exactProv.provider}/${exactProv.id}`,
+    };
+  }
+
+  // 2. Exact modelId (or provider-prefixed suffix /<id> or .<id>) across Pi's canonical catalog
+  const exactIdMatches = catalog.filter((m) => {
+    const cid = m.id.toLowerCase();
+    return cid === mid || cid.endsWith(`/${mid}`) || cid.endsWith(`.${mid}`);
+  });
+  const exactPick = pickBest(exactIdMatches);
+  if (exactPick) return exactPick;
+
+  // 3. Version-sibling family match for newer minor versions of known Pi catalog families
+  //    (e.g. gpt-6.2-sol -> openai/gpt-6.1-sol, gemini-4-neon -> google/gemini-4-argon)
+  const gptMatch = /^(gpt-\d+)(?:\.\d+)?-(luna|sol|astra|terra|cyber)$/.exec(mid);
+  if (gptMatch) {
+    const [, major, family] = gptMatch;
+    const sibling = pickBest(catalog.filter((m) => m.provider === 'openai' && m.id.toLowerCase().startsWith(major) && m.id.toLowerCase().endsWith(`-${family}`)))
+      || pickBest(catalog.filter((m) => m.provider === 'openai' && m.id.toLowerCase().startsWith(major)));
+    if (sibling) return sibling;
+  }
+  const geminiMatch = /^(gemini-\d+)(?:\.\d+)?-[a-z0-9-]+$/.exec(mid);
+  if (geminiMatch) {
+    const [, major] = geminiMatch;
+    const sibling = pickBest(catalog.filter((m) => m.provider === 'google' && m.id.toLowerCase().startsWith(major)));
+    if (sibling) return sibling;
+  }
+  return null;
+}
 
 export const DEFAULT_SESSION_SETTINGS = {
   maxContextTokens: 48000,      // integer 2000..500000, or 0 for 'auto'
@@ -138,10 +233,11 @@ export class PiModelManager {
   async _registerEnvFallback({ migrateLegacyVision = false } = {}) {
     const c = this.config;
     const raw = this.readModelsJson();
-    // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages)
-    // and upgrade legacy custom models created with hardcoded text-only input so multimodal vision works out of the box.
+    // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages),
+    // upgrade legacy custom models with text-only input so multimodal vision works out of the box,
+    // and inherit Pi built-in catalog thinkingLevelMap for known catalog models on custom/proxy providers.
     let repaired = false;
-    for (const prov of Object.values(raw.providers || {})) {
+    for (const [pid, prov] of Object.entries(raw.providers || {})) {
       if (prov?.api === 'anthropic-messages' && typeof prov.baseUrl === 'string') {
         const normalized = normalizeBaseUrl(prov.baseUrl, 'anthropic-messages');
         if (normalized && normalized !== prov.baseUrl) {
@@ -151,8 +247,23 @@ export class PiModelManager {
       }
       if (migrateLegacyVision && Array.isArray(prov?.models)) {
         for (const m of prov.models) {
-          if (m && (!Array.isArray(m.input) || (m.input.length === 1 && m.input[0] === 'text'))) {
+          if (!m) continue;
+          if (!Array.isArray(m.input) || (m.input.length === 1 && m.input[0] === 'text')) {
             m.input = ['text', 'image'];
+            repaired = true;
+          }
+          const effectiveApi = m.api || prov.api || '';
+          if (m.reasoning && !m.thinkingLevelMap) {
+            const cat = resolvePiCatalogThinking(pid, m.id, effectiveApi);
+            if (cat?.thinkingLevelMap) {
+              m.thinkingLevelMap = cat.thinkingLevelMap;
+              if (cat.forceAdaptiveThinking && m.compat?.forceAdaptiveThinking !== true) {
+                m.compat = { ...(m.compat && typeof m.compat === 'object' ? m.compat : {}), forceAdaptiveThinking: true };
+              }
+              repaired = true;
+            }
+          } else if (m.reasoning && effectiveApi === 'anthropic-messages' && modelHasExtendedThinking(m.thinkingLevelMap) && m.compat?.forceAdaptiveThinking !== true) {
+            m.compat = { ...(m.compat && typeof m.compat === 'object' ? m.compat : {}), forceAdaptiveThinking: true };
             repaired = true;
           }
         }
@@ -786,6 +897,17 @@ export class PiModelManager {
         delete updated.thinkingLevelMap;
       } else if (patch.thinkingLevelMap && typeof patch.thinkingLevelMap === 'object' && !Array.isArray(patch.thinkingLevelMap)) {
         updated.thinkingLevelMap = { ...patch.thinkingLevelMap };
+      } else if (updated.reasoning && !updated.thinkingLevelMap) {
+        const cat = resolvePiCatalogThinking(pid, mid, nextApi || provider.api || '');
+        if (cat?.thinkingLevelMap) {
+          updated.thinkingLevelMap = cat.thinkingLevelMap;
+          if (cat.forceAdaptiveThinking) {
+            updated.compat = { ...(updated.compat && typeof updated.compat === 'object' ? updated.compat : {}), forceAdaptiveThinking: true };
+          }
+        }
+      }
+      if (updated.reasoning && (nextApi || provider.api) === 'anthropic-messages' && modelHasExtendedThinking(updated.thinkingLevelMap)) {
+        updated.compat = { ...(updated.compat && typeof updated.compat === 'object' ? updated.compat : {}), forceAdaptiveThinking: true };
       }
       if (!Number.isSafeInteger(updated.contextWindow) || updated.contextWindow < 4096 || updated.contextWindow > 2000000) {
         throw new Error('contextWindow: целое число от 4096 до 2000000.');
@@ -808,15 +930,34 @@ export class PiModelManager {
     return this._withModelsLock(async () => {
       const data = this.readModelsJson();
       const added = [];
+      let updatedExisting = false;
       for (const [pid, remoteModels] of Object.entries(discoveredByProvider)) {
         const provider = data.providers?.[pid];
         if (!provider || !Array.isArray(remoteModels) || !remoteModels.length) continue;
         provider.models ||= [];
-        const existingIds = new Set(provider.models.map((m) => m.id));
+        const existingById = new Map(provider.models.map((m) => [m.id, m]));
         for (const item of remoteModels) {
-          if (provider.models.length >= maxModelsPerProvider) break;
           const mid = String(item?.id || '').trim();
-          if (!mid || mid.length > 128 || existingIds.has(mid)) continue;
+          if (!mid || mid.length > 128) continue;
+          const discoveredMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === 'object' && !Array.isArray(item.thinkingLevelMap)
+            ? { ...item.thinkingLevelMap }
+            : undefined;
+          const existing = existingById.get(mid);
+          if (existing) {
+            const effectiveApi = existing.api || provider.api || '';
+            if (existing.reasoning && !existing.thinkingLevelMap) {
+              const resolvedMap = discoveredMap || resolvePiCatalogThinking(pid, mid, effectiveApi)?.thinkingLevelMap;
+              if (resolvedMap) {
+                existing.thinkingLevelMap = resolvedMap;
+                if (effectiveApi === 'anthropic-messages' && modelHasExtendedThinking(resolvedMap) && existing.compat?.forceAdaptiveThinking !== true) {
+                  existing.compat = { ...(existing.compat && typeof existing.compat === 'object' ? existing.compat : {}), forceAdaptiveThinking: true };
+                }
+                updatedExisting = true;
+              }
+            }
+            continue;
+          }
+          if (provider.models.length >= maxModelsPerProvider) break;
           const cw = Number.isSafeInteger(item.contextWindow) && item.contextWindow >= 4096 && item.contextWindow <= 2000000
             ? item.contextWindow
             : 128000;
@@ -825,23 +966,26 @@ export class PiModelManager {
             : 16384;
           const input = Array.isArray(item.input) && item.input.length ? item.input : ['text', 'image'];
           const reasoning = item.reasoning !== false;
-          const thinkingLevelMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === 'object' && !Array.isArray(item.thinkingLevelMap)
-            ? { ...item.thinkingLevelMap }
-            : undefined;
-          provider.models.push({
+          const effectiveApi = provider.api || '';
+          const catalogInfo = reasoning && !discoveredMap ? resolvePiCatalogThinking(pid, mid, effectiveApi) : null;
+          const thinkingLevelMap = discoveredMap || catalogInfo?.thinkingLevelMap;
+          const needsAdaptive = Boolean(reasoning && effectiveApi === 'anthropic-messages' && modelHasExtendedThinking(thinkingLevelMap));
+          const entry = {
             id: mid,
             name: String(item.name || mid).trim() || mid,
             reasoning,
             ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+            ...(needsAdaptive ? { compat: { forceAdaptiveThinking: true } } : {}),
             input,
             contextWindow: cw,
             maxTokens: mt,
-          });
-          existingIds.add(mid);
+          };
+          provider.models.push(entry);
+          existingById.set(mid, entry);
           added.push({ provider: pid, id: mid });
         }
       }
-      if (added.length > 0) {
+      if (added.length > 0 || updatedExisting) {
         await this._writeModelsJsonUnlocked(data);
       }
       return { added };

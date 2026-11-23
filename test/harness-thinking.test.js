@@ -7,6 +7,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/
 import { MODEL_THINKING_LEVELS } from '@earendil-works/pi-ai/providers/model-schema';
 import * as configMod from '../src/config.js';
 import * as modelManagerMod from '../src/model-manager.js';
+import { parseDiscoveredModels } from '../src/provider-health.js';
 
 const { loadConfig, THINKING_LEVELS } = configMod;
 const { PiModelManager } = modelManagerMod;
@@ -250,6 +251,83 @@ test('PiModelManager preserves custom models.json thinkingLevelMap, SettingsMana
     // models.json customMap remained untouched
     const diskModels = JSON.parse(readFileSync(modelsPath, 'utf8'));
     assert.deepEqual(diskModels.providers.customgw.models[0].thinkingLevelMap, customMap);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PiModelManager inherits Pi catalog thinkingLevelMap for proxy/custom models and parses provider discovery efforts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-harness-proxy-cat-'));
+  try {
+    const modelsPath = join(dir, 'models.json');
+    writeFileSync(modelsPath, `${JSON.stringify({
+      providers: {
+        sekret: {
+          baseUrl: 'https://proxy.example',
+          api: 'anthropic-messages',
+          apiKey: 'sk-test',
+          models: [
+            { id: 'gpt-6-luna', name: 'GPT-6 Luna', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
+            { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
+            { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
+            { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
+            { id: 'gemini-4-neon', name: 'Gemini 4 Neon', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
+          ],
+        },
+        'kimi-coding': {
+          baseUrl: 'https://api.kimi.ai/coding/v1',
+          api: 'openai-completions',
+          apiKey: 'sk-kimi',
+          models: [
+            { id: 'k3.1-pro', name: 'K3.1 Pro', reasoning: true, input: ['text'], contextWindow: 1048576, maxTokens: 32768 },
+          ],
+        },
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+
+    const cfg = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
+    const mgr = await PiModelManager.create(cfg);
+
+    // 1. sekret/gpt-6-luna inherits Pi openai/gpt-6-luna levels (incl. xhigh & max) + forceAdaptiveThinking for anthropic-messages
+    await mgr.selectModel('sekret', 'gpt-6-luna');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['off', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(mgr.getActive().model.compat?.forceAdaptiveThinking, true);
+
+    // 2. sekret/gpt-6.2-sol inherits Pi openai/gpt-6.1-sol sibling levels
+    await mgr.selectModel('sekret', 'gpt-6.2-sol');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'medium', 'high', 'xhigh', 'max']);
+
+    // 3. sekret/deepseek-v4.1-flash and glm-5.3-flash inherit Pi ['low', 'high', 'max']
+    await mgr.selectModel('sekret', 'deepseek-v4.1-flash');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'high', 'max']);
+    await mgr.selectModel('sekret', 'glm-5.3-flash');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'high', 'max']);
+
+    // 4. sekret/gemini-4-neon inherits Pi google/gemini-4-argon ['low', 'medium', 'high']
+    await mgr.selectModel('sekret', 'gemini-4-neon');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'medium', 'high']);
+
+    // 5. kimi-coding/k3.1-pro inherits Pi kimi-coding/k3.1-pro ['low', 'high', 'max']
+    await mgr.selectModel('kimi-coding', 'k3.1-pro');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'high', 'max']);
+
+    // 6. Provider /v1/models discovery parses think_efforts.valid_efforts + supports_thinking_type
+    const parsed = parseDiscoveredModels({
+      data: [{
+        id: 'custom-discovered-model',
+        supports_reasoning: true,
+        supports_thinking_type: 'only',
+        think_efforts: { support: true, valid_efforts: ['low', 'high', 'max'] },
+        supports_image_in: true,
+      }],
+    });
+    assert.equal(parsed.length, 1);
+    assert.deepEqual(parsed[0].thinkingLevelMap, {
+      off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max',
+    });
+    await mgr.syncDiscoveredModels({ 'kimi-coding': parsed });
+    await mgr.selectModel('kimi-coding', 'custom-discovered-model');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'high', 'max']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

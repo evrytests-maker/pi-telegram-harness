@@ -1,9 +1,40 @@
+import { MODEL_THINKING_LEVELS } from '@earendil-works/pi-ai/providers/model-schema';
 import { normalizeBaseUrl } from './model-manager.js';
 import { redactSecrets } from './stream.js';
 
 const MAX_MODELS_RESPONSE_BYTES = 512 * 1024;
+const KNOWN_EFFORTS = new Set(MODEL_THINKING_LEVELS);
 
-function parseDiscoveredModels(payload) {
+export function buildThinkingMapFromDiscovery(item) {
+  const rawValid = Array.isArray(item?.think_efforts?.valid_efforts)
+    ? item.think_efforts.valid_efforts
+    : (Array.isArray(item?.reasoning?.effort?.valid) ? item.reasoning.effort.valid : null);
+  const thinkingOnly = item?.supports_thinking_type === 'only' || item?.reasoning?.type === 'only';
+  if (!rawValid || !rawValid.length) {
+    return thinkingOnly ? { off: null } : undefined;
+  }
+  const normalized = new Set(rawValid.map((v) => String(v || '').trim().toLowerCase()).filter(Boolean));
+  const map = {};
+  let hasMapped = false;
+  for (const level of MODEL_THINKING_LEVELS) {
+    if (level === 'off') {
+      if (thinkingOnly) map.off = null;
+      else if (normalized.has('none')) { map.off = 'none'; hasMapped = true; }
+      else if (normalized.has('off')) { map.off = 'off'; hasMapped = true; }
+      else map.off = null;
+      continue;
+    }
+    if (normalized.has(level) && KNOWN_EFFORTS.has(level)) {
+      map[level] = level;
+      hasMapped = true;
+    } else {
+      map[level] = null;
+    }
+  }
+  return hasMapped ? map : undefined;
+}
+
+export function parseDiscoveredModels(payload) {
   const list = Array.isArray(payload?.data)
     ? payload.data
     : (Array.isArray(payload?.models) ? payload.models : []);
@@ -26,14 +57,19 @@ function parseDiscoveredModels(payload) {
       || item.model_options?.supports_vision
       || (Array.isArray(item.modalities?.input) && item.modalities.input.includes('image')),
     );
+    const explicitNoVision = item.supports_image_in === false
+      || item.model_options?.supports_vision === false
+      || (Array.isArray(item.modalities?.input) && !item.modalities.input.includes('image'));
     const explicitNoReasoning = item.supports_reasoning === false
       || item.model_options?.supports_reasoning === false
       || item.reasoning === false;
+    const thinkingLevelMap = explicitNoReasoning ? undefined : buildThinkingMapFromDiscovery(item);
     out.push({
       id,
       name: String(item.display_name || item.name || id).trim() || id,
       reasoning: !explicitNoReasoning,
-      input: hasVision ? ['text', 'image'] : ['text'],
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+      input: (hasVision || !explicitNoVision) ? ['text', 'image'] : ['text'],
       contextWindow,
       maxTokens,
     });
