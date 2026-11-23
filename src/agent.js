@@ -29,12 +29,14 @@ function sanitizeTelegramFilename(name, fallback = 'file') {
 }
 
 export function pickEmergencyThinkingLevel(model, currentLevel = 'off') {
-  if (['off', 'minimal', 'low'].includes(currentLevel)) return currentLevel;
-  const supported = model ? getSupportedThinkingLevels(model) : ['off'];
+  if (!model) return currentLevel;
+  const effective = clampThinkingLevel(model, currentLevel);
+  if (['off', 'minimal', 'low'].includes(effective)) return effective;
+  const supported = getSupportedThinkingLevels(model);
   if (supported.includes('low')) return 'low';
   if (supported.includes('minimal')) return 'minimal';
   if (supported.includes('off')) return 'off';
-  return supported[0] || currentLevel;
+  return supported[0] || effective;
 }
 
 export function createModelRuntime(config) {
@@ -51,8 +53,7 @@ export function createModelRuntime(config) {
     models = createModels({ identity });
     model = { id: config.LLM_MODEL, name: config.LLM_MODEL, api: config.LLM_API, provider: 'custom', baseUrl,
       reasoning: config.LLM_CUSTOM_REASONING,
-      ...(config.LLM_CUSTOM_REASONING ? { thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', max: 'max' } } : {}),
-      input: ['text'], contextWindow: config.LLM_CONTEXT_WINDOW, maxTokens: config.LLM_MAX_OUTPUT_TOKENS,
+      input: ['text', 'image'], contextWindow: config.LLM_CONTEXT_WINDOW, maxTokens: config.LLM_MAX_OUTPUT_TOKENS,
       ...(Object.keys(config.llmCompat || {}).length ? { compat: config.llmCompat } : {}),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     const api = { 'openai-completions': openAICompletionsApi, 'openai-responses': openAIResponsesApi, 'anthropic-messages': anthropicMessagesApi };
@@ -114,7 +115,7 @@ export class HarnessAgent {
   _getActiveRuntime() {
     return this.modelManager
       ? this.modelManager.getActive()
-      : { ...this.runtime, thinkingLevel: this.config.LLM_THINKING_LEVEL || 'off', isPiManaged: false };
+      : { ...this.runtime, thinkingLevel: clampThinkingLevel(this.runtime.model, this.config.LLM_THINKING_LEVEL || 'off'), isPiManaged: false };
   }
 
   _getEmergencyRuntime() {
@@ -131,13 +132,12 @@ export class HarnessAgent {
 
   _budgetContext(active = this._getActiveRuntime()) {
     const c = this.config;
-    const { model, isPiManaged, thinkingLevel } = active;
+    const { model, isPiManaged } = active;
     const contextLimit = isPiManaged && model?.contextWindow
       ? model.contextWindow
       : Math.min(c.LLM_CONTEXT_WINDOW, model?.contextWindow || c.LLM_CONTEXT_WINDOW);
-    const minManagedCap = thinkingLevel === 'max' ? 32768 : 16384;
     const maxOut = isPiManaged && model?.maxTokens
-      ? Math.min(model.maxTokens, Math.max(c.LLM_MAX_OUTPUT_TOKENS, minManagedCap))
+      ? Math.min(model.maxTokens, Math.max(c.LLM_MAX_OUTPUT_TOKENS, 16384))
       : Math.min(c.LLM_MAX_OUTPUT_TOKENS, model?.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
     return { model, contextLimit, maxOut };
   }
@@ -245,7 +245,7 @@ export class HarnessAgent {
     const isPrivateChat = run.message.chatType === 'private';
     // 4-tier access control:
     // Level 1 (owner): full control (moderation, /models, /context, /db, admin_database, sandbox + send_file).
-    // Level 2 (admin + trusted ADMIN_SENDER_CHAT_IDS): moderation + sandbox + send_file (no SQL DB or /models).
+    // Level 2 (admin + trusted ADMIN_SENDER_CHAT_IDS): moderation + reports + /db & admin_database + sandbox + send_file (no /models or /context).
     // Level 3 (sandbox, SANDBOX_IDS): sandbox + send_file + web/context only (no moderation or SQL DB).
     // Level 4 (user): minimal access — casual chat + read_context/web_search/read_web only.
     const isTrustedAdminChat = Boolean(
@@ -416,9 +416,14 @@ export class HarnessAgent {
         }),
       );
     }
-    if (!emergencyMode && run.explicit && isOwner) {
+    if (!emergencyMode && run.explicit && isAdmin) {
       if (!this.database) throw new Error('Administrator database is not configured');
-      tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
+      tools.push(createAdminDatabaseTool(toolInstructions, this.database, {
+        ...run,
+        isAdmin,
+        isOwner,
+        message: { ...run.message, isTrustedAdminChat },
+      }));
     }
     // Sandbox workspace task tools (bash/files/send_file) are available to explicit Level 1..3 requests.
     // Initialization is lazy: the worker session is created/extended only upon the first actual Pi tool or send_file call.
@@ -492,6 +497,11 @@ export class HarnessAgent {
     }
 
     const nowMs = Date.now();
+    const rawImages = Array.isArray(run.images)
+      ? run.images.filter((img) => img && img.type === 'image' && typeof img.data === 'string' && typeof img.mimeType === 'string')
+      : [];
+    const modelSupportsVision = Array.isArray(model?.input) && model.input.includes('image');
+    const attachedImages = modelSupportsVision ? rawImages : [];
     const chatTemperature = run.chatTemperature || run.decision?.chatTemperature || null;
     const chatSummary = emergencyMode
       ? (this.chatSessions?.getSessionSummary?.(run.message.chatId, run.message.threadId || 0) || '')
@@ -513,6 +523,8 @@ export class HarnessAgent {
         currentTimeIso: new Date(nowMs).toISOString(),
         moscowTime: formatDateRu(nowMs),
         urgentEligible: Boolean(run.decision.urgent),
+        ...(attachedImages.length ? { attachedImages: attachedImages.length } : {}),
+        ...(rawImages.length && !modelSupportsVision ? { visionUnavailable: true } : {}),
         ...(chatTemperature ? { chatTemperature } : {}),
         ...(emergencyMode ? {
           fastResponseMode: true,
@@ -623,6 +635,7 @@ export class HarnessAgent {
           ...(sessionMessages.length ? { messages: sessionMessages } : {}),
         },
         sessionId,
+        ...(active.thinkingBudgets ? { thinkingBudgets: active.thinkingBudgets } : {}),
         getApiKey: async () => (isPiManaged ? undefined : c.LLM_API_KEY),
         streamFn: (m, ctx, options) => {
           const size = estimateTokens(ctx);
@@ -657,7 +670,6 @@ export class HarnessAgent {
               ...options,
               signal: attemptSignal,
               ...(isPiManaged ? {} : { apiKey: c.LLM_API_KEY }),
-              ...(thinkingLevel === 'max' ? { thinkingBudgets: { low: 2048, medium: 8192, high: 32768 } } : {}),
               maxTokens: maxOut,
             }),
           });
@@ -730,7 +742,7 @@ export class HarnessAgent {
         }
       }) : null;
       try {
-        await agent.prompt(userPromptText);
+        await (attachedImages.length ? agent.prompt(userPromptText, attachedImages) : agent.prompt(userPromptText));
       } finally {
         unsubscribe?.();
       }

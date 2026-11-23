@@ -290,16 +290,24 @@ test('Error report system saves readable .log files on server when admin clicks 
   }
 });
 
-test('PiModelManager exposes low/medium/high/max reasoning levels and persists max selection', async () => {
+test('PiModelManager delegates reasoning levels to Pi harness and persists supported selection', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-max-think-'));
   try {
     const cfg = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
     const mgr = await PiModelManager.create(cfg);
+
+    // Standard reasoning model without thinkingLevelMap gets Pi default levels (no fabricated max)
     await mgr.upsertModel('proxy', 'smart-model', { baseUrl: 'https://proxy.test/v1', apiKey: 'sk-test', reasoning: true });
     await mgr.selectModel('proxy', 'smart-model');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['off', 'minimal', 'low', 'medium', 'high']);
 
-    const levels = mgr.getSupportedThinkingLevelsForActive();
-    assert.deepEqual(levels, ['low', 'medium', 'high', 'max']);
+    // Model declaring Pi thinkingLevelMap with max exposes exact Pi levels and persists max
+    await mgr.upsertModel('proxy', 'max-model', {
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', max: 'max' },
+    });
+    await mgr.selectModel('proxy', 'max-model');
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'medium', 'high', 'max']);
 
     const home = await mgr.renderHome();
     const effortRow = home.reply_markup.inline_keyboard[0].map((b) => b.text.replace(/^✓ /, ''));
@@ -637,6 +645,156 @@ test('Bulk delete: all messages, user messages, lastCount, ID range (chunked 100
     await controller.stop();
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L2 admins can edit database notes (/db + admin_database), and Tali views images natively while OCR runs only for automation', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-l2db-vision-'));
+  const db = new AdminDatabase(join(dir, 'mod.sqlite'), new Set([20]), new Set([10, 20, 474869433]));
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: `v-${requests.length}`, object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    if (requests.length === 1) {
+      // L2 admin adds a DB note
+      send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_db', type: 'function', function: { name: 'admin_database', arguments: '{"action":"add","text":"правило чата от L2"}' } }] });
+      send({}, 'tool_calls');
+    } else if (requests.length === 2) {
+      send({ role: 'assistant', content: 'Записала заметку в базу :)' });
+      send({}, 'stop');
+    } else {
+      send({ role: 'assistant', content: 'Вижу картинку! :)' });
+      send({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('api.telegram.org/file/bot')) {
+      return new Response(pngBytes, { status: 200 });
+    }
+    return originalFetch(url, opts);
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  try {
+    const cfg = loadConfig({
+      ...baseEnv,
+      ADMIN_IDS: '10,474869433',
+      DATABASE_PATH: join(dir, 'mod.sqlite'),
+      PI_AGENT_DIR: join(dir, 'pi'),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`,
+      LLM_MODEL: 'test',
+      SANDBOX_ENABLED: 'false',
+      OCR_ENABLED: 'true',
+    });
+    const sent = [];
+    const handlers = [];
+    let ocrCalls = 0;
+    const api = {
+      sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length + 100 }; },
+      getFile: async () => ({ file_path: 'photos/pic.png', file_size: pngBytes.length }),
+      deleteMessage: async () => true,
+    };
+    const bot = { botInfo: { id: 99, username: 'tali_bot' }, api, on: (f, h) => handlers.push({ filter: f, handler: h }) };
+    const context = new ChatContext();
+    const moderation = new Moderation({ config: cfg, api, database: db });
+    const agent = new HarnessAgent({ config: cfg, context, moderation, worker: {}, database: db, api });
+    const controller = new TelegramController({
+      bot, config: cfg, detector: new SituationDetector(), context, agent, moderation, database: db,
+      worker: { ocr: async () => { ocrCalls++; return { text: 'auto ocr text', confidence: 90 }; } },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    controller.install();
+    const drain = async () => { while (controller.tasks.size) await Promise.allSettled([...controller.tasks]); };
+    const msgHandler = handlers.find((h) => Array.isArray(h.filter)).handler;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. L2 admin (474869433) enables /db on and edits DB via Tali's admin_database tool
+    await msgHandler({
+      message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 474869433, first_name: 'AdminL2' }, message_id: 1, date: nowSec, text: '/db on' },
+    });
+    await drain();
+    assert.equal(db.enabled(-1001), true);
+
+    await msgHandler({
+      message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 474869433, first_name: 'AdminL2' }, message_id: 2, date: nowSec, text: 'Тали, добавь в базу заметку' },
+    });
+    await drain();
+    assert.equal(db.notes(-1001, 474869433).length, 1);
+    assert.equal(db.notes(-1001, 474869433)[0].text, 'правило чата от L2');
+    // L4 user (999) still cannot access DB directly
+    assert.throws(() => db.notes(-1001, 999), /ADMIN_IDS/);
+
+    // 2. Explicit photo in group -> NO OCR (ocrCalls stays 0), image passed natively to LLM!
+    await msgHandler({
+      message: {
+        chat: { id: -1001, type: 'supergroup' }, from: { id: 55, first_name: 'User' },
+        message_id: 3, date: nowSec, caption: 'Тали, что на этой картинке?',
+        photo: [{ file_id: 'ph1', file_size: pngBytes.length }],
+      },
+    });
+    await drain();
+    assert.equal(ocrCalls, 0, 'OCR must NOT run on explicit image requests');
+    const lastReq = requests.at(-1);
+    const userMsg = lastReq.messages.findLast((m) => m.role === 'user');
+    assert(Array.isArray(userMsg.content), 'Vision prompt must use multimodal content array');
+    const imgPart = userMsg.content.find((p) => p.type === 'image_url');
+    assert(imgPart, 'Expected image_url content block in OpenAI payload');
+    assert(imgPart.image_url.url.startsWith(`data:image/png;base64,${pngBytes.toString('base64')}`));
+
+    // 3. Explicit reply to a photo in group -> NO OCR, replied image passed natively to LLM!
+    const reqsBeforeReply = requests.length;
+    await msgHandler({
+      message: {
+        chat: { id: -1001, type: 'supergroup' }, from: { id: 10, first_name: 'AdminL2Other' },
+        message_id: 4, date: nowSec, text: 'Тали, посмотри на это фото',
+        reply_to_message: { message_id: 3, from: { id: 55 }, photo: [{ file_id: 'ph1', file_size: pngBytes.length }] },
+      },
+    });
+    await drain();
+    assert.equal(ocrCalls, 0, 'OCR must NOT run on explicit reply to photo');
+    assert.equal(requests.length, reqsBeforeReply + 1);
+    assert(requests.at(-1).messages.findLast((m) => m.role === 'user').content.some((p) => p.type === 'image_url'));
+
+    // 4. Private DM with photo -> NO OCR, image passed natively to LLM!
+    const reqsBeforeDm = requests.length;
+    await msgHandler({
+      message: {
+        chat: { id: 474869433, type: 'private' }, from: { id: 474869433, first_name: 'AdminL2' },
+        message_id: 5, date: nowSec, caption: 'Что тут?',
+        photo: [{ file_id: 'ph_dm', file_size: pngBytes.length }],
+      },
+    });
+    await drain();
+    assert.equal(ocrCalls, 0, 'OCR must NOT run in private DM');
+    assert.equal(requests.length, reqsBeforeDm + 1);
+    assert(requests.at(-1).messages.findLast((m) => m.role === 'user').content.some((p) => p.type === 'image_url'));
+
+    // 5. Non-explicit photo in group (automation!) -> OCR DOES run for SituationDetector!
+    await msgHandler({
+      message: {
+        chat: { id: -1001, type: 'supergroup' }, from: { id: 55, first_name: 'User' },
+        message_id: 6, date: nowSec, caption: 'просто фотка в чате',
+        photo: [{ file_id: 'ph_auto', file_size: pngBytes.length }],
+      },
+    });
+    await drain();
+    assert.equal(ocrCalls, 1, 'OCR MUST run for non-explicit group automation');
+    assert.equal(context.getMessage(-1001, 6)?.media?.ocrText, 'auto ocr text');
+
+    await controller.stop();
+  } finally {
+    db.close();
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
 });

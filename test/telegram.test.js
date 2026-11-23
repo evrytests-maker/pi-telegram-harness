@@ -8,7 +8,7 @@ import { ChatContext } from '../src/context.js';
 import { loadConfig } from '../src/config.js';
 import { PiModelManager } from '../src/model-manager.js';
 
-function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {}, agentImpl, agentExtras = {}, modelManager } = {}) {
+function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false }, linkReport, settings = {}, agentImpl, agentExtras = {}, modelManager, database } = {}) {
   const sent = []; const reactions = []; const runs = []; const alerts = []; const mutes = []; const linkChecks = []; const handlers = [];
   const bot = { botInfo: { id: 99, username: 'test_bot' }, api: {
     sendMessage: async (...args) => { sent.push(args); },
@@ -25,7 +25,7 @@ function fixture({ busy = false, decision = { shouldInvoke: false, urgent: false
     linkChecks.push(message);
     return typeof linkReport === 'function' ? await linkReport(message) : linkReport;
   } };
-  const controller = new TelegramController({ bot, config, context, linkSafety, modelManager,
+  const controller = new TelegramController({ bot, config, context, linkSafety, modelManager, database,
     detector: { observe: (message) => typeof decision === 'function' ? decision(message) : decision },
     agent: {
       run: async (run) => {
@@ -172,8 +172,12 @@ test('confirmed phishing produces an unsafe-link mute, while ordinary links are 
   assert.equal(clean.runs.length, 0); assert.equal(clean.sent.length, 0);
 });
 
-test('4-tier command access restricts /db and notes to OWNER_IDS, grants sandbox to L3, and /status works for all roles', async () => {
-  const f = fixture({ settings: { adminIds: new Set([10, 11, 12, 20]), ownerIds: new Set([20, 30]), sandboxIds: new Set([40]) } });
+test('4-tier command access allows /db for L1/L2, restricts /models to OWNER_IDS, grants sandbox to L3, and /status works for all roles', async () => {
+  let dbOn = false;
+  const f = fixture({
+    settings: { adminIds: new Set([10, 11, 12, 20]), ownerIds: new Set([20, 30]), sandboxIds: new Set([40, 41]) },
+    database: { enabled: () => dbOn, setEnabled: (_c, _a, v) => { dbOn = Boolean(v); } },
+  });
   // Level 4 ordinary user gets their own /status card, but cannot view others or run /marks or /db
   await f.update('/status', { from: { id: 5, first_name: 'Oleg', username: 'oleg' }, message_id: 11 });
   assert(f.sent.at(-1)[1].includes('Уровень 4 — Обычный участник'));
@@ -182,18 +186,23 @@ test('4-tier command access restricts /db and notes to OWNER_IDS, grants sandbox
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/marks', { from: { id: 7 }, message_id: 112 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
-  // Level 3 sandbox user gets sandbox flag without admin/owner rights
+  await f.update('/db on', { from: { id: 77 }, message_id: 1121 });
+  assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
+  // Level 3 sandbox user gets sandbox flag without admin/owner rights (and cannot run /db)
   await f.update('/status', { from: { id: 40, first_name: 'Dev' }, message_id: 114 });
   assert(f.sent.at(-1)[1].includes('Уровень 3 — Песочница'));
+  await f.update('/db on', { from: { id: 41 }, message_id: 1141 });
+  assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/ai run python', { from: { id: 40 }, message_id: 115 });
   assert.equal(f.runs.at(-1).hasSandbox, true);
   assert.equal(f.runs.at(-1).isAdmin, false);
   assert.equal(f.runs.at(-1).isOwner, false);
-  // Level 2 admin (id=10/11/12) can view target /status and use sandbox, but is blocked from /db on and /models
+  // Level 2 admin (id=10/11/12) can view target /status, toggle /db, and use sandbox, but is blocked from /models
   await f.update('/status', { from: { id: 10 }, message_id: 113, reply_to_message: { from: { id: 5, first_name: 'Oleg', username: 'oleg' } } });
   assert(f.sent.at(-1)[1].includes('ID: 5'));
   await f.update('/db on', { from: { id: 11 }, message_id: 12 });
-  assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
+  assert.equal(dbOn, true);
+  assert(f.sent.at(-1)[1].includes('SQL-заметки: включены'));
   await f.update('/models', { from: { id: 12 }, message_id: 13 });
   assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
   // /report pings admins and cites replied-to message ID

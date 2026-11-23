@@ -4,20 +4,8 @@ import { randomBytes } from 'node:crypto';
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { createModelRuntime } from './agent.js';
-import { UI_THINKING_LEVELS } from './config.js';
 
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
-export const DEFAULT_THINKING_LEVEL_MAP = Object.freeze({ low: 'low', medium: 'medium', high: 'high', max: 'max' });
-
-function ensureModelThinkingMap(model) {
-  if (!model || !model.reasoning) return false;
-  if (model.thinkingLevelMap && Object.hasOwn(model.thinkingLevelMap, 'max')) return false;
-  model.thinkingLevelMap = {
-    ...DEFAULT_THINKING_LEVEL_MAP,
-    ...(model.thinkingLevelMap && typeof model.thinkingLevelMap === 'object' ? model.thinkingLevelMap : {}),
-  };
-  return true;
-}
 
 export const DEFAULT_SESSION_SETTINGS = {
   maxContextTokens: 48000,      // integer 2000..500000, or 0 for 'auto'
@@ -143,15 +131,15 @@ export class PiModelManager {
     const fallback = createModelRuntime(config);
     const manager = new PiModelManager({ config, dir, modelsPath, authPath, runtime, settings, fallback });
     manager._loadAndSyncAccess();
-    await manager._registerEnvFallback();
+    await manager._registerEnvFallback({ migrateLegacyVision: true });
     return manager;
   }
 
-  async _registerEnvFallback() {
+  async _registerEnvFallback({ migrateLegacyVision = false } = {}) {
     const c = this.config;
     const raw = this.readModelsJson();
     // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages)
-    // and ensure reasoning models in models.json expose low/medium/high/max thinking levels.
+    // and upgrade legacy custom models created with hardcoded text-only input so multimodal vision works out of the box.
     let repaired = false;
     for (const prov of Object.values(raw.providers || {})) {
       if (prov?.api === 'anthropic-messages' && typeof prov.baseUrl === 'string') {
@@ -161,9 +149,12 @@ export class PiModelManager {
           repaired = true;
         }
       }
-      if (Array.isArray(prov?.models)) {
+      if (migrateLegacyVision && Array.isArray(prov?.models)) {
         for (const m of prov.models) {
-          if (ensureModelThinkingMap(m)) repaired = true;
+          if (m && (!Array.isArray(m.input) || (m.input.length === 1 && m.input[0] === 'text'))) {
+            m.input = ['text', 'image'];
+            repaired = true;
+          }
         }
       }
     }
@@ -192,8 +183,7 @@ export class PiModelManager {
             id: c.LLM_MODEL,
             name: c.LLM_MODEL,
             reasoning: Boolean(c.LLM_CUSTOM_REASONING),
-            ...(c.LLM_CUSTOM_REASONING ? { thinkingLevelMap: { ...DEFAULT_THINKING_LEVEL_MAP } } : {}),
-            input: ['text'],
+            input: ['text', 'image'],
             contextWindow: c.LLM_CONTEXT_WINDOW,
             maxTokens: c.LLM_MAX_OUTPUT_TOKENS,
             ...(Object.keys(c.llmCompat || {}).length ? { compat: c.llmCompat } : {}),
@@ -563,16 +553,23 @@ export class PiModelManager {
     return list.find((v) => v > current) ?? list[0];
   }
 
+  _resolveRequestedThinkingLevel(model) {
+    const perModel = model ? this.settings.getModelThinkingLevel?.(model.provider, model.id) : undefined;
+    return perModel || this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
+  }
+
   getActive() {
     const providerId = this.settings.getDefaultProvider();
     const modelId = this.settings.getDefaultModel();
     const selected = providerId && modelId ? this.runtime.getModel(providerId, modelId) : undefined;
-    const requested = this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
+    const thinkingBudgets = this.settings.getThinkingBudgets?.();
+    const budgetsPart = thinkingBudgets ? { thinkingBudgets } : {};
     if (selected) {
       return {
         models: this.runtime,
         model: selected,
-        thinkingLevel: clampThinkingLevel(selected, requested),
+        thinkingLevel: clampThinkingLevel(selected, this._resolveRequestedThinkingLevel(selected)),
+        ...budgetsPart,
         isPiManaged: true,
       };
     }
@@ -586,7 +583,8 @@ export class PiModelManager {
             return {
               models: this.runtime,
               model: matched,
-              thinkingLevel: clampThinkingLevel(matched, requested),
+              thinkingLevel: clampThinkingLevel(matched, this._resolveRequestedThinkingLevel(matched)),
+              ...budgetsPart,
               isPiManaged: true,
             };
           }
@@ -596,7 +594,8 @@ export class PiModelManager {
     return {
       models: this.fallback.models,
       model: this.fallback.model,
-      thinkingLevel: clampThinkingLevel(this.fallback.model, requested),
+      thinkingLevel: clampThinkingLevel(this.fallback.model, this._resolveRequestedThinkingLevel(this.fallback.model)),
+      ...budgetsPart,
       isPiManaged: false,
     };
   }
@@ -688,19 +687,14 @@ export class PiModelManager {
 
   getSupportedThinkingLevelsForActive() {
     const { model } = this.getActive();
-    const raw = getSupportedThinkingLevels(model);
-    if (!model?.reasoning) return raw;
-    const uiLevels = UI_THINKING_LEVELS.filter((lvl) => raw.includes(lvl));
-    return uiLevels.length ? uiLevels : raw;
+    return model ? getSupportedThinkingLevels(model) : ['off'];
   }
 
   async selectModel(providerId, modelId) {
     const model = this.runtime.getModel(providerId, modelId);
     if (!model) throw new Error(`Модель ${providerId}/${modelId} не найдена в Pi.`);
     this.settings.setDefaultModelAndProvider(providerId, modelId);
-    const currentThinking = this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
-    const clamped = clampThinkingLevel(model, currentThinking);
-    this.settings.setDefaultThinkingLevel(clamped);
+    const clamped = clampThinkingLevel(model, this._resolveRequestedThinkingLevel(model));
     await this.settings.flush();
     return { model, thinkingLevel: clamped };
   }
@@ -708,6 +702,9 @@ export class PiModelManager {
   async setThinkingLevel(level) {
     const { model } = this.getActive();
     const clamped = clampThinkingLevel(model, level);
+    if (model && this.settings.getModelThinkingLevel?.(model.provider, model.id) !== undefined) {
+      this.settings.setModelThinkingLevel(model.provider, model.id, clamped);
+    }
     this.settings.setDefaultThinkingLevel(clamped);
     await this.settings.flush();
     return clamped;
@@ -772,7 +769,7 @@ export class PiModelManager {
       const provider = data.providers[pid];
       provider.models ||= [];
       const idx = provider.models.findIndex((m) => m.id === mid);
-      const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 };
+      const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: true, input: ['text', 'image'], contextWindow: 128000, maxTokens: 16384 };
       const nextApi = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : current.api;
       const updated = {
         ...current,
@@ -781,11 +778,14 @@ export class PiModelManager {
         ...(nextApi ? { api: nextApi } : {}),
         ...(patch.modelBaseUrl !== undefined ? { baseUrl: normalizeBaseUrl(patch.modelBaseUrl, nextApi || provider.api) } : {}),
         ...(patch.reasoning !== undefined ? { reasoning: Boolean(patch.reasoning) } : {}),
+        ...(Array.isArray(patch.input) && patch.input.length ? { input: patch.input } : {}),
         ...(patch.contextWindow !== undefined ? { contextWindow: Number(patch.contextWindow) } : {}),
         ...(patch.maxTokens !== undefined ? { maxTokens: Number(patch.maxTokens) } : {}),
       };
-      if (updated.reasoning) {
-        ensureModelThinkingMap(updated);
+      if (patch.thinkingLevelMap === null) {
+        delete updated.thinkingLevelMap;
+      } else if (patch.thinkingLevelMap && typeof patch.thinkingLevelMap === 'object' && !Array.isArray(patch.thinkingLevelMap)) {
+        updated.thinkingLevelMap = { ...patch.thinkingLevelMap };
       }
       if (!Number.isSafeInteger(updated.contextWindow) || updated.contextWindow < 4096 || updated.contextWindow > 2000000) {
         throw new Error('contextWindow: целое число от 4096 до 2000000.');
@@ -823,13 +823,16 @@ export class PiModelManager {
           const mt = Number.isSafeInteger(item.maxTokens) && item.maxTokens >= 128 && item.maxTokens <= 65536
             ? item.maxTokens
             : 16384;
-          const input = Array.isArray(item.input) && item.input.length ? item.input : ['text'];
+          const input = Array.isArray(item.input) && item.input.length ? item.input : ['text', 'image'];
           const reasoning = item.reasoning !== false;
+          const thinkingLevelMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === 'object' && !Array.isArray(item.thinkingLevelMap)
+            ? { ...item.thinkingLevelMap }
+            : undefined;
           provider.models.push({
             id: mid,
             name: String(item.name || mid).trim() || mid,
             reasoning,
-            ...(reasoning ? { thinkingLevelMap: { ...DEFAULT_THINKING_LEVEL_MAP } } : {}),
+            ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
             input,
             contextWindow: cw,
             maxTokens: mt,
@@ -1148,11 +1151,16 @@ export class PiModelManager {
     const { model, thinkingLevel } = this.getActive();
     const levels = this.getSupportedThinkingLevelsForActive();
     const text = `⚡ Effort · ${model.provider}/${model.id}\nТекущий: ${thinkingLevel}`;
+    const levelButtons = levels.map((lvl) => ({
+      text: `${lvl === thinkingLevel ? '✓ ' : ''}${lvl}`,
+      callback_data: this._tok({ op: 'set_think', level: lvl, ret: 'home' }),
+    }));
+    const levelRows = [];
+    for (let i = 0; i < levelButtons.length; i += 4) {
+      levelRows.push(levelButtons.slice(i, i + 4));
+    }
     const keyboard = [
-      levels.map((lvl) => ({
-        text: `${lvl === thinkingLevel ? '✓ ' : ''}${lvl}`,
-        callback_data: this._tok({ op: 'set_think', level: lvl, ret: 'home' }),
-      })),
+      ...levelRows,
       [
         { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
         { text: '✖', callback_data: this._tok({ op: 'close' }) },

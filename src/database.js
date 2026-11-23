@@ -14,7 +14,9 @@ export class AdminDatabase {
   }
 
   authorize(actorId) {
-    if (!this.ownerIds.has(actorId)) throw new Error('Только владелец (OWNER_IDS) может управлять SQL.');
+    if (!this.staffIds.has(actorId) && !this.ownerIds.has(actorId)) {
+      throw new Error('Только администраторы (ADMIN_IDS) и владелец (OWNER_IDS) могут управлять SQL.');
+    }
   }
 
   authorizeStaff(actorId) {

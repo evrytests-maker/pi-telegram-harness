@@ -123,8 +123,55 @@ function preservePendingReview(previous, current, messageId, timestamp) {
     ...(previous.activation === 'chat' ? { chatEvidenceMessageIds: previous.chatEvidenceMessageIds } : {}) } : current;
 }
 
+const VISION_SUPPORTED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const VISION_DIRECT_MAX_BYTES = 3500000;
+
+export function hasImageAttachment(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (Array.isArray(raw.photo) && raw.photo.length > 0) return true;
+  if (raw.document?.mime_type?.startsWith('image/')) return true;
+  if (raw.sticker && !raw.sticker.is_animated && !raw.sticker.is_video && raw.sticker.file_id) return true;
+  return false;
+}
+
+export function detectImageMime(buffer, fallbackMime = 'image/jpeg') {
+  if (Buffer.isBuffer(buffer) && buffer.length >= 12) {
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
+    if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+    const gif = buffer.subarray(0, 6).toString('ascii');
+    if (gif === 'GIF87a' || gif === 'GIF89a') return 'image/gif';
+  }
+  const clean = typeof fallbackMime === 'string' ? fallbackMime.split(';')[0].trim().toLowerCase() : '';
+  return VISION_SUPPORTED_MIMES.has(clean) ? clean : 'image/jpeg';
+}
+
+export async function prepareVisionImage(buffer, hintMime = 'image/jpeg') {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
+  const detected = detectImageMime(buffer, '');
+  const mime = VISION_SUPPORTED_MIMES.has(detected) ? detected : detectImageMime(null, hintMime);
+  const needsTranscode = !VISION_SUPPORTED_MIMES.has(detected) || buffer.length > VISION_DIRECT_MAX_BYTES;
+  if (needsTranscode && buffer.length >= 32) {
+    try {
+      const { default: sharp } = await import('sharp');
+      const normalized = await sharp(buffer)
+        .rotate()
+        .resize(2048, 2048, { fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 85 })
+        .toBuffer();
+      if (normalized.length > 0 && normalized.length <= VISION_DIRECT_MAX_BYTES) {
+        return { type: 'image', data: normalized.toString('base64'), mimeType: 'image/jpeg' };
+      }
+    } catch { /* fall back to raw bytes below */ }
+  }
+  if (buffer.length > 5000000) return null;
+  return { type: 'image', data: buffer.toString('base64'), mimeType: mime };
+}
+
 export async function downloadImage(api, token, raw, maxBytes) {
-  const candidate = raw.photo?.at(-1) || (raw.document?.mime_type?.startsWith('image/') ? raw.document : null);
+  const candidate = raw?.photo?.at(-1)
+    || (raw?.document?.mime_type?.startsWith('image/') ? raw.document : null)
+    || (raw?.sticker && !raw.sticker.is_animated && !raw.sticker.is_video && raw.sticker.file_id ? raw.sticker : null);
   if (!candidate) return null;
   if (candidate.file_size > maxBytes) throw new Error('Image too large');
   const file = await api.getFile(candidate.file_id);
@@ -772,22 +819,12 @@ export class TelegramController {
           replacesActive: false,
           isCurrent: () => this.context.isCurrent(message),
         };
-        const dmImage = raw.photo || raw.document?.mime_type?.startsWith('image/');
-        if (dmImage && this.config.OCR_ENABLED && this.ocrPending < this.config.OCR_MAX_QUEUE
-          && this.cooldown.take(`ocr:${message.chatId}:${message.userId}`, 1500)) {
-          this.ocrPending++;
+        const dmHasImages = hasImageAttachment(raw) || hasImageAttachment(raw.reply_to_message);
+        if (dmHasImages) {
           this.launch(async () => {
-            try {
-              const buffer = await downloadImage(this.bot.api, this.config.TELEGRAM_BOT_TOKEN, raw, this.config.OCR_MAX_BYTES);
-              if (buffer) {
-                const ocr = await this.worker.ocr(buffer);
-                if (!this.context.isCurrent(message)) return;
-                message.media = { ...message.media, ocrText: ocr.text, ocrConfidence: ocr.confidence };
-                this.context.add(message);
-              }
-            } catch {
-              this.logger.warn({ chatId: message.chatId, messageId: message.messageId }, 'OCR unavailable in DM');
-            } finally { this.ocrPending--; }
+            const images = await this._collectVisionImages(raw, message.chatId, message.messageId);
+            if (!this.context.isCurrent(message)) return;
+            if (images.length) dmRun.images = images;
             await this.invoke(dmRun);
           });
           return;
@@ -863,11 +900,25 @@ export class TelegramController {
           finally { this.linkPending--; }
         });
       }
+      const explicitRequest = explicit && !knownCommand;
       const image = raw.photo || raw.document?.mime_type?.startsWith('image/');
-      if (image && this.config.OCR_ENABLED && this.ocrPending < this.config.OCR_MAX_QUEUE &&
+      const hasVisionTarget = hasImageAttachment(raw) || hasImageAttachment(raw.reply_to_message);
+      if (explicitRequest) {
+        // Explicit user/admin requests view images directly via multimodal vision — OCR is reserved for automation only.
+        if (hasVisionTarget) {
+          this.launch(async () => {
+            const images = await this._collectVisionImages(raw, message.chatId, message.messageId);
+            if (!this.context.isCurrent(message)) return;
+            if (images.length) run.images = images;
+            await this.invoke(run);
+          });
+        } else {
+          this.launch(() => this.invoke(run));
+        }
+      } else if (image && this.config.OCR_ENABLED && this.ocrPending < this.config.OCR_MAX_QUEUE &&
           this.cooldown.take(`ocr:${message.chatId}:${message.userId}`, 1500)) {
         this.ocrPending++;
-        // Text urgency must not wait behind OCR. The image may provide a second independent decision.
+        // Automation-only OCR: text urgency must not wait behind OCR. The image may provide a second independent decision.
         const textUrgent = decision.urgent && decision.shouldInvoke;
         const dispatched = textUrgent || hasDeterministicAction;
         if (dispatched) this.launch(() => this.invoke({ ...run, message: structuredClone(message), decision: structuredClone(decision) }));
@@ -876,6 +927,8 @@ export class TelegramController {
           try {
             const buffer = await downloadImage(this.bot.api, this.config.TELEGRAM_BOT_TOKEN, raw, this.config.OCR_MAX_BYTES);
             if (buffer) {
+              const visionImg = await prepareVisionImage(buffer, raw.document?.mime_type || 'image/jpeg').catch(() => null);
+              if (visionImg) run.images = [visionImg];
               const ocr = await this.worker.ocr(buffer);
               if (!this.context.isCurrent(message)) return;
               message.media = { ...message.media, ocrText: ocr.text, ocrConfidence: ocr.confidence };
@@ -886,7 +939,6 @@ export class TelegramController {
             }
           } catch {
             this.logger.warn({ chatId: message.chatId, messageId: message.messageId }, 'OCR unavailable; image not considered safe or classified');
-            if (explicit && !textUrgent) await sendText(this.bot.api, message.chatId, 'Не удалось извлечь текст из изображения. Могу разобрать подпись, но не подтверждаю содержимое картинки.', { threadId: message.threadId });
           } finally { this.ocrPending--; }
           if (!dispatched) await this.invoke(run);
           else if (ocrEnriched && (run.decision.urgent || run.decision.deterministicAction) && (run.decision.shouldInvoke || run.decision.deterministicAction)) {
@@ -895,6 +947,26 @@ export class TelegramController {
         });
       } else this.launch(() => this.invoke(run));
     });
+  }
+
+  async _collectVisionImages(raw, chatId, messageId) {
+    const maxBytes = this.config.OCR_MAX_BYTES || 6000000;
+    const sources = [];
+    if (hasImageAttachment(raw?.reply_to_message)) sources.push(raw.reply_to_message);
+    if (hasImageAttachment(raw)) sources.push(raw);
+    const images = [];
+    for (const src of sources.slice(0, 2)) {
+      try {
+        const buffer = await downloadImage(this.bot.api, this.config.TELEGRAM_BOT_TOKEN, src, maxBytes);
+        if (!buffer) continue;
+        const hint = src.document?.mime_type || (src.sticker ? 'image/webp' : 'image/jpeg');
+        const prepared = await prepareVisionImage(buffer, hint);
+        if (prepared) images.push(prepared);
+      } catch {
+        this.logger.warn({ chatId, messageId }, 'Image download for vision unavailable');
+      }
+    }
+    return images;
   }
 
   async _executeDirectDelete(message, directOrder) {
@@ -1304,7 +1376,7 @@ export class TelegramController {
       return {
         level: 2,
         title: 'Уровень 2 — Администратор + Песочница',
-        rights: 'модерация участников через Тали (мут/варн/бан/размут), песочница + файлы, подтверждение санкций, /status, /marks, защита от автомутов',
+        rights: 'модерация участников и удаление сообщений через Тали (мут/варн/бан/размут), редактирование базы данных (/db и заметки), отчёты (/reports, /err), песочница + файлы, подтверждение санкций, /status, /marks, защита от автомутов',
       };
     }
     if (!senderChatId && this.config.sandboxIds?.has(userId)) {
@@ -1381,8 +1453,9 @@ export class TelegramController {
         '/reports — отчёты по действиям бота, выгрузка полного отчёта, подписка на ЛС-отчёты и режим дэшки',
         '/err [комментарий] — зафиксировать ошибку («не вышел вовремя» / «вышел не вовремя») и сохранить логи на сервере',
         '/errors — список и скачивание сохранённых логов ошибок',
+        '/db on|off|status — включение и редактирование базы данных (SQL-заметки) через Тали',
         '/status [реплай/@user/ID] и приказы Тали обычным текстом («Тали, удали это / удали все сообщения / удали последние 20 сообщений / удали все сообщения @user», «Тали, замуть его на 2 часа / до 25 ноября», «дай варн», «размуть», «сними варны», «забань»).',
-        'Уровень 1 (Владелец): /models — модели, effort (low/medium/high/max), пинг и доступ ID; /context — контекст и автокомпакт; /shadow on|off — режим дэшки (тест в бою).' + dmHint,
+        'Уровень 1 (Владелец): /models — модели, effort (уровни модели), пинг и доступ ID; /context — контекст и автокомпакт; /shadow on|off — режим дэшки (тест в бою).' + dmHint,
       ].join('\n'));
     }
     if (name === 'report' || name === 'ping') {
@@ -1540,7 +1613,6 @@ export class TelegramController {
       return reply(out);
     }
     if (!message.isAdmin) return reply('Эта команда доступна только администраторам (ADMIN_IDS) и владельцу (OWNER_IDS).');
-    if (name === 'db' && !message.isOwner) return reply('Эта команда доступна только владельцу бота (OWNER_IDS).');
     try {
       if (name === 'marks') {
         const userId = raw.reply_to_message?.from?.id || message.userId;
@@ -1549,7 +1621,8 @@ export class TelegramController {
       if (name === 'db') {
         const mode = args.trim();
         if (!['on', 'off', 'status'].includes(mode)) return reply('/db on|off|status');
-        if (mode !== 'status') this.database.setEnabled(message.chatId, message.userId, mode === 'on');
+        const actorId = message.isTrustedAdminChat ? message.senderChatId : message.userId;
+        if (mode !== 'status') this.database.setEnabled(message.chatId, actorId, mode === 'on');
         return reply(`SQL-заметки: ${this.database.enabled(message.chatId) ? 'включены' : 'выключены'}. Профили и варны сохраняются постоянно.`);
       }
       return reply('Неизвестная команда. /help');

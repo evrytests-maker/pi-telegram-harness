@@ -14,6 +14,7 @@ const EMPTY_USAGE = Object.freeze({
 
 const SUMMARY_MAX_TOKENS = 800;
 const MAX_BOT_MESSAGE_IDS = 64;
+const IMAGE_TOKEN_ESTIMATE = 1600;
 
 let sharedEncoder = null;
 export function getSharedEncoder() {
@@ -24,12 +25,21 @@ export function getSharedEncoder() {
 /**
  * Estimates cl100k_base token count safely for untrusted strings or JSON-serializable payloads
  * using encode_ordinary so special token literals (<|endoftext|>, <|im_start|>, etc.) never throw.
+ * Replaces raw base64 ImageContent blocks with a fixed per-image token estimate.
  */
 export function estimateTokens(value) {
   if (!value) return 0;
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  if (!text) return 0;
-  return getSharedEncoder().encode_ordinary(text).length;
+  if (typeof value === 'string') return getSharedEncoder().encode_ordinary(value).length;
+  let imageCount = 0;
+  const text = JSON.stringify(value, (_key, val) => {
+    if (val && typeof val === 'object' && val.type === 'image' && typeof val.data === 'string') {
+      imageCount += 1;
+      return { type: 'image', mimeType: val.mimeType || 'image/jpeg', data: '' };
+    }
+    return val;
+  });
+  const textTokens = text ? getSharedEncoder().encode_ordinary(text).length : 0;
+  return textTokens + imageCount * IMAGE_TOKEN_ESTIMATE;
 }
 
 function truncateToTokens(text, maxTokens) {

@@ -158,8 +158,8 @@
     }
   },
   "admin_database": {
-    "label": "Edit the owner database",
-    "description": "Available only for an explicit request from a configured numeric OWNER_IDS bot owner. List, add, update, or delete notes in the current chat's enabled database. It cannot execute arbitrary SQL, access another chat, enable the database, or modify moderation settings.",
+    "label": "Edit the admin database",
+    "description": "Available only for an explicit request from a configured admin (ADMIN_IDS / trusted ADMIN_SENDER_CHAT_IDS) or owner (OWNER_IDS). List, add, update, or delete notes in the current chat's enabled database. It cannot execute arbitrary SQL, access another chat, enable the database, or modify moderation settings.",
     "parameters": {
       "action": "Operation: list notes, add a note, update a note, or delete a note.",
       "noteId": "Numeric note ID required for update and delete. Obtain it from list or the add result; never guess it.",

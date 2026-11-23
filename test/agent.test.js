@@ -77,7 +77,7 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     // 4-tier RBAC:
     // L4 (user): web/context only;
     // L3 (sandbox): + sandbox tools (bash/files), no moderation/DB;
-    // L2 (admin + trusted ADMIN_SENDER_CHAT_IDS): + moderation + sandbox, no DB;
+    // L2 (admin + trusted ADMIN_SENDER_CHAT_IDS): + moderation + admin_database + sandbox;
     // L1 (owner): full control including admin_database.
     const rbacConfig = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
       ADMIN_IDS: '10,20', OWNER_IDS: '20,30', SANDBOX_IDS: '40',
@@ -105,10 +105,9 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     const chAdminTools = requests[reqBefore + 4].tools.map((t) => t.function.name);
     assert.deepEqual(userTools.sort(), ['read_context', 'read_web', 'web_search']);
     assert(sandboxTools.includes('bash') && !sandboxTools.includes('staff_moderate') && !sandboxTools.includes('admin_database'));
-    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation') && adminTools.includes('staff_moderate') && adminTools.includes('bash'));
-    assert(!adminTools.includes('admin_database'));
+    assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation') && adminTools.includes('staff_moderate') && adminTools.includes('bash') && adminTools.includes('admin_database'));
     assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin') && ownerTools.includes('staff_moderate'));
-    assert(chAdminTools.includes('staff_moderate') && chAdminTools.includes('bash') && !chAdminTools.includes('admin_database'));
+    assert(chAdminTools.includes('staff_moderate') && chAdminTools.includes('bash') && chAdminTools.includes('admin_database'));
     const adminPayload = JSON.stringify(requests[reqBefore + 2].messages);
     assert(adminPayload.includes('currentTimeIso') && adminPayload.includes('moscowTime') && adminPayload.includes('requesterRole'));
 

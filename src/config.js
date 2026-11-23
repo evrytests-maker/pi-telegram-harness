@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { compile } from '@earendil-works/pi-schema';
 import { CompatSchemasByApi } from '@earendil-works/pi-ai/providers/compat-schema';
+import { MODEL_THINKING_LEVELS } from '@earendil-works/pi-ai/providers/model-schema';
 
 export const CONTEXT_OUTPUT_RESERVE_TOKENS = 512;
 export const INSTRUCTIONS_TOKEN_LIMIT = 2000;
-export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-export const UI_THINKING_LEVELS = ['low', 'medium', 'high', 'max'];
+export const THINKING_LEVELS = MODEL_THINKING_LEVELS;
 
 const bool = (fallback) => z.enum(['true', 'false']).default(String(fallback)).transform((v) => v === 'true');
 const integer = (fallback, min, max) => z.coerce.number().int().min(min).max(max).default(fallback);
