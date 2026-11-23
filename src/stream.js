@@ -8,6 +8,7 @@ export const TOOL_LABELS = {
   ping_admin: 'зову админов...',
   request_moderation: 'готовлю запрос админам...',
   emergency_mute: 'выдаю экстренный мут...',
+  moderate_mute: 'выдаю мут по правилам...',
   delete_message: 'удаляю сообщение...',
   bot_reports: 'собираю отчёт по действиям...',
   admin_database: 'работаю с базой...',
@@ -141,6 +142,10 @@ export function formatToolStatus(name, args) {
     case 'emergency_mute': {
       const category = cleanField(args.category, 40);
       return category ? `экстренный мут (${category})` : fallback;
+    }
+    case 'moderate_mute': {
+      const category = cleanField(args.category, 40);
+      return category ? `мут по правилам (${category})` : fallback;
     }
     case 'delete_message': {
       if (args.all === true) return 'удаляю все сообщения...';

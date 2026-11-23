@@ -470,6 +470,34 @@ export class TelegramController {
       chatId: message.chatId, userId: message.userId, targetUserId: message.userId,
       evidenceMessageIds: report.deterministicAction.evidenceMessageIds,
     };
+    if (!this.config.ALGORITHMIC_MUTE_ENABLED) {
+      const llmDecision = {
+        ...decision,
+        shouldInvoke: true,
+        urgent: false,
+        urgentCategories: [],
+        reasons: ['confirmed_phishing'],
+        marks: [{
+          rule: 'confirmed_phishing',
+          score: 10,
+          evidenceMessageIds: report.deterministicAction.evidenceMessageIds || [message.messageId],
+          evidenceTypes: report.evidenceIds || [],
+        }],
+        deterministicAction: null,
+        deterministicCandidate: { ...report.deterministicAction, category: report.adminAlert?.category || 'unsafe_link' },
+      };
+      await this.invoke({
+        message,
+        decision: llmDecision,
+        explicit: false,
+        isAdmin: message.isAdmin,
+        isOwner: message.isOwner,
+        hasSandbox: message.hasSandbox,
+        contextReady: true,
+        isCurrent: () => this.context.isCurrent(message),
+      });
+      return;
+    }
     try {
       await this.moderation.deterministicMute({
         message, decision, isAdmin: message.isAdmin, isCurrent: () => this.context.isCurrent(message),
@@ -891,7 +919,7 @@ export class TelegramController {
       this.observeTriggerContext(message);
       const hasDeterministicAction = Boolean(decision.deterministicAction);
       const hasLinks = message.urls.length > 0 || /https?:\/\/|(?:^|\s)(?:www\.|t\.me\/)/iu.test(message.text);
-      if (this.linkSafety && this.config.ALGORITHMIC_MUTE_ENABLED && hasLinks
+      if (this.linkSafety && hasLinks
         && this.linkPending < this.config.LINK_CHECK_MAX_QUEUE && this.tasks.size < 50) {
         this.linkPending++;
         this.launch(async () => {
@@ -1012,16 +1040,29 @@ export class TelegramController {
     if (!this.context.isCurrent(run.message)) return;
     if (run.decision.deterministicAction) {
       this.reactTriggered(run.message);
-      try {
-        if (c.ALGORITHMIC_MUTE_ENABLED) await this.moderation.deterministicMute(run, run.decision.deterministicAction);
-      } catch {
-        this.logger.warn('Algorithmic action unavailable; independent review is preserved');
-        await this.moderation.ping(run, 'review').catch(() => {});
+      if (c.ALGORITHMIC_MUTE_ENABLED) {
+        try {
+          await this.moderation.deterministicMute(run, run.decision.deterministicAction);
+        } catch {
+          this.logger.warn('Algorithmic action unavailable; independent review is preserved');
+          await this.moderation.ping(run, 'review').catch(() => {});
+        }
+        // Spam/flamewar enforcement and urgent/mother-insult semantic review are independent decisions.
+        const hasMotherCandidate = (run.decision.marks || []).some((m) => m.rule === 'mother_insult_candidate');
+        if (!run.explicit && !run.decision.urgent && !hasMotherCandidate) return;
+        run = { ...run, decision: { ...run.decision, deterministicAction: null } };
+      } else {
+        // Delegate mute/delete decision to the LLM instead of algorithmic enforcement.
+        run = {
+          ...run,
+          decision: {
+            ...run.decision,
+            shouldInvoke: true,
+            deterministicCandidate: run.decision.deterministicAction,
+            deterministicAction: null,
+          },
+        };
       }
-      // Spam/flamewar enforcement and urgent/mother-insult semantic review are independent decisions.
-      const hasMotherCandidate = (run.decision.marks || []).some((m) => m.rule === 'mother_insult_candidate');
-      if (c.ALGORITHMIC_MUTE_ENABLED && !run.explicit && !run.decision.urgent && !hasMotherCandidate) return;
-      run = { ...run, decision: { ...run.decision, deterministicAction: null } };
     }
     if (!run.explicit && !run.decision.shouldInvoke) return;
     const chatTemperature = run.chatTemperature
@@ -1038,7 +1079,8 @@ export class TelegramController {
     const fastTrack = this.emergencySwarm.shouldFastTrack(run, { primaryBusy, chatTemperature });
     const isCriticalChat = chatTemperature?.level === 'critical' || (chatTemperature?.score ?? 0) >= 75;
     const isPileOnCrisis = (chatTemperature?.target?.attackers ?? 0) >= 2 && (chatTemperature?.target?.score ?? 0) >= 75;
-    if (!run.explicit && !run.decision.urgent && !fastTrack && !isCriticalChat && !isPileOnCrisis && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
+    const hasDeterministicCandidate = Boolean(run.decision.deterministicCandidate);
+    if (!run.explicit && !run.decision.urgent && !fastTrack && !isCriticalChat && !isPileOnCrisis && !hasDeterministicCandidate && !run.contextReady && c.TRIGGER_CONTEXT_AFTER > 0) {
       this.reactTriggered(run.message);
       this.reports?.recordRuntimeEvent?.({
         type: 'trigger_context_wait',

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { TelegramController, normalizeMessage } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
 import { SituationDetector } from '../src/triggers/index.js';
+import { Moderation } from '../src/moderation.js';
 
 function fixture({ detector = new SituationDetector(), settings = {}, worker, linkSafety, agent } = {}) {
   const handlers = []; const runs = []; const mutes = []; const alerts = []; const sent = [];
@@ -161,4 +162,93 @@ test('escalated chat flamewar ("срач") applies algorithmic 5-minute mute wit
   assert.equal(f.mutes[0].directive.reason, 'flamewar');
   assert.equal(f.mutes[0].directive.seconds, 300);
   assert.deepEqual(f.mutes[0].directive.targetUserIds, [5, 6]);
+});
+
+test('when ALGORITHMIC_MUTE_ENABLED is false, spam/scam/flamewar/phishing delegate mute/delete decisions to LLM', async (t) => {
+  const f = fixture({
+    settings: { ALGORITHMIC_MUTE_ENABLED: false, TRIGGER_CONTEXT_AFTER: 10 },
+    linkSafety: {
+      checkMessage: async (msg) => ({
+        deterministicAction: {
+          action: 'mute', seconds: 1800, reason: 'confirmed_phishing',
+          chatId: msg.chatId, userId: msg.userId, evidenceMessageIds: [msg.messageId],
+        },
+        adminAlert: { required: true, category: 'unsafe_link', reason: 'confirmed_phishing', evidenceMessageIds: [msg.messageId] },
+        evidenceIds: ['gsb:SOCIAL_ENGINEERING:evil'],
+      }),
+    },
+  });
+  t.after(() => f.controller.stop());
+
+  // 1. Scam job ad delegates to LLM immediately (no algorithmic mute, no waiting for 10 follow-up messages)
+  await f.update('Набираем людей на работенку\nВсему обучим\nЗП 150$\nПодробности @markvelikiy', { message_id: 1, from: { id: 5 } });
+  assert.equal(f.mutes.length, 0);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].decision.deterministicAction, null);
+  assert.equal(f.runs[0].decision.deterministicCandidate?.reason, 'scam_job_spam');
+
+  // 2. Confirmed phishing link delegates to LLM instead of algorithmic mute
+  await f.update('Заходи сюда https://phishing.example/login', { message_id: 2, from: { id: 6 } });
+  assert.equal(f.mutes.length, 0);
+  assert.equal(f.runs.length, 2);
+  assert.equal(f.runs[1].decision.deterministicCandidate?.reason, 'confirmed_phishing');
+});
+
+test('Moderation.llmMute enforces category caps, protects admins, deletes message when requested, and supports shadow mode', async () => {
+  const restricted = [];
+  const deleted = [];
+  const sent = [];
+  const api = {
+    getChatMember: async (_chatId, uid) => ({
+      status: uid === 1 ? 'administrator' : 'member',
+      user: { id: uid, is_bot: false },
+    }),
+    restrictChatMember: async (...args) => restricted.push(args),
+    deleteMessage: async (chatId, msgId) => deleted.push([chatId, msgId]),
+    sendMessage: async (chatId, text) => { sent.push({ chatId, text }); return { message_id: sent.length }; },
+  };
+  let shadow = false;
+  const recorded = [];
+  const reports = { isShadowMode: () => shadow, recordAction: (entry) => recorded.push(entry) };
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), ownerIds: new Set([1]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_SECONDS: 300 },
+    api, reports, now: () => 100000,
+  });
+  const baseRun = {
+    message: { chatId: -1, userId: 5, messageId: 10, timestamp: 100000, text: 'спам' },
+    decision: { shouldInvoke: true, reasons: ['scam_job_spam'] },
+    visibleUserIds: new Set([5, 6]),
+    isCurrent: () => true,
+  };
+
+  // Clamps duration to category max (spam max = 86400) and deletes current message
+  const res = await moderation.llmMute(baseRun, { category: 'spam', seconds: 999999, deleteMessage: true, reason: 'Спам-рассылка' });
+  assert.equal(res.muted, true);
+  assert.equal(res.deleted, true);
+  assert.equal(res.seconds, 86400);
+  assert.deepEqual(deleted, [[-1, 10]]);
+  assert.equal(restricted.length, 1);
+
+  // Deduplicates repeat mute for same user + category within 60s
+  const dup = await moderation.llmMute(baseRun, { category: 'spam', seconds: 600 });
+  assert.equal(dup.duplicate, true);
+  assert.equal(restricted.length, 1);
+
+  // Can mute another visible participant (e.g. flamewar participant 6)
+  const flameRes = await moderation.llmMute(baseRun, { userId: 6, category: 'flamewar', seconds: 300 });
+  assert.equal(flameRes.muted, true);
+  assert.equal(flameRes.userId, 6);
+  assert.equal(flameRes.seconds, 300);
+
+  // Refuses to mute an admin or invisible user
+  await assert.rejects(moderation.llmMute({ ...baseRun, visibleUserIds: new Set([1, 5, 6]) }, { userId: 1, category: 'spam' }), /защищена|администратор/i);
+  await assert.rejects(moderation.llmMute(baseRun, { userId: 999, category: 'spam' }), /не найден в прочитанном контексте/i);
+
+  // Respects shadow mode without touching Telegram
+  shadow = true;
+  const shadowRes = await moderation.llmMute(baseRun, { userId: 6, category: 'advertising', deleteMessage: false });
+  assert.equal(shadowRes.shadow, true);
+  assert.equal(shadowRes.muted, false);
+  assert.equal(shadowRes.wouldMute, true);
+  assert.equal(restricted.length, 2);
 });

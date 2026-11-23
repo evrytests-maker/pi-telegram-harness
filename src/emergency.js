@@ -44,13 +44,16 @@ export class EmergencySwarm {
     );
     const isPileOnCrisis = Number(temp?.target?.attackers ?? 0) >= 2 && Number(temp?.target?.score ?? 0) >= 75;
 
+    const candidateReason = decision.deterministicCandidate?.reason || '';
+    if (candidateReason === 'scam_job_spam' || candidateReason === 'confirmed_phishing') return true;
+
     // Critical tension on the chat OR multi-attacker pile-on crisis on a person triggers immediate parallel triage.
     if (chatTempLevel === 'critical' || chatTempScore >= 75 || isPileOnCrisis) return true;
 
     // When primary Tali is busy in this chat, spin up a parallel emergency Tali
-    // for mother insults, hot chat tension, hot per-person tension, flamewars, or chat-wide escalations.
+    // for mother insults, hot chat tension, hot per-person tension, flamewars, spam candidates, or chat-wide escalations.
     if (primaryBusy) {
-      if (hasMotherInsult) return true;
+      if (hasMotherInsult || Boolean(decision.deterministicCandidate)) return true;
       if (chatTempScore >= 50 || personTempScore >= 50 || decision.flamewarActive || decision.activation === 'chat') return true;
     }
     return false;

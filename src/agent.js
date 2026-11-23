@@ -306,6 +306,16 @@ export class HarnessAgent {
           },
           ['category'],
           ({ category: reason, deleteMessage }) => this.moderation.emergencyMute(run, reason, { deleteMessage })),
+        tool('moderate_mute',
+          {
+            userId: number(1, Number.MAX_SAFE_INTEGER),
+            category,
+            seconds: number(60, 1209600),
+            deleteMessage: { type: 'boolean' },
+            reason: string(240),
+          },
+          ['category'],
+          (args) => this.moderation.llmMute(run, args)),
       );
     }
     if (canDeleteMessages) {

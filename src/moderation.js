@@ -60,6 +60,20 @@ export const REASONS = {
   review: 'Требуется проверка контекста администратором',
 };
 
+export const LLM_MUTE_RULES = Object.freeze({
+  spam: { defaultSeconds: 1800, maxSeconds: 86400 },
+  advertising: { defaultSeconds: 259200, maxSeconds: 259200 },
+  flamewar: { defaultSeconds: 300, maxSeconds: 3600 },
+  mother_insult: { defaultSeconds: 900, maxSeconds: 3600 },
+  harassment: { defaultSeconds: 3600, maxSeconds: 259200 },
+  prohibited_media: { defaultSeconds: 86400, maxSeconds: 604800 },
+  unsafe_link: { defaultSeconds: 1800, maxSeconds: 259200 },
+  provocation: { defaultSeconds: 3600, maxSeconds: 1209600 },
+  threat: { defaultSeconds: 300, maxSeconds: 3600 },
+  personal_data: { defaultSeconds: 300, maxSeconds: 3600 },
+  review: { defaultSeconds: 300, maxSeconds: 1800 },
+});
+
 export class Moderation {
   constructor({ config, api, database, reports = null, now = Date.now }) {
     Object.assign(this, { config, api, database, reports, now });
@@ -68,6 +82,7 @@ export class Moderation {
     this.volatileWarnings = new Map();
     this.emergencies = new Map();
     this.deterministicMutes = new Map();
+    this.llmMutes = new Map();
     this.targetLocks = new Map();
   }
 
@@ -205,6 +220,154 @@ export class Moderation {
     }
     for (const [id, value] of this.emergencies) if (value.until * 1000 + 3600000 < now) this.emergencies.delete(id);
     for (const [id, value] of this.deterministicMutes) if (value.until * 1000 + 3600000 < now) this.deterministicMutes.delete(id);
+    for (const [id, value] of this.llmMutes) if (value.at + 3600000 < now) this.llmMutes.delete(id);
+  }
+
+  async llmMute(run, args = {}) {
+    const targetUserId = Number.isSafeInteger(args?.userId) && args.userId > 0
+      ? args.userId
+      : run?.message?.userId;
+    const key = `${run?.message?.chatId}:${targetUserId}`;
+    return this.withTargetLock(key, () => this.applyLlmMute(run, args));
+  }
+
+  async applyLlmMute(run, { userId = null, category = 'review', seconds = null, deleteMessage = false, reason = '' } = {}) {
+    this.prune();
+    if (!run?.message || !Number.isSafeInteger(run.message.chatId)) {
+      throw new Error('Некорректный контекст сообщения.');
+    }
+    if (run.explicit && !run.isAdmin && !run.decision?.shouldInvoke && !run.emergencyMode) {
+      throw new Error('Автоматический мут недоступен по обычному запросу участника.');
+    }
+    const rule = LLM_MUTE_RULES[category];
+    if (!rule) throw new Error('Недопустимая категория нарушения для мута.');
+    const chatId = run.message.chatId;
+    const targetUserId = userId !== null && userId !== undefined ? userId : run.message.userId;
+    if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+      throw new Error('Неоднозначный автор или целевой участник.');
+    }
+    if (targetUserId === run.message.userId && run.message.anonymous) {
+      throw new Error('Нельзя применить мут к анонимному отправителю.');
+    }
+    const visibleUsers = run.visibleUserIds instanceof Set ? run.visibleUserIds : null;
+    if (targetUserId !== run.message.userId && (!visibleUsers || !visibleUsers.has(targetUserId))) {
+      throw new Error('Участник не найден в прочитанном контексте чата.');
+    }
+    const now = this.now();
+    if (now - run.message.timestamp > 600000 || run.message.timestamp > now + 5000) {
+      throw new Error('Сообщение слишком старое для автоматического мута.');
+    }
+    const baseDefault = (category === 'threat' || category === 'personal_data')
+      ? (this.config.EMERGENCY_MUTE_SECONDS || rule.defaultSeconds)
+      : rule.defaultSeconds;
+    const requestedSeconds = seconds !== null && seconds !== undefined ? Math.trunc(Number(seconds)) : baseDefault;
+    if (!Number.isSafeInteger(requestedSeconds) || requestedSeconds < 60) {
+      throw new Error('Длительность мута должна быть не менее 60 секунд.');
+    }
+    const durationSeconds = Math.min(requestedSeconds, rule.maxSeconds);
+    const dedupeKey = `${chatId}:${targetUserId}:${category}`;
+    const existing = this.llmMutes.get(dedupeKey);
+    if (existing && existing.at + 60000 > now) {
+      return { muted: true, duplicate: true, userId: targetUserId, category, seconds: existing.seconds, deleted: false, deletedMessageIds: [], notified: false };
+    }
+    const isCurrentAuthor = targetUserId === run.message.userId;
+    const shouldDelete = Boolean(deleteMessage) && isCurrentAuthor && Number.isSafeInteger(run.message.messageId) && run.message.messageId > 0;
+    const member = await this.assertTarget(chatId, targetUserId, { allowLeft: shouldDelete });
+    if (isCurrentAuthor && run.isCurrent && !run.isCurrent()) {
+      throw new Error('Сообщение изменено до применения мута.');
+    }
+    const canMute = this._canApplyMute(member);
+    if (!canMute && !(shouldDelete && ['restricted', 'left', 'kicked'].includes(member.status))) {
+      throw new Error('Участник уже ограничен; существующие ограничения не заменяются.');
+    }
+    const until = Math.floor(now / 1000) + durationSeconds;
+    const reasonText = String(reason || '').trim().slice(0, 240) || REASONS[category] || category;
+    const source = run.emergencyMode ? 'emergency_llm' : 'moderation_llm';
+    const isShadow = this.isShadowMode();
+    this.llmMutes.set(dedupeKey, { at: now, until, seconds: durationSeconds });
+    while (this.llmMutes.size > 5000) this.llmMutes.delete(this.llmMutes.keys().next().value);
+    if (isShadow) {
+      this._recordAction({
+        chatId,
+        messageId: run.message.messageId,
+        targetUserId,
+        targetUsername: isCurrentAuthor ? run.message.username : null,
+        targetName: isCurrentAuthor ? run.message.name : null,
+        actorId: 0,
+        mode: 'shadow',
+        source,
+        action: 'auto_mute',
+        category,
+        reason: reasonText,
+        seconds: canMute ? durationSeconds : null,
+        deleted: shouldDelete,
+        messageText: isCurrentAuthor ? (run.message.text || '') : '',
+        details: { wouldMute: canMute, wouldDelete: shouldDelete, llmDecided: true },
+      });
+      run.onEmergencyAction?.({
+        userId: targetUserId, messageId: run.message.messageId, action: 'moderate_mute',
+        category, muted: false, shadow: true, deleted: false, deletedMessageIds: [], seconds: durationSeconds, notified: false,
+      });
+      return {
+        muted: false, shadow: true, wouldMute: canMute, wouldDelete: shouldDelete,
+        userId: targetUserId, category, seconds: durationSeconds, deleted: false, deletedMessageIds: [], notified: false,
+      };
+    }
+    const deletedMessageIds = shouldDelete
+      ? await this._deleteEmergencyMessages(chatId, [run.message.messageId])
+      : [];
+    const deleted = deletedMessageIds.length > 0;
+    if (deleted && typeof run.onMessagesDeleted === 'function') run.onMessagesDeleted(deletedMessageIds);
+    let muted = false;
+    if (canMute) {
+      await this.api.restrictChatMember(chatId, targetUserId, { can_send_messages: false }, {
+        until_date: until, use_independent_chat_permissions: true,
+      });
+      muted = true;
+      this._safeRecordSanction(chatId, targetUserId, 0, 'auto_mute', reasonText, durationSeconds, until * 1000, now);
+    }
+    if (category === 'mother_insult' && isCurrentAuthor && muted) run.motherInsultMuted = true;
+    this._recordAction({
+      chatId,
+      messageId: run.message.messageId,
+      targetUserId,
+      targetUsername: isCurrentAuthor ? run.message.username : null,
+      targetName: isCurrentAuthor ? run.message.name : null,
+      actorId: 0,
+      mode: 'executed',
+      source,
+      action: 'auto_mute',
+      category,
+      reason: reasonText,
+      seconds: muted ? durationSeconds : null,
+      deleted,
+      messageText: isCurrentAuthor ? (run.message.text || '') : '',
+      details: { muted, deletedMessageIds, llmDecided: true },
+    });
+    let notified = false;
+    try {
+      const forcePing = ['threat', 'personal_data', 'unsafe_link', 'prohibited_media', 'advertising'].includes(category);
+      await this.ping(run, category, forcePing, { skipReport: true });
+      if (category !== 'mother_insult') {
+        const dur = formatDurationRu(durationSeconds);
+        const notice = muted
+          ? (deleted
+            ? `Нарушающее сообщение удалено, участнику выдан мут на ${dur}. Администраторы уведомлены.`
+            : `Участнику выдан мут на ${dur} (${REASONS[category] || category}). Администраторы уведомлены.`)
+          : 'Нарушающее сообщение удалено (участник уже ограничен). Администраторы уведомлены.';
+        await this.api.sendMessage(chatId, notice, this.options(run));
+      }
+      notified = true;
+    } catch { /* Mute and deletion remain applied even if notification fails. */ }
+    run.onEmergencyAction?.({
+      userId: targetUserId, messageId: run.message.messageId, action: 'moderate_mute',
+      category, muted, deleted, deletedMessageIds, seconds: muted ? durationSeconds : 0, notified,
+    });
+    return {
+      muted, deleted, deletedMessageIds, duplicate: false,
+      userId: targetUserId, category, seconds: muted ? durationSeconds : 0,
+      untilFormatted: formatDateRu(until * 1000), notified,
+    };
   }
 
   async deterministicMute(run, directive) {

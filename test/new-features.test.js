@@ -91,7 +91,7 @@ test('Moderation auto-mutes, deletes message, pings admins on scam_job_spam and 
     sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length }; },
   };
   try {
-    const cfg = loadConfig({ ...baseEnv, DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
+    const cfg = loadConfig({ ...baseEnv, ALGORITHMIC_MUTE_ENABLED: 'true', DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
     const reports = new BotReportManager({ config: cfg, database: db, api, now: () => 100000 });
     reports.rememberChatTitle(-1001, 'Главный чат');
     reports.registerAdminDmInteraction(10); // L2 admin started bot in DM
@@ -181,7 +181,7 @@ test('Error report system saves readable .log files on server when admin clicks 
     on: (filter, handler) => handlers.push({ filter, handler }),
   };
   try {
-    const cfg = loadConfig({ ...baseEnv, DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
+    const cfg = loadConfig({ ...baseEnv, ALGORITHMIC_MUTE_ENABLED: 'true', DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
     const reports = new BotReportManager({ config: cfg, database: db, api: bot.api });
     const context = new ChatContext();
     const detector = new SituationDetector();
@@ -508,7 +508,7 @@ test('Bulk delete: all messages, user messages, lastCount, ID range (chunked 100
     assert.equal(parseDirectStaffOrder('Тали, удали все сообщения?'), null);
 
     // 2. Moderation.deleteMessages bulk modes & chunked api.deleteMessages
-    const cfg = loadConfig({ ...baseEnv, DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
+    const cfg = loadConfig({ ...baseEnv, ALGORITHMIC_MUTE_ENABLED: 'true', DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
     const bulkBatches = [];
     const singleDeleted = [];
     const api = {

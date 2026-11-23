@@ -10,6 +10,7 @@ const definitions = {
   read_web: ['url'],
   ping_admin: ['category'],
   emergency_mute: ['category', 'deleteMessage'],
+  moderate_mute: ['userId', 'category', 'seconds', 'deleteMessage', 'reason'],
   delete_message: ['messageId', 'messageIds', 'userId', 'all', 'lastCount', 'fromMessageId', 'toMessageId', 'includeCurrent', 'reason', 'category'],
   request_moderation: ['action', 'userId', 'category', 'seconds'],
   staff_moderate: ['action', 'userId', 'seconds', 'untilIso', 'reason'],

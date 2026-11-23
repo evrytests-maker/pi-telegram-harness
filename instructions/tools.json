@@ -36,6 +36,17 @@
       "deleteMessage": "Optional boolean: delete the offending message immediately. Defaults to true for personal_data leaks and false otherwise; set true for threat only when removing the message is necessary."
     }
   },
+  "moderate_mute": {
+    "label": "Rule-based moderation mute",
+    "description": "Apply a rule-based mute during automatic moderation after verifying the context yourself (the algorithm does not auto-mute or auto-delete; detector marks and deterministicCandidate are only signals). Choose the category and duration according to the chat rules; the server enforces per-category maximum durations, protects admins/owners/bots, never bans autonomously, and notifies administrators. Optionally pass userId to mute a specific visible offender (e.g. each active participant in an escalated flamewar) and deleteMessage: true to also delete the current offending message.",
+    "parameters": {
+      "userId": "Optional numeric Telegram user ID from the read chat context (defaults to the current message author).",
+      "category": "Violation category: spam, advertising, flamewar, mother_insult, harassment, prohibited_media, unsafe_link, provocation, threat, personal_data, or review.",
+      "seconds": "Optional mute duration in seconds (>=60, server-clamped to the category rule maximum; omits to use the rule default).",
+      "deleteMessage": "Optional boolean: also delete the current message when targeting its author. Defaults to false.",
+      "reason": "Optional concise Russian reason recorded in the moderation log."
+    }
+  },
   "delete_message": {
     "label": "Delete chat messages",
     "description": "Delete one, many, or all messages in the current chat or topic. During automatic moderation, use this for clear violations such as scam job ads, spam, flood, doxxing, prohibited media/symbols, or unsafe links, including removing all observed messages from a non-staff offender via userId (never deletes staff messages). During explicit requests from configured administrators (ADMIN_IDS) or owners (OWNER_IDS), can delete any single or batch messageIds, all observed messages from a userId, the last N messages (lastCount), an explicit ID range (fromMessageId..toMessageId, including pre-restart messages), or all messages in the chat/topic (all: true, sweeping up to 1000 messages per call). Check returned deletedCount, oldestAttemptedId, and hasMoreOlder.",

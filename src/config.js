@@ -114,7 +114,7 @@ export function loadConfig(env = process.env) {
     PI_SESSION_MAX: integer(4, 1, 16),
     PI_SESSION_IDLE_MS: integer(1800000, 10000, 86400000),
     PI_MAX_FILE_BYTES: integer(4194304, 1024, 10485760),
-    ALGORITHMIC_MUTE_ENABLED: bool(true),
+    ALGORITHMIC_MUTE_ENABLED: bool(false),
     LINK_CHECK_ENABLED: bool(false),
     LINK_CHECK_PROVIDERS: linkProviders,
     GOOGLE_SAFE_BROWSING_API_KEY: z.string().max(512).default(''),
