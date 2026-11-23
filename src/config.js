@@ -5,6 +5,7 @@ import { CompatSchemasByApi } from '@earendil-works/pi-ai/providers/compat-schem
 export const CONTEXT_OUTPUT_RESERVE_TOKENS = 512;
 export const INSTRUCTIONS_TOKEN_LIMIT = 2000;
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const UI_THINKING_LEVELS = ['low', 'medium', 'high', 'max'];
 
 const bool = (fallback) => z.enum(['true', 'false']).default(String(fallback)).transform((v) => v === 'true');
 const integer = (fallback, min, max) => z.coerce.number().int().min(min).max(max).default(fallback);
@@ -133,6 +134,8 @@ export function loadConfig(env = process.env) {
     EMERGENCY_LLM_THINKING_LEVEL: z.enum(THINKING_LEVELS).default('low'),
     ADMIN_PING_COOLDOWN_MS: integer(300000, 10000, 3600000),
     DATABASE_PATH: z.string().default('/data/moderation.sqlite'),
+    ERROR_REPORTS_DIR: z.string().default(''),
+    SHADOW_MODE_DEFAULT: bool(false),
     PI_AGENT_DIR: z.string().default(''),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
     SESSION_MAX_CONTEXT_TOKENS: z.coerce.number().int().refine((v) => v === 0 || (v >= 2000 && v <= 500000), { message: 'Expected 0 (auto) or integer 2000..500000' }).default(48000),

@@ -137,6 +137,37 @@ const p = Object.fromEntries(Object.entries({
   link: '(https?://|t[.]me/|www[.])',
   price: '([$€₽][ ]*[0-9]|[0-9][ ]*([$€₽]|руб(лей|ля|ль)?|р[.]?|usd|eur|доллар[а-я]*|евро)([^а-яa-z]|$))',
   commercial: '(купи|купить|закажи|промокод|скидк|подпиш|вступай|переходи|заработ|доход|инвестир|прибыл|пирамид|криптосигнал|раскрутк.{0,15}счет|buy now|subscribe|join (my|our)|discount|promo code|passive income|crypto signals|guaranteed.{0,15}(profit|returns))',
+  jobRecruit: '(^|[^\\p{L}\\p{N}_])(' + [
+    'набира(ем|ю)[ ,]+(люд(ей|и)|ребят|сотрудник(ов|а)|работник(ов|а)|менеджер(ов|а)|парн(ей|я)|девуш(ек|ку)|команд(у|е)|персонал|желающих|курьер(ов|а)|воркер(ов|а)|дроп(ов|а)|исполнител(ей|я))',
+    '(нужны|требу(ются|ется))[ ,]+(люд(и|ей)|ребята|сотрудник(и|ов)|работник(и|ов)|менеджер(ы|ов)|парни|девушки|исполнител(и|ей)|желающие|воркер(ы|ов)|курьер(ы|ов)|помощник(и|ов))[ ,]+(на[ ,]+|в[ ,]+|для[ ,]+|с[ ,]+|от[ ,]+|удален[а-я]*|онлайн)',
+    'ищ(ем|у)[ ,]+(люд(ей|и)|ребят|парн(ей|я)|девуш(ек|ку)|сотрудник(ов|а)|работник(ов|а)|менеджер(ов|а)|напарник(ов|а)|воркер(ов|а)|курьер(ов|а)|исполнител(ей|я)|желающих)[ ,]+(на[ ,]+|в[ ,]+(команд[а-я]*|проект[а-я]*|офис[а-я]*|тг|телеграм[а-я]*)|для[ ,]+(работ[а-я]*|подработ[а-я]*|заработ[а-я]*)|с[ ,]+(оплат[а-я]*|доход[а-я]*|зп))',
+    'приглаша(ем|ю)[ ,]+(в[ ,]+команд[а-я]*|на[ ,]+(работ(у|енк[а-я]*)|подработк[а-я]*|удаленк[а-я]*))',
+    '(открыт[ ,]+набор|ведет(ся)?[ ,]+набор|идет[ ,]+набор)[ ,]+(людей|сотрудников|в[ ,]+команд[а-я]*|на[ ,]+(работ[а-я]*|подработ[а-я]*|удален[а-я]*))',
+    '(на[ ,]+работенк(у|е)|есть[ ,]+(работенк(а|у)|подработк(а|у)|темк(а|у)[ ,]+(с|на|от|по)))',
+    'предлага(ем|ю)[ ,]+(подработк(у|е)|работенк(у|е)|удаленн(ую|ой)[ ,]+работ(у|е)|заработок[ ,]+(от|в[ ,]+день|онлайн|с[ ,]+телефона))',
+    '(легк(ий|ие)|быстр(ый|ые))[ ,]+(деньги|заработок)[ ,]+(от|до|в[ ,]+день|онлайн|с[ ,]+телефона|без[ ,]+вложений)',
+    'hiring[ ,]+(people|workers|staff|remote).{0,30}(no experience|daily pay|dm|pm|@)',
+  ].join('|') + ')([^\\p{L}\\p{N}_]|$)',
+  jobMoney: '((^|[^\\p{L}\\p{N}_])(зп|з/п|зарплат(а|ы|у)|оплат(а|ы|у)|выплат(ы|а)|доход|заработок|ставк(а|у)|профит|плат(им|ят))[ ,:—-]*(от[ ,]+|до[ ,]+)?([0-9]|[$€₽]{2,})|[$€₽][ ]*[0-9]|[0-9][0-9 .,]*[ ]*([$€₽]|usdt|usd|eur|руб(лей|ля|ль)?|р[.]?|тыс[а-я.]*|к[ ]*(в[ ]+(день|неделю|месяц|смену)|/день|/смену))([^\\p{L}\\p{N}_]|$)|(^|[^\\p{L}\\p{N}_])(ежедневн(ые|ая)[ ,]+выплат(ы|а)|выплат(ы|а)[ ,]+(каждый[ ,]+день|ежедневно|сразу|в[ ,]+крипт[а-я]*|в[ ,]+usdt)|высокий[ ,]+доход|от[ ,]+[0-9]+[ ,]*([$€₽]|usdt|тыс[а-я.]*|к))([^\\p{L}\\p{N}_]|$))',
+  jobLure: '(^|[^\\p{L}\\p{N}_])(' + [
+    'всему[ ,]+обуч(им|у|ат|аем)',
+    'обучен(ие|ию)[ ,]+(с[ ,]+нуля|бесплатн[а-я]*|предоставля(ем|ется)|проводим|за[ ,]+наш[ ,]+счет)',
+    '(можно[ ,]+)?без[ ,]+опыт(а|у)',
+    'опыт[ ,]+(работы[ ,]+)?не[ ,]+(нужен|требуется|важен|обязателен)',
+    'с[ ,]+нуля[ ,]+(доведем|обучим|научим|до[ ,]+(результат[а-я]*|профит[а-я]*|доход[а-я]*))',
+    'доведем[ ,]+до[ ,]+(результат[а-я]*|профит[а-я]*|перв(ой|ого)[ ,]+(выплат[а-я]*|доход[а-я]*|заработ[а-я]*))',
+    'свободный[ ,]+график',
+    '(работа(ть)?|заработок)[ ,]+(с[ ,]+телефона|онлайн[ ,]+без[ ,]+вложений|на[ ,]+дому[ ,]+без[ ,]+опыта)',
+    'без[ ,]+вложений',
+    '(занятость[ ,]+(от[ ,]+)?[1-4]|[1-4][-–— ][2-5])[ ,]+час(а|ов)?[ ,]+в[ ,]+день',
+    'no[ ,]+experience[ ,]+(needed|required)|full[ ,]+training[ ,]+provided',
+  ].join('|') + ')([^\\p{L}\\p{N}_]|$)',
+  jobContact: '(@[a-z0-9_]{4,32}|(https?://)?(t[.]me|telegram[.]me)/[+a-z0-9_.-]+|(^|[^\\p{L}\\p{N}_])(подробност(и|ями)|пиш(и|ите)|писать|обращ(айся|айтесь)|отклик[а-я]*|связ(ь|аться)|по[ ,]+вопросам|за[ ,]+подробност[а-я]*)[ ,:—-]*(в[ ,]+)?(лс|л/с|личк(у|е)|директ|тг|телеграм|dm|pm)([^\\p{L}\\p{N}_]|$))',
+  jobCtaContact: '((^|[^\\p{L}\\p{N}_])(подробност(и|ями)|пиш(и|ите)|писать|обращ(айся|айтесь)|отклик[а-я]*|связ(ь|аться)|по[ ,]+вопросам|за[ ,]+подробност[а-я]*|контакт(ы)?|в[ ,]+лс|в[ ,]+л/с|в[ ,]+личк(у|е)|в[ ,]+директ|жми|переходи|dm|pm)([^\\p{L}\\p{N}_]|$)|(https?://)?(t[.]me|telegram[.]me)/[+a-z0-9_.-]+)',
+  jobHandleOrLink: '(@[a-z0-9_]{4,32}|(https?://)?(t[.]me|telegram[.]me)/[+a-z0-9_.-]+)',
+  jobContextWord: '(^|[^\\p{L}\\p{N}_])(работенк(а|у|е|и)|подработк(а|у|е|и)|удаленк(а|у|е)|заработ(ок|ать|ка)|ваканси(я|и|ю)|темк(а|у|и)|в[ ,]+команд(у|е)|курьер(ы|ов)|воркер(ы|ов)|дроп(ы|ов)|арбитраж|трафик|менеджер(ы|ов))([^\\p{L}\\p{N}_]|$)',
+  jobSeeker: '(^|[^\\p{L}\\p{N}_])(я[ ,]+ищу|ищу[ ,]+(себе[ ,]+)?(работ(у|енку)|подработк(у|е)|стажировк(у|е)|ваканси(ю|и))|могу[ ,]+поработать|ищу[ ,]+заказ(ы|чиков))([^\\p{L}\\p{N}_]|$)',
+  scamCitation: '(пример[ ,]+(спам|реклам|скам|объявлен|развод|мошенн)|это[ ,]+(спам|скам|цитата|пример)|цитирую|он[ ,]+написал|она[ ,]+написала|вот[ ,]+такой[ ,]+спам|удаля(ть|й)[ ,]+такое)',
   useful: '(github[.]com|wikipedia[.]org|arxiv[.]org|библиотек|документац|учебник|научн|library|documentation|educational)',
   recommend: '(рекомендую|советую|попробуй|можно использовать|recommend|try this|you can use)',
   request: '(посоветуй|посоветуйте|порекомендуй|подскажите|какую? (библиотек|сервис|платформ|инструмент)|recommend.{0,25}(tool|library|service)|any (tool|library|service)|looking for.{0,25}(tool|library|service))',
@@ -162,10 +193,10 @@ function clausesOf(text) {
 }
 
 function withoutNegatedJoking(text) {
-  return text.replace(/не[ ]+шучу|это[ ]+не[ ]+шутка|без[ ]+сарказма|not joking|not a joke/giu, ' ');
+  return text.replace(/не[ ]+шучу|это[ ]+не[ ]+шутка|без[ ]+сарказма|не[ ]+в[ ]+игре|не[ ]+в[ ]+майнкрафт|not joking|not a joke/giu, ' ');
 }
 
-function analyzeSource(text, targetId, source, confidence, minOcrConfidence) {
+function analyzeSource(text, targetId, source, confidence, minOcrConfidence, extraUrls = []) {
   const clauses = clausesOf(text);
   const highConfidence = source !== 'ocr' || (confidence !== null && confidence >= minOcrConfidence);
   let negative = false;
@@ -221,9 +252,10 @@ function analyzeSource(text, targetId, source, confidence, minOcrConfidence) {
       || p.motherDirectSlur.test(clause))
       && !p.citation.test(clause) && !p.hypothetical.test(clause);
 
+    const nonJokingContext = p.citation.test(clause) || p.hypothetical.test(clause);
     hateIncitement ||= p.hateTarget.test(clause) && p.hateAction.test(clause) && !contextual;
-    prohibitedSymbol ||= p.naziSymbol.test(clause) && !contextual;
-    violenceCall ||= p.violenceCall.test(clause) && !contextual;
+    prohibitedSymbol ||= p.naziSymbol.test(clause) && !nonJokingContext;
+    violenceCall ||= p.violenceCall.test(clause) && !nonJokingContext;
     adminImpersonation ||= p.adminImpersonation.test(clause) && !p.negatedAdmin.test(clause) && !contextual;
 
     const kinds = [];
@@ -237,7 +269,7 @@ function analyzeSource(text, targetId, source, confidence, minOcrConfidence) {
     const thirdParty = p.thirdParty.test(clause) || (targetId !== null && p.addressedOwner.test(clause));
     const selfSharing = p.selfSharing.test(clause) && !p.thirdParty.test(clause);
     const consent = p.consent.test(clause) && !p.negatedConsent.test(clause);
-    const disclosureEvidence = disclosure && kinds.length > 0 && thirdParty && !selfSharing && !consent && !contextual;
+    const disclosureEvidence = disclosure && kinds.length > 0 && thirdParty && !selfSharing && !consent && !nonJokingContext;
     // A public profile plus "his page" does not establish a private leak or lack
     // of consent. Ask for context instead of granting emergency-mute eligibility.
     const socialOnly = kinds.length === 1 && kinds[0] === 'social_profile';
@@ -246,6 +278,24 @@ function analyzeSource(text, targetId, source, confidence, minOcrConfidence) {
     if (disclosure && !selfSharing) for (const kind of kinds) sensitiveKinds.add(kind);
   });
 
+  const flatText = text.replace(/\n+/gu, ' ');
+  const extraUrlText = Array.isArray(extraUrls) && extraUrls.length ? ` ${extraUrls.join(' ').toLowerCase()}` : '';
+  const contactSurface = `${flatText}${extraUrlText}`;
+  const isScamCitation = p.citation.test(flatText) || p.hypothetical.test(flatText) || p.scamCitation.test(flatText);
+  const hasJobRecruit = p.jobRecruit.test(flatText);
+  const hasJobMoney = p.jobMoney.test(flatText);
+  const hasJobLure = p.jobLure.test(flatText);
+  const hasJobContact = p.jobContact.test(contactSurface);
+  const hasJobCtaContact = p.jobCtaContact.test(contactSurface);
+  const hasJobHandleOrLink = p.jobHandleOrLink.test(contactSurface);
+  const hasJobContextWord = p.jobContextWord.test(flatText);
+  const isJobSeeker = p.jobSeeker.test(flatText);
+  const scamJobCandidate = !isScamCitation && !isJobSeeker && !p.useful.test(flatText) && (
+    (hasJobRecruit && hasJobContact && (hasJobMoney || hasJobLure))
+    || (hasJobContextWord && hasJobMoney && hasJobLure && hasJobCtaContact && hasJobHandleOrLink)
+  );
+  const scamJobSpam = scamJobCandidate && highConfidence;
+
   return {
     negative, sendoff, severeAggression, directedAggression, extrusion, bullyingIncitement,
     motherInsult, hateIncitement, prohibitedSymbol, violenceCall, adminImpersonation,
@@ -253,6 +303,8 @@ function analyzeSource(text, targetId, source, confidence, minOcrConfidence) {
     urgentThreat: threat && highConfidence,
     urgentDoxxing: doxxing && highConfidence,
     sensitiveKinds: [...sensitiveKinds],
+    scamJobCandidate,
+    scamJobSpam,
     promotion: p.commercial.test(text) && (p.link.test(text) || p.price.test(text)),
     usefulRecommendation: p.useful.test(text) && p.recommend.test(text) && !p.commercial.test(text),
     request: p.request.test(text), selfProject: p.selfProject.test(text) && !p.commercial.test(text),
@@ -274,10 +326,11 @@ export function extractFacts(message, targetId, options, fingerprint) {
     sources.push({ source: 'ocr', text: normalizeForDetection(ocrRegexText, options.maxTextLength), regexText: ocrRegexText,
       confidence: confidence === null ? null : Math.max(0, Math.min(1, confidence)) });
   }
+  const messageUrls = Array.isArray(message.urls) ? message.urls.filter((u) => typeof u === 'string').slice(0, 32) : [];
   const analyzed = sources.map((item) => ({ ...item,
     facts: analyzeSource(item.regexText.split(/[\r\n]+/u)
       .map((line) => normalizeForDetection(line, options.maxTextLength)).join('\n'),
-    targetId, item.source, item.confidence, options.minOcrConfidence) }));
+    targetId, item.source, item.confidence, options.minOcrConfidence, item.source === 'text' ? messageUrls : []) }));
   const any = (name) => analyzed.some((item) => item.facts[name]);
   const tokens = [...new Set(fullText.match(/[\p{L}\p{N}]+/gu) ?? [])].slice(0, 128);
   // URL components are not conversational words and must not inflate the
@@ -318,6 +371,8 @@ export function extractFacts(message, targetId, options, fingerprint) {
       urgentDoxxingSources: analyzed.filter((item) => item.facts.urgentDoxxing).map((item) => item.source),
       sourceTypes: analyzed.filter((item) => item.text).map((item) => item.source),
       sensitiveKinds: [...new Set(analyzed.flatMap((item) => item.facts.sensitiveKinds))],
+      scamJobCandidate: any('scamJobCandidate'),
+      scamJobSpam: any('scamJobSpam'),
       promotion: any('promotion'), usefulRecommendation: any('usefulRecommendation'),
       request: any('request'), selfProject: any('selfProject'),
       short: fullText.length > 0 && fullText.length <= 48 && tokens.length <= 4 && !p.formula.test(fullText),

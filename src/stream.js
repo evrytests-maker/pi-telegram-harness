@@ -8,6 +8,8 @@ export const TOOL_LABELS = {
   ping_admin: 'зову админов...',
   request_moderation: 'готовлю запрос админам...',
   emergency_mute: 'выдаю экстренный мут...',
+  delete_message: 'удаляю сообщение...',
+  bot_reports: 'собираю отчёт по действиям...',
   admin_database: 'работаю с базой...',
   bash: 'выполняю команду в песочнице...',
   read: 'читаю файл...',
@@ -51,7 +53,9 @@ export function redactSecrets(text) {
   out = out.replace(/\bAIza[0-9A-Za-z_-]{10,}/g, '***');
   out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{10,}/g, '***');
   out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}/g, '***');
-  // Query parameters and env-style key/value secrets.
+  // Query parameters, headers, and env-style key/value secrets.
+  out = out.replace(/\b(x-api-key|auth-key|api-key)(\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s&;,'"}\])]+)/gi, '$1$2***');
+  out = out.replace(/\b(authorization)(\s*:\s*)(?:Bearer|Token|Basic)\s+[^\s'"]+/gi, '$1$2***');
   out = out.replace(
     /\b((?:[a-z0-9_]*_)?(?:api_?key|token|key|password|secret|auth))(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s&;,'"}\])]+)/gi,
     '$1$2***',
@@ -137,6 +141,22 @@ export function formatToolStatus(name, args) {
     case 'emergency_mute': {
       const category = cleanField(args.category, 40);
       return category ? `экстренный мут (${category})` : fallback;
+    }
+    case 'delete_message': {
+      if (args.all === true) return 'удаляю все сообщения...';
+      if (Number.isFinite(Number(args.userId)) && Number(args.userId) > 0) return 'удаляю все сообщения участника...';
+      if (Number.isFinite(Number(args.lastCount)) && Number(args.lastCount) > 0) return `удаляю последние ${Math.trunc(Number(args.lastCount))} сообщ...`;
+      if (Number.isFinite(Number(args.fromMessageId))) return 'удаляю диапазон сообщений...';
+      const count = Array.isArray(args.messageIds) ? args.messageIds.length : (args.messageId ? 1 : 0);
+      return count > 1 ? `удаляю сообщения (${count} шт.)` : fallback;
+    }
+    case 'bot_reports': {
+      const action = cleanField(args.action, 30);
+      return action === 'export_file'
+        ? 'формирую полный файл отчёта...'
+        : action === 'list_errors' || action === 'read_error'
+          ? 'читаю отчёты об ошибках...'
+          : fallback;
     }
     case 'admin_database': {
       const action = cleanField(args.action, 30);

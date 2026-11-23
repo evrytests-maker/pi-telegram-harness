@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { InputFile } from 'grammy';
 import { Agent } from '@earendil-works/pi-agent-core';
-import { contentText, createModels, createProvider, getSupportedThinkingLevels, normalizeContext } from '@earendil-works/pi-ai';
+import { contentText, createModels, createProvider, clampThinkingLevel, getSupportedThinkingLevels, normalizeContext } from '@earendil-works/pi-ai';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
@@ -50,7 +50,9 @@ export function createModelRuntime(config) {
         : trimmed.replace(/\/responses$/iu, '');
     models = createModels({ identity });
     model = { id: config.LLM_MODEL, name: config.LLM_MODEL, api: config.LLM_API, provider: 'custom', baseUrl,
-      reasoning: config.LLM_CUSTOM_REASONING, input: ['text'], contextWindow: config.LLM_CONTEXT_WINDOW, maxTokens: config.LLM_MAX_OUTPUT_TOKENS,
+      reasoning: config.LLM_CUSTOM_REASONING,
+      ...(config.LLM_CUSTOM_REASONING ? { thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', max: 'max' } } : {}),
+      input: ['text'], contextWindow: config.LLM_CONTEXT_WINDOW, maxTokens: config.LLM_MAX_OUTPUT_TOKENS,
       ...(Object.keys(config.llmCompat || {}).length ? { compat: config.llmCompat } : {}),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     const api = { 'openai-completions': openAICompletionsApi, 'openai-responses': openAIResponsesApi, 'anthropic-messages': anthropicMessagesApi };
@@ -98,8 +100,8 @@ function extractReadablePromptSnippet(msg) {
 }
 
 export class HarnessAgent {
-  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager, chatSessions, api, logger }) {
-    Object.assign(this, { config, prompt, context, moderation, worker, database, modelManager, api, logger });
+  constructor({ config, prompt, context, moderation, worker, database, runtime, modelManager, chatSessions, reports = null, api, logger }) {
+    Object.assign(this, { config, prompt, context, moderation, worker, database, modelManager, reports, api, logger });
     this.runtime = runtime || (modelManager ? null : createModelRuntime(config));
     this.piSessions = new Map();
     this.chatSessions = chatSessions || new ChatSessionManager({
@@ -129,12 +131,13 @@ export class HarnessAgent {
 
   _budgetContext(active = this._getActiveRuntime()) {
     const c = this.config;
-    const { model, isPiManaged } = active;
+    const { model, isPiManaged, thinkingLevel } = active;
     const contextLimit = isPiManaged && model?.contextWindow
       ? model.contextWindow
       : Math.min(c.LLM_CONTEXT_WINDOW, model?.contextWindow || c.LLM_CONTEXT_WINDOW);
+    const minManagedCap = thinkingLevel === 'max' ? 32768 : 16384;
     const maxOut = isPiManaged && model?.maxTokens
-      ? Math.min(model.maxTokens, Math.max(c.LLM_MAX_OUTPUT_TOKENS, 16384))
+      ? Math.min(model.maxTokens, Math.max(c.LLM_MAX_OUTPUT_TOKENS, minManagedCap))
       : Math.min(c.LLM_MAX_OUTPUT_TOKENS, model?.maxTokens || c.LLM_MAX_OUTPUT_TOKENS);
     return { model, contextLimit, maxOut };
   }
@@ -157,12 +160,17 @@ export class HarnessAgent {
   }
 
   async closePiSession(chatId, threadId = 0) {
-    const chatKey = `${chatId}:${threadId || 0}`;
-    const id = this.piSessions.get(chatKey);
-    if (!id) return;
-    this.piSessions.delete(chatKey);
-    if (typeof this.worker?.closePiSession === 'function') {
-      await this.worker.closePiSession(id).catch(() => {});
+    const prefix = `${chatId}:${threadId || 0}:`;
+    const exact = `${chatId}:${threadId || 0}`;
+    const toClose = [];
+    for (const [k, id] of [...this.piSessions.entries()]) {
+      if (k === exact || k.startsWith(prefix)) {
+        this.piSessions.delete(k);
+        toClose.push(id);
+      }
+    }
+    if (toClose.length && typeof this.worker?.closePiSession === 'function') {
+      await Promise.allSettled(toClose.map((id) => this.worker.closePiSession(id)));
     }
   }
 
@@ -192,9 +200,13 @@ export class HarnessAgent {
       systemPrompt,
       messages: [{ role: 'user', content: [{ type: 'text', text: parts.join('\n\n') }], timestamp: Date.now() }],
     });
+    const compactThinking = clampThinkingLevel(targetModel, 'low');
+    const useReasoning = compactThinking && compactThinking !== 'off';
+    const effectiveMaxTokens = useReasoning ? Math.max(maxTokens, 2048) : maxTokens;
     const stream = models.streamSimple(targetModel, ctx, {
       ...(active.isPiManaged ? {} : { apiKey: this.config.LLM_API_KEY }),
-      maxTokens,
+      ...(useReasoning ? { reasoning: compactThinking } : {}),
+      maxTokens: effectiveMaxTokens,
       signal,
     });
     const result = await stream.result();
@@ -220,8 +232,17 @@ export class HarnessAgent {
       ? (active.isEmergencyModel ? active.thinkingLevel : pickEmergencyThinkingLevel(model, active.thinkingLevel))
       : active.thinkingLevel;
     const { contextLimit, maxOut: baseMaxOut } = this._budgetContext(active);
-    const maxOut = emergencyMode ? Math.min(baseMaxOut, 1024) : baseMaxOut;
+    const maxOut = emergencyMode ? Math.min(baseMaxOut, thinkingLevel !== 'off' ? 4096 : 1024) : baseMaxOut;
     run.isCurrent = () => this.context.isCurrent(run.message);
+    run.visibleMessageIds = new Set();
+    if (Number.isSafeInteger(run.message.messageId)) run.visibleMessageIds.add(run.message.messageId);
+    if (Number.isSafeInteger(run.message.replyToMessageId)) run.visibleMessageIds.add(run.message.replyToMessageId);
+    run.getMessageById = (id) => this.context.getMessage(run.message.chatId, id);
+    run.getChatMessages = () => (typeof this.context.getAll === 'function'
+      ? this.context.getAll(run.message.chatId, { threadId: run.message.threadId || 0 })
+      : this.context.get(run.message.chatId, { limit: c.MAX_MESSAGES_PER_CHAT ?? 500, threadId: run.message.threadId || 0 }));
+    run.onMessagesDeleted = (ids) => this.context.removeMessages?.(run.message.chatId, ids);
+    const isPrivateChat = run.message.chatType === 'private';
     // 4-tier access control:
     // Level 1 (owner): full control (moderation, /models, /context, /db, admin_database, sandbox + send_file).
     // Level 2 (admin + trusted ADMIN_SENDER_CHAT_IDS): moderation + sandbox + send_file (no SQL DB or /models).
@@ -255,7 +276,10 @@ export class HarnessAgent {
           through: emergencyMode ? Infinity : run.message.messageId,
           threadId: run.message.threadId,
         });
-        rows.forEach((m) => run.visibleUserIds.add(m.userId));
+        rows.forEach((m) => {
+          run.visibleUserIds.add(m.userId);
+          if (Number.isSafeInteger(m.messageId)) run.visibleMessageIds.add(m.messageId);
+        });
         return { untrusted: true, messages: modelContext(rows), note: 'Only previously observed, retained messages are available' };
       }),
     ];
@@ -267,10 +291,12 @@ export class HarnessAgent {
           ({ url }, signal) => readWebsite(url, signal)),
       );
     }
-    // Moderation tools are available during automatic detector runs or explicit staff requests,
-    // never during explicit chat requests from ordinary Level 1 users.
+    // Moderation tools are available during automatic detector runs or explicit staff requests
+    // in group chats (never to L3/L4 users). delete_message is also available to staff in private DMs.
     // Autonomous bans are disabled at the system level: request_moderation never exposes 'ban'.
-    if (!run.explicit || isAdmin || emergencyMode) {
+    const canGroupModerate = !isPrivateChat && (!run.explicit || isAdmin || emergencyMode || run.decision?.shouldInvoke);
+    const canDeleteMessages = canGroupModerate || (isPrivateChat && !emergencyMode && run.explicit && isAdmin);
+    if (canGroupModerate) {
       tools.push(
         tool('ping_admin', { category }, ['category'],
           ({ category: reason }) => this.moderation.ping(run, reason)),
@@ -281,13 +307,38 @@ export class HarnessAgent {
           },
           ['category'],
           ({ category: reason, deleteMessage }) => this.moderation.emergencyMute(run, reason, { deleteMessage })),
+      );
+    }
+    if (canDeleteMessages) {
+      tools.push(
+        tool('delete_message', {
+          messageId: number(1, Number.MAX_SAFE_INTEGER),
+          messageIds: { type: 'array', items: number(1, Number.MAX_SAFE_INTEGER), minItems: 1, maxItems: 1000 },
+          userId: number(1, Number.MAX_SAFE_INTEGER),
+          all: { type: 'boolean' },
+          lastCount: number(1, 1000),
+          fromMessageId: number(1, Number.MAX_SAFE_INTEGER),
+          toMessageId: number(1, Number.MAX_SAFE_INTEGER),
+          includeCurrent: { type: 'boolean' },
+          reason: string(300),
+          category,
+        }, [], (args) => this.moderation.deleteMessages({
+          ...run,
+          isAdmin,
+          isOwner,
+          message: { ...run.message, isTrustedAdminChat },
+        }, args)),
+      );
+    }
+    if (canGroupModerate) {
+      tools.push(
         tool('request_moderation', {
           action: { type: 'string', enum: ['warn', 'mute', 'delete'] }, userId: number(1, Number.MAX_SAFE_INTEGER),
           category, seconds: number(30, 31536000),
         }, ['action', 'userId', 'category'], (args) => this.moderation.propose(run, args)),
       );
     }
-    if (!emergencyMode && run.explicit && isAdmin) {
+    if (!isPrivateChat && !emergencyMode && run.explicit && isAdmin) {
       // Ban/unban actions unlock ONLY when a configured admin/owner explicitly orders a ban.
       const staffActions = banUnlocked
         ? ['mute', 'warn', 'ban', 'unmute', 'unban', 'clearwarns']
@@ -307,13 +358,72 @@ export class HarnessAgent {
         }, args)),
       );
     }
+    if (!emergencyMode && run.explicit && isAdmin && this.reports) {
+      tools.push(
+        tool('bot_reports', {
+          action: { type: 'string', enum: ['summary', 'list', 'export_file', 'list_errors', 'read_error'] },
+          chatId: { type: 'integer', minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
+          hours: number(0, 8760),
+          mode: { type: 'string', enum: ['all', 'executed', 'shadow'] },
+          limit: number(1, 200),
+          reportId: string(140),
+        }, ['action'], async ({ action, chatId, hours = 24, mode = 'all', limit = 30, reportId }) => {
+          const filterChat = Number.isSafeInteger(chatId) ? chatId : null;
+          const filterMode = mode === 'executed' || mode === 'shadow' ? mode : null;
+          if (action === 'summary') {
+            return this.reports.getActionSummary({ chatId: filterChat, hours, mode: filterMode, limit: Math.min(limit, 50) });
+          }
+          if (action === 'list') {
+            const sinceMs = hours > 0 ? Date.now() - hours * 3600000 : null;
+            return {
+              shadowModeActive: this.reports.isShadowMode(),
+              actions: this.reports.queryActions({ chatId: filterChat, mode: filterMode, sinceMs, limit }),
+            };
+          }
+          if (action === 'export_file') {
+            const reportText = this.reports.formatReportText({ chatId: filterChat, hours, mode: filterMode, limit: 500, full: true });
+            if (this.api && typeof this.api.sendDocument === 'function') {
+              const filename = `tali-report-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.txt`;
+              const buffer = Buffer.from(reportText, 'utf8');
+              const sent = await this.api.sendDocument(run.message.chatId, new InputFile(buffer, filename), {
+                ...(run.message.threadId ? { message_thread_id: run.message.threadId } : {}),
+                ...(run.message.messageId ? { reply_parameters: { message_id: run.message.messageId, allow_sending_without_reply: true } } : {}),
+                caption: 'Полный отчёт по действиям Тали',
+              });
+              run.filesSent = (run.filesSent || 0) + 1;
+              return { exported: true, sentAsFile: true, filename, bytes: buffer.length, messageId: sent?.message_id ?? null };
+            }
+            return { exported: true, sentAsFile: false, text: reportText.slice(0, 8000) };
+          }
+          if (action === 'list_errors') {
+            return {
+              reportsDir: this.reports.reportsDir,
+              reports: this.reports.listErrorReports({ chatId: filterChat, limit: Math.min(limit, 50) }),
+            };
+          }
+          if (action === 'read_error') {
+            if (!reportId) throw new Error('reportId is required for read_error.');
+            const loaded = this.reports.readErrorReport(reportId);
+            return {
+              reportId: loaded.reportId,
+              filename: loaded.filename,
+              size: loaded.size,
+              content: loaded.content.slice(0, 12000),
+              truncated: loaded.content.length > 12000,
+            };
+          }
+          throw new Error('Unknown bot_reports action.');
+        }),
+      );
+    }
     if (!emergencyMode && run.explicit && isOwner) {
       if (!this.database) throw new Error('Administrator database is not configured');
       tools.push(createAdminDatabaseTool(toolInstructions, this.database, { ...run, isOwner }));
     }
     // Sandbox workspace task tools (bash/files/send_file) are available to explicit Level 1..3 requests.
     // Initialization is lazy: the worker session is created/extended only upon the first actual Pi tool or send_file call.
-    const chatKey = `${run.message.chatId}:${run.message.threadId || 0}`;
+    const piActorId = isTrustedAdminChat ? run.message.senderChatId : (run.message.userId || 0);
+    const chatKey = `${run.message.chatId}:${run.message.threadId || 0}:${piActorId}`;
     const allowedPi = (!emergencyMode && run.explicit && hasSandbox) ? allowedPiTools(c) : [];
     const cachedPiSessionId = allowedPi.length ? this.piSessions.get(chatKey) : undefined;
     const pi = await createPiTools({
@@ -324,7 +434,14 @@ export class HarnessAgent {
       lazy: true,
       onSessionCreated: (id) => {
         this.piSessions.set(chatKey, id);
-        while (this.piSessions.size > 32) this.piSessions.delete(this.piSessions.keys().next().value);
+        while (this.piSessions.size > 32) {
+          const oldestKey = this.piSessions.keys().next().value;
+          const evictedId = this.piSessions.get(oldestKey);
+          this.piSessions.delete(oldestKey);
+          if (evictedId && typeof this.worker?.closePiSession === 'function') {
+            this.worker.closePiSession(evictedId).catch(() => {});
+          }
+        }
       },
     });
     if (pi) {
@@ -432,6 +549,10 @@ export class HarnessAgent {
         buildUserPrompt: ({ deltaRows }) => buildPayload(deltaRows),
       });
       run.visibleUserIds = prepared.visibleUserIds;
+      for (const row of prepared.deltaRows || []) if (Number.isSafeInteger(row.messageId)) run.visibleMessageIds.add(row.messageId);
+      for (const row of this.context.get(run.message.chatId, { limit: c.CONTEXT_MESSAGES ?? 20, threadId: run.message.threadId })) {
+        if (Number.isSafeInteger(row.messageId)) run.visibleMessageIds.add(row.messageId);
+      }
       sessionMessages = prepared.sessionMessages;
       userPromptText = prepared.userPromptText;
       maxSeenMessageId = prepared.maxSeenMessageId;
@@ -451,6 +572,7 @@ export class HarnessAgent {
       for (const row of [...aroundRows, ...latestRows]) mergedMap.set(row.messageId, row);
       const contextRows = [...mergedMap.values()].sort((a, b) => a.messageId - b.messageId);
       run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
+      for (const row of contextRows) if (Number.isSafeInteger(row.messageId)) run.visibleMessageIds.add(row.messageId);
       if (Number.isSafeInteger(run.message.replyToUserId)) run.visibleUserIds.add(run.message.replyToUserId);
       for (const id of run.message.mentionedUserIds || []) if (Number.isSafeInteger(id)) run.visibleUserIds.add(id);
       userPromptText = buildPayload(contextRows);
@@ -459,6 +581,7 @@ export class HarnessAgent {
         before: c.TRIGGER_CONTEXT_BEFORE, after: c.TRIGGER_CONTEXT_AFTER, threadId: run.message.threadId,
       });
       run.visibleUserIds = new Set(contextRows.map((m) => m.userId));
+      for (const row of contextRows) if (Number.isSafeInteger(row.messageId)) run.visibleMessageIds.add(row.messageId);
       if (Number.isSafeInteger(run.message.replyToUserId)) run.visibleUserIds.add(run.message.replyToUserId);
       for (const id of run.message.mentionedUserIds || []) if (Number.isSafeInteger(id)) run.visibleUserIds.add(id);
       userPromptText = buildPayload(contextRows);
@@ -512,8 +635,8 @@ export class HarnessAgent {
             outerSignal: options?.signal,
             maxRetries,
             retryDelayMs,
-            firstChunkTimeoutMs: 0,
-            stallTimeoutMs: 0,
+            firstChunkTimeoutMs: c.LLM_FIRST_CHUNK_TIMEOUT_MS ?? 0,
+            stallTimeoutMs: c.LLM_STALL_TIMEOUT_MS ?? 0,
             logger: this.logger,
             logContext: {
               chatId: run.message.chatId,
@@ -534,6 +657,7 @@ export class HarnessAgent {
               ...options,
               signal: attemptSignal,
               ...(isPiManaged ? {} : { apiKey: c.LLM_API_KEY }),
+              ...(thinkingLevel === 'max' ? { thinkingBudgets: { low: 2048, medium: 8192, high: 32768 } } : {}),
               maxTokens: maxOut,
             }),
           });
@@ -600,7 +724,8 @@ export class HarnessAgent {
           } else if (ame?.type === 'text_delta') {
             streamText += ame.delta;
             const trimmed = streamText.trimStart();
-            if (trimmed && !'SILENT'.startsWith(trimmed)) emitProgress?.({ type: 'text', text: trimmed });
+            const cleanTrimmed = trimmed.trimEnd();
+            if (cleanTrimmed && !'SILENT'.startsWith(cleanTrimmed)) emitProgress?.({ type: 'text', text: trimmed });
           }
         }
       }) : null;
@@ -634,20 +759,27 @@ export class HarnessAgent {
         err.stopReason = last.stopReason;
         throw err;
       }
-      if (run.explicit && !emergencyMode && reply) {
+      if (run.explicit && !emergencyMode && (reply || (run.filesSent || 0) > 0)) {
         await this.chatSessions.recordTurn({
           chatId: run.message.chatId,
           threadId: run.message.threadId || 0,
           model,
           systemPrompt: prompt.text,
           userPromptText,
-          assistantMessage: last,
+          assistantMessage: reply ? last : `[Отправлено файлов: ${run.filesSent}]`,
           lastSeenMessageId: maxSeenMessageId,
           visibleUserIds: run.visibleUserIds,
           contextLimit,
           maxOut,
         });
       }
+      this.reports?.recordRuntimeEvent?.({
+        type: emergencyMode ? 'emergency_agent_done' : 'agent_done',
+        chatId: run.message.chatId,
+        messageId: run.message.messageId,
+        userId: run.message.userId,
+        summary: `model=${model.provider}/${model.id} (${thinkingLevel}) stop=${run.meta.stopReason} turns=${turns} tools=${calls} silent=${run.meta.explicitSilent} outLen=${reply.length}`,
+      });
       return reply;
     } finally {
       clearTimeout(timer);

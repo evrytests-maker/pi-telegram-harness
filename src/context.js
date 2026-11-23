@@ -33,6 +33,24 @@ export class ChatContext {
     ).slice(-Math.max(1, Math.min(limit, this.maxMessages))));
   }
 
+  getAll(chatId, { threadId = 0, includeAllThreads = false } = {}) {
+    this.prune();
+    const rows = this.chats.get(chatId) || [];
+    return structuredClone(includeAllThreads ? rows : rows.filter((m) => (m.threadId || 0) === threadId));
+  }
+
+  removeMessages(chatId, messageIds) {
+    const rows = this.chats.get(chatId);
+    if (!rows || !Array.isArray(messageIds) || !messageIds.length) return 0;
+    const drop = new Set(messageIds.filter((id) => Number.isSafeInteger(id)));
+    if (!drop.size) return 0;
+    const remaining = rows.filter((m) => !drop.has(m.messageId));
+    const removed = rows.length - remaining.length;
+    if (remaining.length) this.chats.set(chatId, remaining);
+    else this.chats.delete(chatId);
+    return removed;
+  }
+
   getAround(chatId, messageId, { before = 10, after = 10, threadId = 0 } = {}) {
     this.prune();
     const rows = (this.chats.get(chatId) || []).filter((message) => (message.threadId || 0) === threadId);
@@ -63,6 +81,7 @@ export class ChatContext {
     if (typeof username !== 'string') return null;
     const latest = new Map();
     for (const row of this.chats.get(chatId) || []) {
+      if (row.anonymous || row.isBot || !Number.isSafeInteger(row.userId) || row.userId <= 0) continue;
       const previous = latest.get(row.userId);
       if (!previous || (row.revision || row.messageId) > (previous.revision || previous.messageId)) latest.set(row.userId, row);
     }
@@ -72,9 +91,11 @@ export class ChatContext {
   }
 
   isCurrent(message) {
-    this.prune();
-    const latest = this.chats.get(message.chatId)?.find((m) => m.messageId === message.messageId);
-    return Boolean(latest && latest.revision === message.revision);
+    const rows = this.chats.get(message.chatId);
+    if (!rows) return false;
+    const latest = rows.find((m) => m.messageId === message.messageId);
+    if (!latest || latest.revision !== message.revision) return false;
+    return latest.timestamp >= this.now() - this.retentionMs;
   }
 }
 

@@ -12,6 +12,7 @@ import { PiModelManager } from './model-manager.js';
 import { ProviderHealthMonitor } from './provider-health.js';
 import { WorkerClient } from './worker-client.js';
 import { TelegramController } from './telegram.js';
+import { BotReportManager } from './reports.js';
 import { LinkSafetyChecker, createGoogleSafeBrowsingProvider, createUrlhausProvider } from './link-safety.js';
 
 const config = loadConfig();
@@ -40,9 +41,10 @@ const linkSafety = linkProviders.length ? new LinkSafetyChecker({ providers: lin
 const worker = new WorkerClient(config);
 const healthMonitor = new ProviderHealthMonitor({ modelManager, config, logger });
 modelManager.setHealthMonitor(healthMonitor);
-const moderation = new Moderation({ config, api: bot.api, database });
-const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database, modelManager, api: bot.api, logger });
-const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, healthMonitor, logger });
+const reports = new BotReportManager({ config, database, api: bot.api, logger });
+const moderation = new Moderation({ config, api: bot.api, database, reports });
+const agent = new HarnessAgent({ config, prompt, context, moderation, worker, database, modelManager, reports, api: bot.api, logger });
+const controller = new TelegramController({ bot, config, detector, context, agent, moderation, database, worker, linkSafety, modelManager, healthMonitor, reports, logger });
 controller.install();
 bot.catch(() => logger.error('Telegram update failed; sensitive payload omitted'));
 let stopping = false;
@@ -64,6 +66,9 @@ await bot.api.setMyCommands([
   { command: 'help', description: 'Справка по Тали и возможностям' },
   { command: 'report', description: 'Позвать администраторов (лучше ответом)' },
   { command: 'status', description: 'Профиль, права, варны и статистика' },
+  { command: 'reports', description: 'Отчёты по действиям бота и дэшка (L1/L2)' },
+  { command: 'err', description: 'Сообщить об ошибке бота и сохранить логи (L1/L2)' },
+  { command: 'errors', description: 'Список сохранённых отчётов об ошибках (L1/L2)' },
   { command: 'models', description: 'Настройки Тали: модели, effort, пинг, доступ (L1)' },
   { command: 'context', description: 'Контекст сессии и автокомпакт (L1)' },
 ]).catch(() => {});

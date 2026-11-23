@@ -8,7 +8,7 @@ import { sleep } from '@earendil-works/pi-ai/utils/sleep';
 import { raceWithAbortSignal } from '@earendil-works/pi-ai/utils/abort';
 import { redactSecrets } from './stream.js';
 
-const NON_RETRYABLE_PATTERN = /(?:^|[\s(:=])(?:400|401|403|404|422)(?=$|[\s.,;:}\)])|invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|context token budget exceeded|credit balance|insufficient_quota|billing|usage limit|GoUsageLimitError|(?:^|[^0-9])1308(?:$|[^0-9])|invalid api key|unauthorized|forbidden/i;
+const NON_RETRYABLE_PATTERN = /(?:^|[\s(:=])(?:400|401|403|404|422)(?=$|[\s.,;:}\)])|invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|context token budget exceeded|credit balance|insufficient_quota|billing|usage limit|GoUsageLimitError|"code"\s*:\s*"?1308(?![0-9])|invalid api key|unauthorized|forbidden/i;
 const RETRYABLE_PATTERN = /(?:^|(?:http|status|code|error)[\s:=]*)(?:408|429|500|502|503|504|520|522|524|529)(?=$|[\s.,;:}\)])|overloaded|rate[_ -]?limit|too many requests|api_error|server_error|internal[_ -]?error|internal server error|temporar|timeout|timed[_ -]?out|headers_timeout|body_timeout|stall|econnreset|econnrefused|epipe|etimedout|enotfound|ehostunreach|socket|network|fetch failed|undici|err_stream|premature close|unexpected end|\beof\b|stream closed|stream aborted|connection closed|connection interrupted|connection reset|other side closed|terminated|bad[_ -]?gateway|service[_ -]?unavailable|gateway[_ -]?timeout|upstream|downstream|try again|capacity|busy|empty response/i;
 const SUBSTANTIVE_EVENT_TYPES = new Set(['thinking_delta', 'text_delta', 'toolcall_start', 'toolcall_delta', 'toolcall_end']);
 
@@ -181,6 +181,7 @@ export function streamWithRetry({
       } finally {
         outerSignal?.removeEventListener('abort', onOuterAbort);
         if (terminalEvent?.type !== 'done') {
+          if (!attemptController.signal.aborted) attemptController.abort();
           // Non-blocking cleanup so a stuck or errored upstream iterator cannot leak or block retry.
           Promise.resolve().then(() => iter?.return?.()).catch(() => {});
         }

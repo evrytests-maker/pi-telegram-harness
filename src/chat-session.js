@@ -538,7 +538,20 @@ export class ChatSessionManager {
       const userPromptText = buildUserPrompt({ deltaRows, visibleUserIds });
 
       if (settings.autoCompactEnabled) {
-        await this._compactSessionObject(session, settings, { model, force: false });
+        const compactRes = await this._compactSessionObject(session, settings, { model, force: false });
+        if (compactRes?.stale) {
+          const fresh = this.ensureSession({ chatId, threadId, model, systemPrompt, budgetCtx });
+          const maxSeenFresh = Math.max(fresh.lastSeenMessageId, currentMessage.messageId || 0, ...deltaRows.map((m) => m.messageId || 0));
+          return {
+            session: fresh,
+            deltaRows,
+            visibleUserIds,
+            userPromptText,
+            sessionMessages: this.buildHistoryMessages(fresh, model),
+            maxSeenMessageId: maxSeenFresh,
+            settings,
+          };
+        }
       }
 
       // Hard safety guard even when autoCompactEnabled is false.

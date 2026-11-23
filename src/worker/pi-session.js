@@ -211,17 +211,22 @@ export class PiSessionManager {
   async close(id) {
     const session = this.sessions.get(id);
     if (!session) return;
-    await session.close();
-    this.sessions.delete(id);
+    try {
+      await session.close();
+    } finally {
+      // Always detach closed/tainted sessions so a quarantined UID cannot permanently block maxSessions or prune().
+      if (this.sessions.get(id) === session) this.sessions.delete(id);
+    }
   }
 
   async prune() {
-    const expired = [...this.sessions.values()].filter((session) => Date.now() - session.lastUsed > this.idleMs && !session.active);
-    await Promise.all(expired.map((session) => this.close(session.id)));
+    const expired = [...this.sessions.values()].filter((session) =>
+      (session.closed || session.tainted || Date.now() - session.lastUsed > this.idleMs) && !session.active);
+    await Promise.allSettled(expired.map((session) => this.close(session.id)));
   }
 
   async closeAll() {
     clearInterval(this.timer);
-    await Promise.all([...this.sessions.keys()].map((id) => this.close(id)));
+    await Promise.allSettled([...this.sessions.keys()].map((id) => this.close(id)));
   }
 }

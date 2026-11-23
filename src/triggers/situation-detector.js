@@ -151,36 +151,59 @@ export class SituationDetector {
       this._removeState(oldest[0]);
       this.stats.evictedUsers++;
     }
-    let records = [...this.users.values()].flatMap((state) => [...state.records.values()].map((record) => ({ state, record })));
-    records.sort((a, b) => a.record.timestamp - b.record.timestamp || a.record.order - b.record.order);
-    let excess = records.length - this.options.maxTotalEvidence;
-    for (const { state, record } of records) {
-      if (excess-- <= 0) break;
-      state.records.delete(record.messageId);
-      this.stats.evictedEvidence++;
-    }
+    let totalRecords = 0;
+    let totalMarks = 0;
+    let totalMarkEvidence = 0;
+    let needsPerUserRecordTrim = false;
     for (const state of this.users.values()) {
-      while (state.records.size > this.options.maxMessagesPerUser) {
-        const oldest = [...state.records.values()].reduce((a, b) => a.timestamp < b.timestamp || (a.timestamp === b.timestamp && a.order < b.order) ? a : b);
-        state.records.delete(oldest.messageId);
+      totalRecords += state.records.size;
+      if (state.records.size > this.options.maxMessagesPerUser) needsPerUserRecordTrim = true;
+      totalMarks += state.marks.size;
+      for (const mark of state.marks.values()) totalMarkEvidence += mark.evidenceMessageIds.length;
+    }
+    if (totalRecords > this.options.maxTotalEvidence) {
+      const records = [...this.users.values()].flatMap((state) => [...state.records.values()].map((record) => ({ state, record })));
+      records.sort((a, b) => a.record.timestamp - b.record.timestamp || a.record.order - b.record.order);
+      let excess = records.length - this.options.maxTotalEvidence;
+      for (const { state, record } of records) {
+        if (excess-- <= 0) break;
+        state.records.delete(record.messageId);
         this.stats.evictedEvidence++;
+        totalRecords--;
       }
-      for (const [id, mark] of state.marks) {
-        if (mark.evidenceMessageIds.some((messageId) => !state.records.has(messageId))) state.marks.delete(id);
+      needsPerUserRecordTrim = true;
+    }
+    if (needsPerUserRecordTrim) {
+      totalMarks = 0;
+      totalMarkEvidence = 0;
+      for (const state of this.users.values()) {
+        while (state.records.size > this.options.maxMessagesPerUser) {
+          const oldest = [...state.records.values()].reduce((a, b) => a.timestamp < b.timestamp || (a.timestamp === b.timestamp && a.order < b.order) ? a : b);
+          state.records.delete(oldest.messageId);
+          this.stats.evictedEvidence++;
+          totalRecords--;
+        }
+        for (const [id, mark] of state.marks) {
+          if (mark.evidenceMessageIds.some((messageId) => !state.records.has(messageId))) state.marks.delete(id);
+        }
+        totalMarks += state.marks.size;
+        for (const mark of state.marks.values()) totalMarkEvidence += mark.evidenceMessageIds.length;
       }
     }
-    const marks = [...this.users.values()].flatMap((state) => [...state.marks].map(([id, mark]) => ({ state, id, mark })));
-    marks.sort((a, b) => a.mark.updatedAt - b.mark.updatedAt);
-    let markCount = marks.length;
-    let evidenceCount = marks.reduce((sum, { mark }) => sum + mark.evidenceMessageIds.length, 0);
-    for (const { state, id, mark } of marks) {
-      if (markCount <= this.options.maxTotalMarks && evidenceCount <= this.options.maxTotalMarkEvidence) break;
-      state.marks.delete(id);
-      markCount--;
-      evidenceCount -= mark.evidenceMessageIds.length;
-      this.stats.evictedMarks++;
+    if (totalMarks > this.options.maxTotalMarks || totalMarkEvidence > this.options.maxTotalMarkEvidence) {
+      const marks = [...this.users.values()].flatMap((state) => [...state.marks].map(([id, mark]) => ({ state, id, mark })));
+      marks.sort((a, b) => a.mark.updatedAt - b.mark.updatedAt);
+      let markCount = marks.length;
+      let evidenceCount = marks.reduce((sum, { mark }) => sum + mark.evidenceMessageIds.length, 0);
+      for (const { state, id, mark } of marks) {
+        if (markCount <= this.options.maxTotalMarks && evidenceCount <= this.options.maxTotalMarkEvidence) break;
+        state.marks.delete(id);
+        markCount--;
+        evidenceCount -= mark.evidenceMessageIds.length;
+        this.stats.evictedMarks++;
+      }
     }
-    this.totalEvidence = [...this.users.values()].reduce((sum, state) => sum + state.records.size, 0);
+    this.totalEvidence = totalRecords;
   }
 
   _chatRecords(chatId) {
@@ -257,6 +280,11 @@ export class SituationDetector {
     add('voice_sequence_candidate', 2, runs(recent, (record) => record.facts.voice, this.options.voiceSequenceMinMessages), { evidenceTypes: ['consecutive', 'voice'] });
     add('long_voice_candidate', 1, recent.filter((record) => record.facts.longVoice), { evidenceTypes: ['voice', 'duration_over_120s'] });
 
+    add('scam_job_spam', 10, recent.filter((record) => record.facts.scamJobSpam),
+      { evidenceTypes: ['job_recruitment_scam', 'payment_or_lure', 'external_contact'] });
+    add('scam_job_candidate', 6, recent.filter((record) => record.facts.scamJobCandidate && !record.facts.scamJobSpam),
+      { evidenceTypes: ['job_recruitment_scam', 'low_confidence_ocr'] });
+
     const promoted = recent.filter((record) => record.facts.promotion);
     const chatRecords = promoted.length ? this._chatRecords(state.chatId) : [];
     const promotion = promoted.filter((record) => !this._requested(record, chatRecords));
@@ -326,13 +354,29 @@ export class SituationDetector {
     // of "unnecessary" content suitable for deterministic enforcement.
     runCandidate('voice_sequence_spam', 1800, trailingRun(recent, (item) => item.facts.voice),
       this.options.voiceSequenceMinMessages);
+
+    if (record.facts.scamJobSpam) {
+      candidates.push({
+        reason: 'scam_job_spam',
+        category: 'advertising',
+        seconds: 259200,
+        deleteMessage: true,
+        evidence: [record],
+      });
+    }
+
     if (!candidates.length) return null;
     // If one message proves several conditions, use the longest applicable
     // sanction and keep all other signals as ordinary marks for review.
     const selected = candidates.reduce((best, item) => item.seconds > best.seconds ? item : best);
     return {
-      action: 'mute', seconds: selected.seconds, reason: selected.reason,
-      chatId: state.chatId, userId: state.userId,
+      action: 'mute',
+      seconds: selected.seconds,
+      reason: selected.reason,
+      ...(selected.category ? { category: selected.category } : {}),
+      ...(selected.deleteMessage ? { deleteMessage: true } : {}),
+      chatId: state.chatId,
+      userId: state.userId,
       evidenceMessageIds: selected.evidence.map((item) => item.messageId),
     };
   }
@@ -762,7 +806,20 @@ export class SituationDetector {
     });
     const result = this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature, edited: !!old, duplicate: false });
     if (!state.records.has(message.messageId)) return { ...result, ignored: 'capacity' };
-    const deterministicAction = old ? null : this._deterministicAction(state, record, now);
+    const deterministicAction = old
+      ? (record.facts.scamJobSpam && !old.facts?.scamJobSpam
+        ? {
+          action: 'mute',
+          seconds: 259200,
+          reason: 'scam_job_spam',
+          category: 'advertising',
+          deleteMessage: true,
+          chatId: state.chatId,
+          userId: state.userId,
+          evidenceMessageIds: [record.messageId],
+        }
+        : null)
+      : this._deterministicAction(state, record, now);
 
     const urgentCategories = [];
     const fresh = now - timestamp <= 120000;

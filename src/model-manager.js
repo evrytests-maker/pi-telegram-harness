@@ -4,8 +4,20 @@ import { randomBytes } from 'node:crypto';
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { createModelRuntime } from './agent.js';
+import { UI_THINKING_LEVELS } from './config.js';
 
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+export const DEFAULT_THINKING_LEVEL_MAP = Object.freeze({ low: 'low', medium: 'medium', high: 'high', max: 'max' });
+
+function ensureModelThinkingMap(model) {
+  if (!model || !model.reasoning) return false;
+  if (model.thinkingLevelMap && Object.hasOwn(model.thinkingLevelMap, 'max')) return false;
+  model.thinkingLevelMap = {
+    ...DEFAULT_THINKING_LEVEL_MAP,
+    ...(model.thinkingLevelMap && typeof model.thinkingLevelMap === 'object' ? model.thinkingLevelMap : {}),
+  };
+  return true;
+}
 
 export const DEFAULT_SESSION_SETTINGS = {
   maxContextTokens: 48000,      // integer 2000..500000, or 0 for 'auto'
@@ -138,7 +150,8 @@ export class PiModelManager {
   async _registerEnvFallback() {
     const c = this.config;
     const raw = this.readModelsJson();
-    // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages).
+    // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages)
+    // and ensure reasoning models in models.json expose low/medium/high/max thinking levels.
     let repaired = false;
     for (const prov of Object.values(raw.providers || {})) {
       if (prov?.api === 'anthropic-messages' && typeof prov.baseUrl === 'string') {
@@ -146,6 +159,11 @@ export class PiModelManager {
         if (normalized && normalized !== prov.baseUrl) {
           prov.baseUrl = normalized;
           repaired = true;
+        }
+      }
+      if (Array.isArray(prov?.models)) {
+        for (const m of prov.models) {
+          if (ensureModelThinkingMap(m)) repaired = true;
         }
       }
     }
@@ -174,6 +192,7 @@ export class PiModelManager {
             id: c.LLM_MODEL,
             name: c.LLM_MODEL,
             reasoning: Boolean(c.LLM_CUSTOM_REASONING),
+            ...(c.LLM_CUSTOM_REASONING ? { thinkingLevelMap: { ...DEFAULT_THINKING_LEVEL_MAP } } : {}),
             input: ['text'],
             contextWindow: c.LLM_CONTEXT_WINDOW,
             maxTokens: c.LLM_MAX_OUTPUT_TOKENS,
@@ -668,7 +687,11 @@ export class PiModelManager {
   }
 
   getSupportedThinkingLevelsForActive() {
-    return getSupportedThinkingLevels(this.getActive().model);
+    const { model } = this.getActive();
+    const raw = getSupportedThinkingLevels(model);
+    if (!model?.reasoning) return raw;
+    const uiLevels = UI_THINKING_LEVELS.filter((lvl) => raw.includes(lvl));
+    return uiLevels.length ? uiLevels : raw;
   }
 
   async selectModel(providerId, modelId) {
@@ -761,11 +784,17 @@ export class PiModelManager {
         ...(patch.contextWindow !== undefined ? { contextWindow: Number(patch.contextWindow) } : {}),
         ...(patch.maxTokens !== undefined ? { maxTokens: Number(patch.maxTokens) } : {}),
       };
+      if (updated.reasoning) {
+        ensureModelThinkingMap(updated);
+      }
       if (!Number.isSafeInteger(updated.contextWindow) || updated.contextWindow < 4096 || updated.contextWindow > 2000000) {
         throw new Error('contextWindow: целое число от 4096 до 2000000.');
       }
       if (!Number.isSafeInteger(updated.maxTokens) || updated.maxTokens < 128 || updated.maxTokens > 65536) {
         throw new Error('maxTokens: целое число от 128 до 65536.');
+      }
+      if (updated.contextWindow <= updated.maxTokens + 2512) {
+        throw new Error('contextWindow должен быть больше maxTokens + 2512 (резерв инструкций и ответа).');
       }
       if (idx >= 0) provider.models[idx] = updated;
       else provider.models.push(updated);
@@ -795,10 +824,12 @@ export class PiModelManager {
             ? item.maxTokens
             : 16384;
           const input = Array.isArray(item.input) && item.input.length ? item.input : ['text'];
+          const reasoning = item.reasoning !== false;
           provider.models.push({
             id: mid,
             name: String(item.name || mid).trim() || mid,
-            reasoning: item.reasoning !== false,
+            reasoning,
+            ...(reasoning ? { thinkingLevelMap: { ...DEFAULT_THINKING_LEVEL_MAP } } : {}),
             input,
             contextWindow: cw,
             maxTokens: mt,
@@ -879,8 +910,8 @@ export class PiModelManager {
 
   _effortRow(retView = 'home', retMeta = {}) {
     const { model, thinkingLevel } = this.getActive();
-    const levels = getSupportedThinkingLevels(model);
-    if (levels.length > 1) {
+    const levels = this.getSupportedThinkingLevelsForActive();
+    if (model?.reasoning && levels.length > 0) {
       return levels.map((lvl) => ({
         text: lvl === thinkingLevel ? `✓ ${lvl}` : lvl,
         callback_data: this._tok({ op: 'set_think', level: lvl, ret: retView, ...retMeta }),
@@ -1206,10 +1237,16 @@ export class PiModelManager {
     }
     if (action.op === 'cycle_m_api') {
       const m = this._requireEditableModel(action.p, action.m);
-      const provApi = this.readModelsJson().providers?.[action.p]?.api || 'openai-completions';
+      const prov = this.readModelsJson().providers?.[action.p];
+      const provApi = prov?.api || 'openai-completions';
       const curApi = m.api || provApi;
       const next = SUPPORTED_APIS[(SUPPORTED_APIS.indexOf(curApi) + 1) % SUPPORTED_APIS.length];
-      await this.upsertModel(action.p, action.m, { api: next });
+      const baseCandidate = m.baseUrl || prov?.baseUrl;
+      const normalizedModelBase = baseCandidate ? normalizeBaseUrl(baseCandidate, next) : undefined;
+      await this.upsertModel(action.p, action.m, {
+        api: next,
+        ...(normalizedModelBase && normalizedModelBase !== prov?.baseUrl ? { modelBaseUrl: normalizedModelBase } : {}),
+      });
       return { toast: `API: ${this._shortApi(next)}`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
     }
     if (action.op === 'ctx_menu') return { toast: 'Контекст', view: this.renderContextMenu(getStats()) };
@@ -1406,6 +1443,9 @@ export class PiModelManager {
         if (!Number.isSafeInteger(id) || id === 0) throw new Error(`Некорректный ID: ${tok}`);
         if (id < 0 && level !== 2) {
           throw new Error('Уровни 1 и 3 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
+        }
+        if (id === Number(userId) && level > 1) {
+          throw new Error('Нельзя понизить собственный доступ L1.');
         }
         const envLevel = this._getEnvAccessLevel(id);
         if (level > envLevel) {

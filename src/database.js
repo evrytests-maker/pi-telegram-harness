@@ -52,10 +52,45 @@ export class AdminDatabase {
         actor_id INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
         seconds INTEGER, until_ms INTEGER, created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS bot_actions (
+        id INTEGER PRIMARY KEY,
+        chat_id INTEGER NOT NULL,
+        chat_title TEXT,
+        message_id INTEGER,
+        target_user_id INTEGER,
+        target_username TEXT,
+        target_name TEXT,
+        actor_id INTEGER NOT NULL DEFAULT 0,
+        mode TEXT NOT NULL DEFAULT 'executed',
+        source TEXT NOT NULL,
+        action TEXT NOT NULL,
+        category TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        seconds INTEGER,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        message_excerpt TEXT,
+        details_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS error_reports (
+        id INTEGER PRIMARY KEY,
+        report_id TEXT UNIQUE NOT NULL,
+        chat_id INTEGER NOT NULL,
+        thread_id INTEGER NOT NULL DEFAULT 0,
+        reporter_id INTEGER NOT NULL,
+        category TEXT NOT NULL,
+        comment TEXT,
+        target_message_id INTEGER,
+        filename TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS notes_chat ON notes(chat_id);
       CREATE INDEX IF NOT EXISTS warnings_chat_user ON warnings(chat_id,user_id);
       CREATE INDEX IF NOT EXISTS users_chat_username ON users(chat_id, username);
-      CREATE INDEX IF NOT EXISTS sanctions_chat_user ON sanctions(chat_id, user_id, created_at);`);
+      CREATE INDEX IF NOT EXISTS sanctions_chat_user ON sanctions(chat_id, user_id, created_at);
+      CREATE INDEX IF NOT EXISTS bot_actions_created ON bot_actions(created_at DESC);
+      CREATE INDEX IF NOT EXISTS bot_actions_chat_created ON bot_actions(chat_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS error_reports_created ON error_reports(created_at DESC);`);
   }
 
   recordUserActivity(chatId, { userId, username = null, name = null, timestamp = Date.now(), isEdit = false } = {}) {
@@ -65,24 +100,29 @@ export class AdminDatabase {
     const cleanName = name ? String(name).trim().slice(0, 100) : null;
     const ts = Number.isFinite(timestamp) ? Math.floor(timestamp) : Date.now();
     const inc = isEdit ? 0 : 1;
+    if (cleanUser) {
+      // Clear stale username ownership from any other user in this chat to avoid misattribution.
+      this.db.prepare('UPDATE users SET username = NULL WHERE chat_id = ? AND username = ? AND user_id != ?')
+        .run(chatId, cleanUser, userId);
+    }
     this.db.prepare(`
       INSERT INTO users(chat_id, user_id, username, display_name, first_seen, last_seen, message_count)
       VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chat_id, user_id) DO UPDATE SET
-        username = COALESCE(excluded.username, users.username),
+        username = CASE WHEN ? THEN excluded.username ELSE COALESCE(excluded.username, users.username) END,
         display_name = COALESCE(excluded.display_name, users.display_name),
         first_seen = MIN(users.first_seen, excluded.first_seen),
         last_seen = MAX(users.last_seen, excluded.last_seen),
         message_count = users.message_count + ?
-    `).run(chatId, userId, cleanUser, cleanName, ts, ts, inc, inc);
+    `).run(chatId, userId, cleanUser, cleanName, ts, ts, inc, isEdit ? 0 : 1, inc);
   }
 
   findUserByUsername(chatId, username) {
     if (!this.db || !username) return null;
     const clean = String(username).replace(/^@/, '').trim().toLowerCase();
     if (!clean) return null;
-    const row = this.db.prepare('SELECT user_id FROM users WHERE chat_id=? AND username=? ORDER BY last_seen DESC LIMIT 1').get(chatId, clean);
-    return row ? Number(row.user_id) : null;
+    const rows = this.db.prepare('SELECT user_id FROM users WHERE chat_id=? AND username=? ORDER BY last_seen DESC LIMIT 2').all(chatId, clean);
+    return rows.length === 1 ? Number(rows[0].user_id) : null;
   }
 
   countTrackedUsers(chatId) {
@@ -238,6 +278,121 @@ export class AdminDatabase {
   clearWarnings(chatId, userId, actorId) {
     this.requireEnabled(chatId, actorId);
     this.db.prepare('DELETE FROM warnings WHERE chat_id=? AND user_id=?').run(chatId, userId);
+  }
+
+  recordBotAction(entry) {
+    this.ensureOpen();
+    const detailsJson = entry.details ? JSON.stringify(entry.details).slice(0, 4000) : null;
+    const res = this.db.prepare(`
+      INSERT INTO bot_actions(
+        chat_id, chat_title, message_id, target_user_id, target_username, target_name,
+        actor_id, mode, source, action, category, reason, seconds, deleted,
+        message_excerpt, details_json, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      entry.chatId ?? 0,
+      entry.chatTitle ?? null,
+      entry.messageId ?? null,
+      entry.targetUserId ?? null,
+      entry.targetUsername ?? null,
+      entry.targetName ?? null,
+      entry.actorId ?? 0,
+      entry.mode === 'shadow' ? 'shadow' : 'executed',
+      String(entry.source || 'algorithm').slice(0, 40),
+      String(entry.action || 'review').slice(0, 40),
+      String(entry.category || 'review').slice(0, 40),
+      String(entry.reason || '').slice(0, 500),
+      Number.isSafeInteger(entry.seconds) ? entry.seconds : null,
+      entry.deleted ? 1 : 0,
+      entry.messageExcerpt ? String(entry.messageExcerpt).slice(0, 400) : null,
+      detailsJson,
+      Number.isFinite(entry.createdAt) ? Math.floor(entry.createdAt) : Date.now(),
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  queryBotActions({ chatId = null, mode = null, action = null, sinceMs = null, limit = 50 } = {}) {
+    if (!this.db) return [];
+    const clauses = [];
+    const params = [];
+    if (Number.isSafeInteger(chatId)) { clauses.push('chat_id = ?'); params.push(chatId); }
+    if (mode === 'executed' || mode === 'shadow') { clauses.push('mode = ?'); params.push(mode); }
+    if (typeof action === 'string' && action) { clauses.push('action = ?'); params.push(action); }
+    if (Number.isFinite(sinceMs)) { clauses.push('created_at >= ?'); params.push(Math.floor(sinceMs)); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const cap = Math.max(1, Math.min(Number(limit) || 50, 500));
+    params.push(cap);
+    const rows = this.db.prepare(`
+      SELECT id, chat_id, chat_title, message_id, target_user_id, target_username, target_name,
+        actor_id, mode, source, action, category, reason, seconds, deleted,
+        message_excerpt, details_json, created_at
+      FROM bot_actions
+      ${where}
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(...params);
+    return rows.map((r) => {
+      let details = null;
+      if (r.details_json) {
+        try { details = JSON.parse(r.details_json); } catch { details = null; }
+      }
+      return {
+        id: Number(r.id),
+        chatId: Number(r.chat_id),
+        chatTitle: r.chat_title || null,
+        messageId: r.message_id !== null && r.message_id !== undefined ? Number(r.message_id) : null,
+        targetUserId: r.target_user_id !== null && r.target_user_id !== undefined ? Number(r.target_user_id) : null,
+        targetUsername: r.target_username || null,
+        targetName: r.target_name || null,
+        actorId: Number(r.actor_id || 0),
+        mode: r.mode || 'executed',
+        source: r.source,
+        action: r.action,
+        category: r.category,
+        reason: r.reason,
+        seconds: r.seconds !== null && r.seconds !== undefined ? Number(r.seconds) : null,
+        deleted: Boolean(r.deleted),
+        messageExcerpt: r.message_excerpt || '',
+        details,
+        createdAt: Number(r.created_at),
+      };
+    });
+  }
+
+  recordErrorReport(entry) {
+    this.ensureOpen();
+    this.db.prepare(`
+      INSERT INTO error_reports(
+        report_id, chat_id, thread_id, reporter_id, category, comment, target_message_id, filename, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?)
+    `).run(
+      String(entry.reportId).slice(0, 120),
+      Number.isSafeInteger(entry.chatId) ? entry.chatId : 0,
+      Number.isSafeInteger(entry.threadId) ? entry.threadId : 0,
+      Number.isSafeInteger(entry.reporterId) ? entry.reporterId : 0,
+      String(entry.category || 'other').slice(0, 40),
+      String(entry.comment || '').slice(0, 2000),
+      Number.isSafeInteger(entry.targetMessageId) ? entry.targetMessageId : null,
+      String(entry.filename).slice(0, 140),
+      Number.isFinite(entry.createdAt) ? Math.floor(entry.createdAt) : Date.now(),
+    );
+  }
+
+  updateErrorReportComment(reportId, comment) {
+    if (!this.db) return 0;
+    const row = this.db.prepare('SELECT comment FROM error_reports WHERE report_id = ?').get(reportId);
+    if (!row) return 0;
+    const merged = [row.comment, String(comment || '').trim()].filter(Boolean).join(' | ').slice(0, 2000);
+    return Number(this.db.prepare('UPDATE error_reports SET comment = ? WHERE report_id = ?').run(merged, reportId).changes);
+  }
+
+  listErrorReports({ chatId = null, limit = 20 } = {}) {
+    if (!this.db) return [];
+    const cap = Math.max(1, Math.min(Number(limit) || 20, 100));
+    if (Number.isSafeInteger(chatId)) {
+      return this.db.prepare('SELECT * FROM error_reports WHERE chat_id = ? ORDER BY id DESC LIMIT ?').all(chatId, cap);
+    }
+    return this.db.prepare('SELECT * FROM error_reports ORDER BY id DESC LIMIT ?').all(cap);
   }
 
   close() { this.db?.close(); }

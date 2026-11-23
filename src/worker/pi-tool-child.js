@@ -112,7 +112,7 @@ process.once('message', async (request) => {
     const value = await tool.execute(randomUUID(), request.args);
     response = { ok: true, value };
   } catch (error) {
-    response = { ok: false, error: error instanceof Error ? (error.stack || error.message) : 'Pi tool execution failed' };
+    response = { ok: false, error: error instanceof Error ? (error.message || 'Pi tool execution failed') : 'Pi tool execution failed' };
   }
   if (!process.connected) return;
   await new Promise((resolve) => process.send(response, resolve));

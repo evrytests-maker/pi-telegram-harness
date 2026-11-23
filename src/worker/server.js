@@ -124,7 +124,7 @@ const server = createServer(async (req, res) => {
         toolError?.code === 'SANDBOX_CLEANUP_FAILED'
         || toolError?.message === 'Pi session is closed'
         || toolError?.message === 'Pi session is busy'
-        || /not allowed/i.test(String(toolError?.message || ''))
+        || /^Pi tool is not allowed/i.test(String(toolError?.message || ''))
       ) {
         throw toolError;
       }
@@ -142,6 +142,16 @@ const server = createServer(async (req, res) => {
     busy = false;
   }
 });
-server.requestTimeout = 60000;
+server.requestTimeout = Math.max(65000, ocrTimeout + 5000);
 server.headersTimeout = 10000;
 server.listen(8080, '0.0.0.0');
+let workerStopping = false;
+const workerShutdown = async () => {
+  if (workerStopping) return;
+  workerStopping = true;
+  server.close();
+  await piSessions.closeAll().catch(() => {});
+  process.exit(0);
+};
+process.once('SIGINT', workerShutdown);
+process.once('SIGTERM', workerShutdown);

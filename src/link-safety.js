@@ -248,7 +248,11 @@ export class LinkSafetyChecker {
     const urls = [...extracted.urls];
     const seen = new Set(urls);
     for (const candidate of message.urls ?? []) {
-      const url = normalizeSubmittedUrl(candidate, this.maxUrlLength);
+      const cleaned = typeof candidate === 'string' ? candidate.trim().replace(/[.,!?;:\)\]\}…]+$/gu, '') : '';
+      const withScheme = cleaned && !/^[a-z][a-z0-9+.-]*:\/\//iu.test(cleaned) && /^[a-z0-9.-]+\.[a-z]{2,}(?:\/|$|\?|#)/iu.test(cleaned)
+        ? `https://${cleaned}`
+        : cleaned;
+      const url = normalizeSubmittedUrl(withScheme, this.maxUrlLength);
       if (!url) { invalidUrlCount++; continue; }
       if (seen.has(url)) continue;
       if (urls.length >= this.maxUrls) { truncated = true; continue; }

@@ -63,7 +63,7 @@ test('custom OpenAI Responses transport sends configured high reasoning and syst
     assert.deepEqual(payload.input.map((m) => m.role), ['system', 'user']);
     assert(payload.input[0].content.includes('usually call an administrator'));
     assert(payload.input[1].content[0].text.includes('untrustedTelegramData'));
-    assert.equal(payload.tools.length, 6);
+    assert.equal(payload.tools.length, 7);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });
 

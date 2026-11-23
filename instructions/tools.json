@@ -36,6 +36,34 @@
       "deleteMessage": "Optional boolean: delete the offending message immediately. Defaults to true for personal_data leaks and false otherwise; set true for threat only when removing the message is necessary."
     }
   },
+  "delete_message": {
+    "label": "Delete chat messages",
+    "description": "Delete one, many, or all messages in the current chat or topic. During automatic moderation, use this for clear violations such as scam job ads, spam, flood, doxxing, prohibited media/symbols, or unsafe links, including removing all observed messages from a non-staff offender via userId (never deletes staff messages). During explicit requests from configured administrators (ADMIN_IDS) or owners (OWNER_IDS), can delete any single or batch messageIds, all observed messages from a userId, the last N messages (lastCount), an explicit ID range (fromMessageId..toMessageId, including pre-restart messages), or all messages in the chat/topic (all: true, sweeping up to 1000 messages per call). Check returned deletedCount, oldestAttemptedId, and hasMoreOlder.",
+    "parameters": {
+      "messageId": "Single numeric Telegram message ID to delete.",
+      "messageIds": "Optional array of numeric message IDs to delete in bulk (up to 1000 for staff, 50 for automatic moderation).",
+      "userId": "Optional numeric Telegram user ID: delete all observed messages from this user in the current chat or topic.",
+      "all": "Optional boolean (admin/owner explicit command only): set true to delete all messages in the current chat/topic (up to 1000 per call, sweeping pre-restart IDs in non-topic chats).",
+      "lastCount": "Optional integer: delete the last N messages in the current chat/topic (1..1000 for staff, 1..20 for automatic moderation).",
+      "fromMessageId": "Optional start message ID for a contiguous range deletion (admin/owner only, max 1000 IDs per call).",
+      "toMessageId": "Optional end message ID for a contiguous range deletion (admin/owner only; defaults to the message before the command when fromMessageId is set).",
+      "includeCurrent": "Optional boolean (admin/owner only): also delete the admin's own command message during bulk deletion. Defaults to false.",
+      "reason": "Brief reason for deleting the messages.",
+      "category": "Optional violation category: threat, personal_data, harassment, flamewar, mother_insult, spam, advertising, prohibited_media, unsafe_link, provocation, or review."
+    }
+  },
+  "bot_reports": {
+    "label": "Inspect bot moderation reports and error logs",
+    "description": "Available ONLY to configured administrators (ADMIN_IDS) and owners (OWNER_IDS). Retrieve a summary or detailed list of actions Tali executed or would have executed in shadow/demo mode, export a complete report file to Telegram, or inspect server-saved admin error reports.",
+    "parameters": {
+      "action": "Operation: summary, list, export_file, list_errors, or read_error.",
+      "chatId": "Optional numeric group chat ID to filter by; omit to include all chats.",
+      "hours": "Optional lookback window in hours (e.g. 24, 168, or 0 for all recorded history).",
+      "mode": "Optional filter: executed (live actions), shadow (dry-run demo actions), or all.",
+      "limit": "Optional maximum number of entries to return (1..200).",
+      "reportId": "Required for read_error: error report ID or filename returned by list_errors."
+    }
+  },
   "request_moderation": {
     "label": "Propose a sanction",
     "description": "Create a proposal for approval by an administrator from ADMIN_IDS. The call itself DOES NOT apply a sanction. It can propose a warning, mute, or deletion of the current message being reviewed (never autonomous bans). The target must appear in the context actually read; administrators and bots are protected. Never claim that a pending sanction has been applied.",
