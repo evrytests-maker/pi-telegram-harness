@@ -172,25 +172,29 @@ test('confirmed phishing produces an unsafe-link mute, while ordinary links are 
   assert.equal(clean.runs.length, 0); assert.equal(clean.sent.length, 0);
 });
 
-test('4-tier command access allows /db for L1/L2, restricts /models to OWNER_IDS, grants sandbox to L3, and /status works for all roles', async () => {
+test('3-tier command access grants sandbox to all participants (L3), allows /db for L1/L2, restricts /models to OWNER_IDS, and /status works for all roles', async () => {
   let dbOn = false;
   const f = fixture({
     settings: { adminIds: new Set([10, 11, 12, 20]), ownerIds: new Set([20, 30]), sandboxIds: new Set([40, 41]) },
     database: { enabled: () => dbOn, setEnabled: (_c, _a, v) => { dbOn = Boolean(v); } },
   });
-  // Level 4 ordinary user gets their own /status card, but cannot view others or run /marks or /db
+  // Level 3 default participant gets sandbox access + own /status card, but cannot view others or run /marks or /db
   await f.update('/status', { from: { id: 5, first_name: 'Oleg', username: 'oleg' }, message_id: 11 });
-  assert(f.sent.at(-1)[1].includes('Уровень 4 — Обычный участник'));
+  assert(f.sent.at(-1)[1].includes('Уровень 3 — Участник + Песочница'));
   assert(f.sent.at(-1)[1].includes('Активные варны: 0 / 3'));
+  await f.update('/ai run python', { from: { id: 5 }, message_id: 110 });
+  assert.equal(f.runs.at(-1).hasSandbox, true);
+  assert.equal(f.runs.at(-1).isAdmin, false);
+  assert.equal(f.runs.at(-1).isOwner, false);
   await f.update('/status 10', { from: { id: 6 }, message_id: 111 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/marks', { from: { id: 7 }, message_id: 112 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/db on', { from: { id: 77 }, message_id: 1121 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
-  // Level 3 sandbox user gets sandbox flag without admin/owner rights (and cannot run /db)
+  // Legacy SANDBOX_IDS user also gets Level 3 sandbox without admin/owner rights (and cannot run /db)
   await f.update('/status', { from: { id: 40, first_name: 'Dev' }, message_id: 114 });
-  assert(f.sent.at(-1)[1].includes('Уровень 3 — Песочница'));
+  assert(f.sent.at(-1)[1].includes('Уровень 3 — Участник + Песочница'));
   await f.update('/db on', { from: { id: 41 }, message_id: 1141 });
   assert(f.sent.at(-1)[1].includes('ADMIN_IDS'));
   await f.update('/ai run python', { from: { id: 40 }, message_id: 115 });
@@ -277,7 +281,7 @@ test('trusted ADMIN_SENDER_CHAT_IDS grant Level 2 (admin + sandbox) to anonymous
   assert.equal(f.runs.at(-1).isAdmin, false);
   assert.equal(f.runs.at(-1).hasSandbox, false);
 
-  // Random user's personal channel (-1009999999999) -> Level 4 (NO privileges)
+  // Random user's personal channel (-1009999999999) -> Level 3 (sandbox, NO admin/owner privileges)
   await f.update('тали привет от чужого канала', {
     chat: { id: -1002725067700, type: 'supergroup' },
     message_id: 505,
@@ -285,7 +289,7 @@ test('trusted ADMIN_SENDER_CHAT_IDS grant Level 2 (admin + sandbox) to anonymous
     sender_chat: { id: -1009999999999, type: 'channel', title: 'Random Channel' },
   });
   assert.equal(f.runs.at(-1).isAdmin, false);
-  assert.equal(f.runs.at(-1).hasSandbox, false);
+  assert.equal(f.runs.at(-1).hasSandbox, true);
   assert.equal(f.runs.at(-1).isOwner, false);
 });
 

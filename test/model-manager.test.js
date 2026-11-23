@@ -337,7 +337,7 @@ test('PiModelManager disables provider registration/editing via bot, manages dyn
     const home = await mgr.renderHome();
     const accessBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '🛡 Доступ');
     const accessView = await mgr.handleCallback(accessBtn.callback_data.slice(4), 20, 20);
-    assert(accessView.view.text.includes('.env: L1:1 · L2:1 · L3:0'));
+    assert(accessView.view.text.includes('.env: L1:1 · L2:1 · L3: все'));
 
     const addIdBtn = accessView.view.reply_markup.inline_keyboard.flat().find((b) => b.text === '+ ID');
     const pickView = await mgr.handleCallback(addIdBtn.callback_data.slice(4), 20, 20);
@@ -357,15 +357,17 @@ test('PiModelManager disables provider registration/editing via bot, manages dyn
     assert.equal(config.adminSenderChatIds.has(-100123456), true);
     assert.equal(config.staffIds.has(-100123456), true);
 
-    // Negative channel ID rejected for L1 and L3
-    const l3Tok = mgr._tok({ op: 'ask', field: 'add_access', level: 3 }).slice(4);
-    await mgr.handleCallback(l3Tok, 20, 20);
+    // Negative channel ID rejected for L1; add 777 at L2 then promote to L1 via edit screen
+    const l1Tok = mgr._tok({ op: 'ask', field: 'add_access', level: 1 }).slice(4);
+    await mgr.handleCallback(l1Tok, 20, 20);
     await assert.rejects(() => mgr.consumePendingInput(20, 20, '-100999'), /User ID \(> 0\)/);
+    const l2Tok = mgr._tok({ op: 'ask', field: 'add_access', level: 2 }).slice(4);
+    await mgr.handleCallback(l2Tok, 20, 20);
     await mgr.consumePendingInput(20, 20, '777');
-    assert.equal(config.sandboxIds.has(777), true);
+    assert.equal(config.adminIds.has(777), true);
 
     // Promote 777 to L1 via edit screen
-    const editBtn = mgr.renderAccessMenu(0).reply_markup.inline_keyboard.flat().find((b) => b.text === 'L3 · 777');
+    const editBtn = mgr.renderAccessMenu(0).reply_markup.inline_keyboard.flat().find((b) => b.text === 'L2 · 777');
     assert(editBtn);
     const editRes = await mgr.handleCallback(editBtn.callback_data.slice(4), 20, 20);
     const setL1Btn = editRes.view.reply_markup.inline_keyboard.flat().find((b) => b.text === 'L1');

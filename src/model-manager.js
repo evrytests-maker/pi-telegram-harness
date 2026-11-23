@@ -118,8 +118,7 @@ const ALLOWED_ASK_FIELDS = new Set(['m_ctx', 'm_max', 'm_name', 'ctx_tokens', 'c
 const ACCESS_LEVEL_NAMES = {
   1: 'Владелец',
   2: 'Админ',
-  3: 'Песочница',
-  4: 'Обычный',
+  3: 'Участник (песочница)',
 };
 const SHORT_API_LABELS = {
   'openai-completions': 'oai-chat',
@@ -351,7 +350,7 @@ export class PiModelManager {
         const id = Number(idStr);
         const level = Number(item?.level);
         if (!Number.isSafeInteger(id) || id === 0) continue;
-        if (![1, 2, 3].includes(level)) continue;
+        if (![1, 2].includes(level)) continue;
         if (id < 0 && level !== 2) continue;
         const updatedAt = Number.isFinite(item?.updatedAt) ? Number(item.updatedAt) : Date.now();
         map.set(id, { level, updatedAt });
@@ -425,8 +424,7 @@ export class PiModelManager {
   _getEnvAccessLevel(id) {
     if (id > 0 && this._baseAccess.ownerIds.has(id)) return 1;
     if ((id > 0 && this._baseAccess.adminIds.has(id)) || (id < 0 && this._baseAccess.adminSenderChatIds.has(id))) return 2;
-    if (id > 0 && this._baseAccess.sandboxIds.has(id)) return 3;
-    return 4;
+    return 3;
   }
 
   getEffectiveAccessLevel(rawId) {
@@ -435,7 +433,7 @@ export class PiModelManager {
     const dynamic = this._getAccessMap().get(id) || null;
     const dynamicLevel = dynamic?.level ?? null;
     const level = dynamicLevel !== null ? Math.min(envLevel, dynamicLevel) : envLevel;
-    const source = dynamicLevel !== null && dynamicLevel < envLevel ? 'dynamic' : (envLevel < 4 ? 'env' : 'default');
+    const source = dynamicLevel !== null && dynamicLevel < envLevel ? 'dynamic' : (envLevel < 3 ? 'env' : 'default');
     return { id, level, source, envLevel, dynamicLevel };
   }
 
@@ -458,16 +456,16 @@ export class PiModelManager {
       throw new Error('Укажите корректный числовой Telegram ID.');
     }
     if (![1, 2, 3, 4].includes(level)) {
-      throw new Error('Уровень доступа: 1 (Владелец), 2 (Админ), 3 (Песочница) или 4 (Сброс).');
+      throw new Error('Уровень доступа: 1 (Владелец), 2 (Админ) или 3 (Сброс до базового).');
     }
-    if (id < 0 && (level === 1 || level === 3)) {
-      throw new Error('Уровни 1 и 3 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
+    if (id < 0 && level === 1) {
+      throw new Error('Уровень 1 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
     }
     const envLevel = this._getEnvAccessLevel(id);
     const map = this._getAccessMap();
-    if (level === 4) {
+    if (level >= 3) {
       const had = map.delete(id);
-      if (!had && envLevel < 4) {
+      if (!had && envLevel < 3) {
         throw new Error(`ID ${id} задан в .env (L${envLevel}) — базовый доступ нельзя снять через бота.`);
       }
       this._writeAccessJson(map);
@@ -488,7 +486,7 @@ export class PiModelManager {
   }
 
   removeAccessEntry(rawId) {
-    return this.setAccessLevel(rawId, 4);
+    return this.setAccessLevel(rawId, 3);
   }
 
   getEnvAccessCounts() {
@@ -1226,7 +1224,7 @@ export class PiModelManager {
     const slice = entries.slice(safePage * ACCESS_PAGE_SIZE, (safePage + 1) * ACCESS_PAGE_SIZE);
     const lines = [
       `🛡 Доступ${totalPages > 1 ? ` (${safePage + 1}/${totalPages})` : ''}`,
-      `.env: L1:${counts.l1} · L2:${counts.l2} · L3:${counts.l3}`,
+      `.env: L1:${counts.l1} · L2:${counts.l2} · L3: все`,
       `Добавлено: ${entries.length}`,
     ];
     const keyboard = [];
@@ -1254,13 +1252,12 @@ export class PiModelManager {
   renderAccessLevelPick() {
     const lines = [
       '➕ Новый ID · уровень',
-      'L1 — Владелец · L2 — Админ · L3 — Песочница',
+      'L1 — Владелец · L2 — Админ (L3 песочница — у всех)',
     ];
     const keyboard = [
       [
         { text: 'L1 Владелец', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 1 }) },
         { text: 'L2 Админ', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 2 }) },
-        { text: 'L3 Песочница', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 3 }) },
       ],
       [
         { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }) },
@@ -1276,9 +1273,9 @@ export class PiModelManager {
     const safePage = Math.max(0, Number(page) || 0);
     const lines = [
       `🛡 ID: ${id}`,
-      `Уровень: L${info.level} (${ACCESS_LEVEL_NAMES[info.level] || 'Обычный'})${info.envLevel < 4 ? ` · .env: L${info.envLevel}` : ''}`,
+      `Уровень: L${info.level} (${ACCESS_LEVEL_NAMES[info.level] || 'Участник (песочница)'})${info.envLevel < 3 ? ` · .env: L${info.envLevel}` : ''}`,
     ];
-    const levels = id < 0 ? [2] : [1, 2, 3];
+    const levels = id < 0 ? [2] : [1, 2];
     const levelRow = levels.map((lvl) => ({
       text: info.level === lvl ? `✓ L${lvl}` : `L${lvl}`,
       callback_data: this._tok({ op: 'access_set', id, level: lvl, page: safePage }),
@@ -1584,7 +1581,7 @@ export class PiModelManager {
     }
     if (entry.field === 'add_access') {
       const level = Number(entry.level);
-      if (![1, 2, 3].includes(level)) throw new Error('Выберите уровень доступа (1, 2 или 3).');
+      if (![1, 2].includes(level)) throw new Error('Выберите уровень доступа (1 или 2).');
       const rawTokens = [...new Set(val.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean))];
       if (!rawTokens.length || rawTokens.length > 20) {
         throw new Error('Укажите от 1 до 20 числовых Telegram ID.');
@@ -1594,7 +1591,7 @@ export class PiModelManager {
         const id = Number(tok);
         if (!Number.isSafeInteger(id) || id === 0) throw new Error(`Некорректный ID: ${tok}`);
         if (id < 0 && level !== 2) {
-          throw new Error('Уровни 1 и 3 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
+          throw new Error('Уровень 1 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
         }
         if (id === Number(userId) && level > 1) {
           throw new Error('Нельзя понизить собственный доступ L1.');

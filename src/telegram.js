@@ -710,8 +710,8 @@ export class TelegramController {
       message.isTrustedAdminChat = isTrustedAdminChat;
       message.isOwner = !message.anonymous && effectiveOwners.has(message.userId);
       message.isAdmin = message.isOwner || isTrustedAdminChat || (!message.anonymous && this.config.adminIds.has(message.userId));
-      message.hasSandbox = message.isAdmin || (!message.anonymous && Boolean(this.config.sandboxIds?.has(message.userId)));
-      message.accessLevel = message.isOwner ? 1 : message.isAdmin ? 2 : message.hasSandbox ? 3 : 4;
+      message.hasSandbox = message.isAdmin || !message.isAutomaticForward;
+      message.accessLevel = message.isOwner ? 1 : message.isAdmin ? 2 : 3;
       if (isPrivateStaff && !raw.edit_date) {
         this.reports?.registerAdminDmInteraction?.(message.userId);
       }
@@ -1051,8 +1051,9 @@ export class TelegramController {
       return;
     }
     const explicitCooldownMs = (run.isAdmin || run.isOwner) ? Math.min(c.EXPLICIT_COOLDOWN_MS, 2000) : c.EXPLICIT_COOLDOWN_MS;
+    const senderActorKey = Number.isSafeInteger(run.message.senderChatId) && !run.message.isAutomaticForward ? run.message.senderChatId : run.message.userId;
     const canReplaceQueued = run.explicit && !run.decision.urgent && this.queue.hasQueuedExplicit(chatKey, run.message.userId);
-    if (run.explicit && !run.decision.urgent && !canReplaceQueued && !this.cooldown.take(`request:${run.message.chatId}:${run.message.userId}`, explicitCooldownMs)) {
+    if (run.explicit && !run.decision.urgent && !canReplaceQueued && !this.cooldown.take(`request:${run.message.chatId}:${senderActorKey}`, explicitCooldownMs)) {
       this.reports?.recordRuntimeEvent?.({
         type: 'explicit_cooldown',
         chatId: run.message.chatId,
@@ -1379,17 +1380,10 @@ export class TelegramController {
         rights: 'модерация участников и удаление сообщений через Тали (мут/варн/бан/размут), редактирование базы данных (/db и заметки), отчёты (/reports, /err), песочница + файлы, подтверждение санкций, /status, /marks, защита от автомутов',
       };
     }
-    if (!senderChatId && this.config.sandboxIds?.has(userId)) {
-      return {
-        level: 3,
-        title: 'Уровень 3 — Песочница',
-        rights: 'общение с Тали, веб-поиск, песочница (bash/файлы/send_file), /status (свой профиль), /report, /help',
-      };
-    }
     return {
-      level: 4,
-      title: 'Уровень 4 — Обычный участник',
-      rights: 'базовое общение с Тали (Тали/Tali/@username/реплай), /status (свой профиль), /report, /help',
+      level: 3,
+      title: 'Уровень 3 — Участник + Песочница',
+      rights: 'общение с Тали, просмотр изображений, веб-поиск, песочница (bash/файлы/send_file), /status (свой профиль), /report, /help',
     };
   }
 

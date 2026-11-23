@@ -243,11 +243,10 @@ export class HarnessAgent {
       : this.context.get(run.message.chatId, { limit: c.MAX_MESSAGES_PER_CHAT ?? 500, threadId: run.message.threadId || 0 }));
     run.onMessagesDeleted = (ids) => this.context.removeMessages?.(run.message.chatId, ids);
     const isPrivateChat = run.message.chatType === 'private';
-    // 4-tier access control:
-    // Level 1 (owner): full control (moderation, /models, /context, /db, admin_database, sandbox + send_file).
-    // Level 2 (admin + trusted ADMIN_SENDER_CHAT_IDS): moderation + reports + /db & admin_database + sandbox + send_file (no /models or /context).
-    // Level 3 (sandbox, SANDBOX_IDS): sandbox + send_file + web/context only (no moderation or SQL DB).
-    // Level 4 (user): minimal access — casual chat + read_context/web_search/read_web only.
+    // 3-tier access control (L4 removed; all participants default to L3 with isolated sandbox access):
+    // Level 1 (owner): full control (moderation, /models, /context, /shadow, /db, admin_database, reports, sandbox + send_file).
+    // Level 2 (admin + trusted ADMIN_SENDER_CHAT_IDS): moderation + delete_message + reports + /db & admin_database + sandbox + send_file.
+    // Level 3 (default for all participants): casual chat + vision + web/context + isolated sandbox container + send_file (no moderation or SQL DB).
     const isTrustedAdminChat = Boolean(
       !run.message.isAutomaticForward
       && Number.isSafeInteger(run.message.senderChatId)
@@ -257,9 +256,9 @@ export class HarnessAgent {
       || (run.isOwner === undefined && run.isAdmin === true
         && (!c.configuredOwnerIds?.size || Boolean(c.ownerIds?.has(run.message.userId)))));
     const isAdmin = isOwner || isTrustedAdminChat || (!run.message.anonymous && Boolean(run.isAdmin));
-    const hasSandbox = isAdmin || (!run.message.anonymous && (run.hasSandbox === true || Boolean(c.sandboxIds?.has(run.message.userId))));
-    const accessLevel = isOwner ? 1 : isAdmin ? 2 : hasSandbox ? 3 : 4;
-    const requesterRole = isOwner ? 'owner' : isAdmin ? 'admin' : hasSandbox ? 'sandbox' : 'user';
+    const hasSandbox = isAdmin || !run.message.isAutomaticForward;
+    const accessLevel = isOwner ? 1 : isAdmin ? 2 : 3;
+    const requesterRole = isOwner ? 'owner' : isAdmin ? 'admin' : 'sandbox';
     const staffCheck = (id) => c.adminIds.has(id) || Boolean(c.ownerIds?.has(id)) || Boolean(c.adminSenderChatIds?.has(id));
     const banUnlocked = canUnlockBan({
       ...run,
@@ -425,9 +424,9 @@ export class HarnessAgent {
         message: { ...run.message, isTrustedAdminChat },
       }));
     }
-    // Sandbox workspace task tools (bash/files/send_file) are available to explicit Level 1..3 requests.
+    // Sandbox workspace task tools (bash/files/send_file) are available to explicit requests (Levels 1-3) when enabled.
     // Initialization is lazy: the worker session is created/extended only upon the first actual Pi tool or send_file call.
-    const piActorId = isTrustedAdminChat ? run.message.senderChatId : (run.message.userId || 0);
+    const piActorId = isTrustedAdminChat ? run.message.senderChatId : (run.message.userId || run.message.senderChatId || 0);
     const chatKey = `${run.message.chatId}:${run.message.threadId || 0}:${piActorId}`;
     const allowedPi = (!emergencyMode && run.explicit && hasSandbox) ? allowedPiTools(c) : [];
     const cachedPiSessionId = allowedPi.length ? this.piSessions.get(chatKey) : undefined;

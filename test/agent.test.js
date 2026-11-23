@@ -74,9 +74,8 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     await agent.close();
     assert.equal(closed, 0);
 
-    // 4-tier RBAC:
-    // L4 (user): web/context only;
-    // L3 (sandbox): + sandbox tools (bash/files), no moderation/DB;
+    // 3-tier RBAC (L4 removed; everyone gets isolated sandbox container access):
+    // L3 (all participants): web/context + sandbox tools (bash/files), no moderation/DB;
     // L2 (admin + trusted ADMIN_SENDER_CHAT_IDS): + moderation + admin_database + sandbox;
     // L1 (owner): full control including admin_database.
     const rbacConfig = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
@@ -103,7 +102,7 @@ test('real Pi loop sends role reminder, invokes validated tool and continues ove
     const adminTools = requests[reqBefore + 2].tools.map((t) => t.function.name);
     const ownerTools = requests[reqBefore + 3].tools.map((t) => t.function.name);
     const chAdminTools = requests[reqBefore + 4].tools.map((t) => t.function.name);
-    assert.deepEqual(userTools.sort(), ['read_context', 'read_web', 'web_search']);
+    assert(userTools.includes('bash') && userTools.includes('read_context') && !userTools.includes('staff_moderate') && !userTools.includes('admin_database') && !userTools.includes('delete_message'));
     assert(sandboxTools.includes('bash') && !sandboxTools.includes('staff_moderate') && !sandboxTools.includes('admin_database'));
     assert(adminTools.includes('ping_admin') && adminTools.includes('request_moderation') && adminTools.includes('staff_moderate') && adminTools.includes('bash') && adminTools.includes('admin_database'));
     assert(ownerTools.includes('admin_database') && ownerTools.includes('bash') && ownerTools.includes('ping_admin') && ownerTools.includes('staff_moderate'));
