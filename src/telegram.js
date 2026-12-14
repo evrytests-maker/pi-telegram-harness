@@ -418,7 +418,7 @@ class BoundedRateLimits extends Map {
   }
 }
 
-const MODERATOR_KNOWN_COMMANDS = ['start', 'help', 'report', 'ping', 'status', 'models', 'context', 'whitelist', 'wl', 'db', 'marks', 'reports', 'audit', 'err', 'error', 'bug', 'errors', 'shadow', 'cancel'];
+const MODERATOR_KNOWN_COMMANDS = ['id', 'start', 'help', 'report', 'ping', 'status', 'models', 'context', 'whitelist', 'wl', 'db', 'marks', 'reports', 'audit', 'err', 'error', 'bug', 'errors', 'shadow', 'cancel'];
 const MODERATOR_STAFF_COMMANDS = ['models', 'context', 'whitelist', 'wl', 'db', 'marks', 'reports', 'audit', 'err', 'error', 'bug', 'errors', 'shadow'];
 const UNIVERSAL_KNOWN_COMMANDS = ['id', 'start', 'help', 'status', 'models', 'context', 'whitelist', 'wl', 'cancel'];
 const UNIVERSAL_STAFF_COMMANDS = ['models', 'context', 'whitelist', 'wl'];

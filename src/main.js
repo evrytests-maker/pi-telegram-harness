@@ -22,6 +22,10 @@ import { redactSecrets, registerRedactedSecrets } from './stream.js';
 import { LinkSafetyChecker, createGoogleSafeBrowsingProvider, createUrlhausProvider } from './link-safety.js';
 
 const MODERATOR_COMMANDS = [
+  { command: 'ai', description: 'Задать вопрос Тали' },
+  { command: 'id', description: 'Узнать ID чата' },
+  { command: 'cancel', description: 'Отменить ввод настройки' },
+  { command: 'marks', description: 'Сигналы детектора (L1/L2)' },
   { command: 'help', description: 'Справка по Тали и возможностям' },
   { command: 'report', description: 'Позвать администраторов (лучше ответом)' },
   { command: 'status', description: 'Профиль, права, варны и статистика' },

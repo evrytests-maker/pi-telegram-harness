@@ -338,7 +338,7 @@ export class HarnessAgent {
   }
 
   async run(run) {
-    if (this.botMode !== 'universal' || !run.explicit || run.emergencyMode || !this.config.LLM_FALLBACK_MODELS?.length || !this.modelManager?.getFallbacks) {
+    if (!run.explicit || run.emergencyMode || run.decision?.shouldInvoke || !this.config.LLM_FALLBACK_MODELS?.length || !this.modelManager?.getFallbacks) {
       return this._runOnce(run);
     }
     const primary = this._getActiveRuntime();
