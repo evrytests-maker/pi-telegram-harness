@@ -273,7 +273,7 @@ test('both roles receive identical isolated task tools and adapter always closes
   assert.equal(calls.filter((call) => call[0] === 'close').length, 1);
 });
 
-test('WorkerClient isolates OCR and Pi queues, prioritizes /pi/* over /ocr, forbids redirects, and drains error bodies', async () => {
+test('WorkerClient runs OCR/vision and Pi queues concurrently without head-of-line blocking, forbids redirects, and drains error bodies', async () => {
   const order = [];
   let releaseFirstOcr;
   const firstOcrGate = new Promise((r) => { releaseFirstOcr = r; });
@@ -315,13 +315,223 @@ test('WorkerClient isolates OCR and Pi queues, prioritizes /pi/* over /ocr, forb
   const ocr2 = client.ocr(Buffer.from('b'));
   // Third OCR is rejected because OCR queue is full
   await assert.rejects(client.ocr(Buffer.from('c')), /Очередь OCR/);
-  // Pi request STILL succeeds despite saturated OCR queue AND jumps ahead of queued ocr2!
+  // Pi request runs CONCURRENTLY with in-flight ocr1 without waiting for OCR to finish!
   const piReq = client.createPiSession(['read']);
+  await piReq;
+  assert.deepEqual(order, ['ocr-1-start', '/pi/session']);
   releaseFirstOcr();
-  await Promise.all([ocr1, ocr2, piReq]);
-  assert.deepEqual(order, ['ocr-1-start', 'ocr-1-end', '/pi/session', '/ocr']);
+  await Promise.all([ocr1, ocr2]);
+  assert.deepEqual(order, ['ocr-1-start', '/pi/session', 'ocr-1-end', '/ocr']);
 
   // Error response body is canceled on non-2xx
   await assert.rejects(client.closePiSession('bad'), /503/);
   assert.equal(canceledErrors, 1);
+});
+
+test('WorkerClient splices aborted queued requests, supports prepareVision and forwards privileged option', async () => {
+  const seen = [];
+  let releaseOcr1;
+  const ocr1Gate = new Promise((r) => { releaseOcr1 = r; });
+  let ocr1Started;
+  const ocr1StartedGate = new Promise((r) => { ocr1Started = r; });
+
+  const client = new WorkerClient({
+    WORKER_URL: 'http://sandbox:8080',
+    WORKER_TOKEN: 'x'.repeat(64),
+    OCR_MAX_QUEUE: 2,
+    OCR_TIMEOUT_MS: 5000,
+    SANDBOX_ENABLED: true,
+    SANDBOX_TIMEOUT_MS: 8000,
+    PI_SESSION_MAX: 4,
+  }, {
+    fetchImpl: async (url, opts) => {
+      const path = new URL(url).pathname;
+      const body = opts.headers['content-type'] === 'application/json' ? JSON.parse(opts.body) : opts.body;
+      seen.push({ path, body });
+      if (path === '/ocr' && seen.filter((s) => s.path === '/ocr').length === 1) {
+        ocr1Started();
+        await ocr1Gate;
+        return { ok: true, json: async () => ({ text: 'ok', confidence: 90 }) };
+      }
+      if (path === '/vision-prepare') {
+        if (body.mimeType === 'image/svg+xml') return { ok: false, status: 400 };
+        return { ok: true, json: async () => ({ data: body.imageBase64, mimeType: 'image/jpeg' }) };
+      }
+      return { ok: true, json: async () => ({ id: 's1', tools: body.allowed }) };
+    },
+  });
+
+  // Aborting a queued OCR request removes it immediately and frees pending slot
+  const ocr1 = client.ocr(Buffer.from('1'));
+  await ocr1StartedGate;
+  const abortQueued = new AbortController();
+  const ocr2 = client.ocr(Buffer.from('2'), abortQueued.signal);
+  assert.equal(client.ocrPending, 2);
+  abortQueued.abort(new Error('cancelled while queued'));
+  await assert.rejects(ocr2, /cancelled while queued/);
+  assert.equal(client.ocrPending, 1, 'pending counter must decrement immediately on queued abort');
+
+  // prepareVision succeeds via OCR/vision slot (both options object and string mimeType) and returns null on invalid input/400
+  const visionPromise = client.prepareVision(Buffer.from('fake-jpg'), { mimeType: 'image/jpeg' });
+  releaseOcr1();
+  const [, prepared] = await Promise.all([ocr1, visionPromise]);
+  assert.deepEqual(prepared, { type: 'image', data: Buffer.from('fake-jpg').toString('base64'), mimeType: 'image/jpeg' });
+  assert.deepEqual(
+    await client.prepareVision(Buffer.from('fake-png'), 'image/png'),
+    { type: 'image', data: Buffer.from('fake-png').toString('base64'), mimeType: 'image/jpeg' },
+  );
+  assert.equal(seen.filter((s) => s.path === '/ocr').length, 1, 'aborted queued OCR must never be fetched');
+  assert.equal(await client.prepareVision(Buffer.from('<svg/>'), { mimeType: 'image/svg+xml' }), null);
+  assert.equal(await client.prepareVision(Buffer.alloc(0)), null);
+
+  // createPiSession supports both legacy (allowed, sessionId) and ({ privileged })
+  await client.createPiSession(['read'], 'legacy-id');
+  await client.createPiSession(['read'], { privileged: true });
+  await client.createPiSession(['read'], 'staff-id', { privileged: true });
+  const piBodies = seen.filter((s) => s.path === '/pi/session').map((s) => s.body);
+  assert.deepEqual(piBodies, [
+    { allowed: ['read'], sessionId: 'legacy-id' },
+    { allowed: ['read'], privileged: true },
+    { allowed: ['read'], sessionId: 'staff-id', privileged: true },
+  ]);
+});
+
+test('native Pi find/grep enforce path normalization, truncation details, and glob flag-injection defense', async () => {
+  const { root, session } = await fixture(['write', 'find', 'grep', 'read']);
+  try {
+    await session.execute('write', { path: 'sub/deep/a.txt', content: `needle ${'x'.repeat(650)}\nneedle second\n` });
+    await session.execute('write', { path: 'sub/deep/b.txt', content: 'other\n' });
+    await symlink('/etc/passwd', join(session.root, 'sub/sym'));
+
+    // find path pattern normalization (sub/deep/*.txt -> **/sub/deep/*.txt)
+    const foundPath = await session.execute('find', { pattern: 'sub/deep/*.txt' });
+    assert.match(text(foundPath), /sub\/deep\/a\.txt/);
+    assert.match(text(foundPath), /sub\/deep\/b\.txt/);
+
+    // find limit details from native Pi createFindTool
+    const limitedFind = await session.execute('find', { pattern: '*.txt', path: 'sub/deep', limit: 1 });
+    assert.equal(limitedFind.details?.resultLimitReached, 1);
+
+    // find rejects symlinks & escapes cleanly
+    await assert.rejects(session.execute('find', { pattern: '*', path: 'sub/sym' }), /Symbolic links/);
+    await assert.rejects(session.execute('find', { pattern: '*', path: '../../etc' }), /escapes sandbox/);
+
+    // grep uses native Pi truncateLine + matchLimitReached details
+    const grepLimited = await session.execute('grep', { pattern: 'needle', path: 'sub/deep', limit: 1 });
+    assert.equal(grepLimited.details?.matchLimitReached, 1);
+    assert.equal(grepLimited.details?.linesTruncated, true);
+    assert.match(text(grepLimited), /\[truncated\]/);
+
+    // grep --glob flag injection (--glob=--pre=...) must not execute flags or crash rg
+    const grepGlobInjection = await session.execute('grep', { pattern: 'needle', path: 'sub/deep', glob: '--pre=false' });
+    assert.match(text(grepGlobInjection), /No matches found/);
+  } finally {
+    await session.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bash applies ulimit caps, preserves multiline quotes/exit codes, and sanitizes fullOutputPath', async () => {
+  const { root, session } = await fixture(['bash', 'read']);
+  try {
+    // Verify ulimits (-f, -t, -n), multiline heredoc, quotes, and exit code preservation
+    const limits = await session.execute('bash', {
+      command: `cat <<'EOF'\nquoted 'single' "double"\nEOF\nprintf "F=%s T=%s N=%s\\n" "$(ulimit -f)" "$(ulimit -t)" "$(ulimit -n)"\nexit 7`,
+      timeout: 2,
+    });
+    assert.equal(limits.structuredContent.exit_code, 7);
+    const out = text(limits);
+    assert.match(out, /quoted 'single' "double"/);
+    const match = /F=(\d+) T=(\d+) N=(\d+)/.exec(out);
+    assert(match, `expected ulimit values in output: ${out}`);
+    assert(Number(match[1]) <= 32768);
+    assert(Number(match[2]) <= 15);
+    assert(Number(match[3]) <= 64);
+
+    // Verify truncated bash output sanitizes absolute workspace path in content & details.fullOutputPath
+    const big = await session.execute('bash', {
+      command: `python3 -c 'print(("0123456789abcdef" * 4 + "\\n") * 1200)'`,
+      timeout: 2,
+    });
+    assert.equal(big.structuredContent.exit_code, 0);
+    assert(typeof big.details?.fullOutputPath === 'string');
+    assert.match(big.details.fullOutputPath, /^pi-bash-[0-9a-f]+\.log$/);
+    assert(!big.details.fullOutputPath.includes(session.root));
+    assert(!text(big).includes(session.root));
+    assert(!text(big).includes('/workspace/pi-session-'));
+    // Relative sanitized log filename can be read back with read tool
+    const logContent = await session.execute('read', { path: big.details.fullOutputPath, limit: 2 });
+    assert.match(text(logContent), /0123456789abcdef/);
+  } finally {
+    await session.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('PiSessionManager requires exact tool-set match on reuse and protects privileged sessions from eviction', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-privileged-test-'));
+  const manager = new PiSessionManager({
+    root, serverAllowed: PI_TOOL_NAMES, maxSessions: 2, allowSharedUidForTests: true,
+  });
+  try {
+    const broad = await manager.create(['read', 'bash'], { privileged: true });
+    // Subset request MUST NOT reuse broader session
+    const subset = await manager.create(['read'], broad.id);
+    assert.equal(subset.reused, false);
+    assert.notEqual(subset.id, broad.id);
+    assert.deepEqual(subset.tools, ['read']);
+
+    // At maxSessions=2 (1 privileged + 1 non-privileged), new session evicts non-privileged first!
+    const third = await manager.create(['ls'], { privileged: true });
+    assert.equal(manager.sessions.has(broad.id), true, 'privileged session must be preserved');
+    assert.equal(manager.sessions.has(subset.id), false, 'non-privileged session should be evicted first');
+    assert.equal(manager.sessions.has(third.id), true);
+
+    // Now both idle sessions are privileged: non-privileged create MUST fail with 429 busy!
+    await assert.rejects(
+      manager.create(['read']),
+      (err) => err.status === 429 && err.code === 'PI_SESSION_BUSY',
+    );
+    assert.equal(manager.sessions.has(broad.id), true);
+    assert.equal(manager.sessions.has(third.id), true);
+
+    // Privileged create CAN evict oldest idle privileged session
+    const fourth = await manager.create(['read'], { privileged: true });
+    assert.equal(manager.sessions.has(fourth.id), true);
+  } finally {
+    await manager.closeAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('PiSessionManager promotes privileged=true on shared chat session reuse without wiping files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-shared-promote-test-'));
+  const manager = new PiSessionManager({
+    root, serverAllowed: PI_TOOL_NAMES, maxSessions: 2, allowSharedUidForTests: true,
+  });
+  try {
+    // 1. Regular member starts a shared chat session (privileged=false) and writes a file.
+    const memberSess = await manager.create(PI_TOOL_NAMES, { privileged: false });
+    assert.equal(memberSess.reused, false);
+    assert.equal(manager.get(memberSess.id).privileged, false);
+    await manager.get(memberSess.id).execute('write', { path: 'shared.txt', content: 'from-member' });
+
+    // 2. Admin reuses the same shared chat session -> reused=true, privileged promoted to true, files preserved.
+    const adminReused = await manager.create(PI_TOOL_NAMES, { sessionId: memberSess.id, privileged: true });
+    assert.equal(adminReused.reused, true);
+    assert.equal(adminReused.id, memberSess.id);
+    assert.equal(manager.get(memberSess.id).privileged, true);
+    const readBack = await manager.get(memberSess.id).execute('read', { path: 'shared.txt' });
+    assert.match(text(readBack), /from-member/);
+
+    // 3. Another non-privileged session is evicted BEFORE the promoted shared session.
+    const otherChat = await manager.create(PI_TOOL_NAMES, { privileged: false });
+    const thirdPriv = await manager.create(PI_TOOL_NAMES, { privileged: true });
+    assert.equal(manager.sessions.has(memberSess.id), true, 'promoted shared session must be protected from eviction');
+    assert.equal(manager.sessions.has(otherChat.id), false, 'non-privileged session must be evicted first');
+    assert.equal(manager.sessions.has(thirdPriv.id), true);
+  } finally {
+    await manager.closeAll();
+    await rm(root, { recursive: true, force: true });
+  }
 });

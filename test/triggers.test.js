@@ -263,26 +263,31 @@ test('other users and intervening different messages break consecutive runs; oth
   assert.equal(has(g.snapshot(), 'repeat_spam'), true);
 });
 
-test('more than ten per minute is only frequency, not proof of meaningless content', () => {
-  const f = fixture();
-  for (let i = 0; i < 11; i++) f.send(`Докажем теорему ${i}: этот достаточно длинный математический аргумент содержателен`);
-  const result = f.snapshot();
-  assert.equal(has(result, 'high_rate_candidate'), true);
-  assert.equal(result.score, 2);
-  assert.equal(result.shouldInvoke, false);
-  assert.deepEqual(result.marks[0].evidenceTypes, ['frequency_only']);
-  f.advance(60000);
-  assert.equal(has(f.snapshot(), 'high_rate_candidate'), false);
-});
+test('flood rules are disabled: high-rate messages, ladders, meaningless bursts, and volume bursts do not trigger moderation', () => {
+  const highRate = fixture();
+  for (let i = 0; i < 11; i++) highRate.send(`Докажем теорему ${i}: этот достаточно длинный математический аргумент содержателен`);
+  assert.equal(has(highRate.snapshot(), 'high_rate_candidate'), false);
+  assert.equal(highRate.snapshot().shouldInvoke, false);
 
-test('four short messages are a ladder candidate; formulas are not', () => {
-  const f = fixture();
-  for (const text of ['вот', 'моя', 'одна', 'мысль']) f.send(text);
-  assert.equal(has(f.snapshot(), 'ladder_candidate'), true);
-  assert.equal(f.snapshot().score, 1);
-  const g = fixture();
-  for (const text of ['x = 1', 'y = 2', 'x + y = 3', '∑ x = 4']) g.send(text);
-  assert.equal(has(g.snapshot(), 'ladder_candidate'), false);
+  const ladder = fixture();
+  for (const text of ['вот', 'моя', 'одна', 'мысль']) assert.equal(ladder.send(text).deterministicAction, null);
+  assert.equal(has(ladder.snapshot(), 'ladder_candidate'), false);
+  assert.equal(ladder.snapshot().score, 0);
+
+  const low = fixture({ repeatMinMessages: 128, ladderMinMessages: 128 });
+  for (const text of ['ok', 'okay', 'ок', 'окей', 'да', 'нет', 'ага', 'угу', 'лол', 'lol', '!!!']) {
+    const res = low.send(text);
+    assert.equal(res.deterministicAction, null);
+    assert.equal(has(res, 'meaningless_flood'), false);
+  }
+
+  const vol = fixture();
+  const text = (message) => Array.from({ length: 110 }, (_, i) => `word${message * 110 + i}`).join(' ');
+  for (let i = 0; i < 21; i++) {
+    const res = vol.send(text(i));
+    assert.equal(res.deterministicAction, null);
+    assert.equal(has(res, 'volume_flood'), false);
+  }
 });
 
 test('five voice messages and 120 seconds are within limit; six and >120 only low signals', () => {
@@ -310,73 +315,7 @@ test('deterministic repeat action is a 600 second mute only on the fifth message
   assert.equal(f.snapshot().deterministicAction, null, 'snapshot never emits enforcement');
 });
 
-test('more than ten narrow low-substance messages in a minute produce a 1800 second action', () => {
-  const f = fixture({ repeatMinMessages: 128, ladderMinMessages: 128 });
-  const lowContent = ['ok', 'okay', 'ок', 'окей', 'да', 'нет', 'ага', 'угу', 'лол', 'lol'];
-  for (const text of lowContent) {
-    const result = f.send(text);
-    assert.equal(result.deterministicAction, null);
-    assert.equal(has(result, 'meaningless_flood'), false);
-  }
-  const eleventh = f.send('!!!');
-  assert.equal(eleventh.deterministicAction.action, 'mute');
-  assert.equal(eleventh.deterministicAction.seconds, 1800);
-  assert.equal(eleventh.deterministicAction.reason, 'meaningless_flood');
-  assert.equal(eleventh.deterministicAction.evidenceMessageIds.length, 11);
-  assert.equal(has(eleventh, 'high_rate_candidate'), true);
-  assert.equal(f.send('хм').deterministicAction, null, 'same flood run is delivered once');
-});
-
-test('high-rate substantive conversation, replies and media do not prove meaningless flood', () => {
-  const meaningful = fixture();
-  for (let i = 0; i < 15; i++) {
-    const result = meaningful.send(`Содержательный разбор вопроса ${i}: сравним аргументы и проверим доступные данные`);
-    assert.equal(result.deterministicAction, null);
-  }
-  assert.equal(has(meaningful.snapshot(), 'high_rate_candidate'), true);
-  assert.equal(has(meaningful.snapshot(), 'meaningless_flood'), false);
-  const replies = fixture({ repeatMinMessages: 128, ladderMinMessages: 128 });
-  for (let i = 0; i < 11; i++) replies.send(i % 2 ? 'ок' : 'да', { replyToUserId: 20 });
-  assert.equal(has(replies.snapshot(), 'meaningless_flood'), false);
-  const media = fixture();
-  for (let i = 0; i < 11; i++) media.send('', { media: { kind: 'photo' } });
-  assert.equal(has(media.snapshot(), 'meaningless_flood'), false);
-});
-
-test('aggregate word flood needs many messages, never one ordinary long message', () => {
-  const single = fixture();
-  const oneLongMessage = Array.from({ length: 2500 }, (_, i) => `token${i}`).join(' ');
-  assert.equal(single.send(oneLongMessage).deterministicAction, null);
-  assert.equal(has(single.snapshot(), 'volume_flood'), false);
-
-  const f = fixture();
-  const text = (message) => Array.from({ length: 110 }, (_, i) => `word${message * 110 + i}`).join(' ');
-  for (let i = 0; i < 19; i++) assert.equal(f.send(text(i)).deterministicAction, null);
-  const twentieth = f.send(text(19));
-  assert.equal(twentieth.deterministicAction.reason, 'volume_flood');
-  assert.equal(twentieth.deterministicAction.seconds, 1800);
-  assert.equal(twentieth.deterministicAction.evidenceMessageIds.length, 20);
-  assert.equal(has(twentieth, 'volume_flood'), true);
-  assert.equal(f.send(text(20)).deterministicAction, null);
-});
-
-test('ladder is review-only; voice enforcement has an exact threshold and long voice alone is review only', () => {
-  const ladder = fixture();
-  for (const text of ['сначала', 'затем', 'после']) assert.equal(ladder.send(text).deterministicAction, null);
-  const fourth = ladder.send('итог');
-  assert.equal(fourth.deterministicAction, null, 'four short messages do not prove sanctionable flood');
-  assert.equal(has(fourth, 'ladder_candidate'), true);
-  assert.equal(ladder.send('дополнение').deterministicAction, null);
-  const replies = fixture();
-  let lastReply;
-  for (const text of ['да', 'нет', 'ок', 'понял']) lastReply = replies.send(text, { replyToUserId: 20 });
-  assert.equal(has(replies.snapshot(), 'ladder_candidate'), true, 'legacy LLM candidate is preserved');
-  assert.equal(lastReply.deterministicAction, null);
-  const media = fixture();
-  let lastMedia;
-  for (const text of ['look', 'this', 'photo', 'here']) lastMedia = media.send(text, { media: { kind: 'photo' } });
-  assert.equal(lastMedia.deterministicAction, null);
-
+test('voice enforcement has an exact threshold and long voice alone is review only', () => {
   const long = fixture().send('', { media: { kind: 'voice', duration: 121 } });
   assert.equal(has(long, 'long_voice_candidate'), true);
   assert.equal(long.deterministicAction, null);
@@ -695,4 +634,70 @@ test('invalid numeric input is rejected and fractional/percent confidence option
   const f = fixture();
   assert.throws(() => f.send('test', { timestamp: NaN }), TypeError);
   assert.throws(() => f.send('test', { userId: '10' }), TypeError);
+});
+
+test('SituationDetector isolates anonymous channel senderChatIds sharing Channel_Bot userId', () => {
+  const f = fixture();
+  // Two different channels both arrive with from.id = 136817688 (Channel_Bot) and anonymous: true
+  for (let i = 0; i < 4; i++) {
+    f.send('одинаковый текст спама', { userId: 136817688, anonymous: true, senderChatId: -100111 });
+  }
+  // Different channel sending the same text MUST NOT merge into channel -100111's 5-message repeat run!
+  const other = f.send('одинаковый текст спама', { userId: 136817688, anonymous: true, senderChatId: -100222 });
+  assert.equal(has(other, 'repeat_spam'), false);
+  assert.equal(other.deterministicAction, null);
+
+  // Triggering cooldown on channel -100111 must NOT block channel -100222
+  const ch1 = f.send('Ебал твою мать', { userId: 136817688, anonymous: true, senderChatId: -100111 });
+  assert.equal(ch1.shouldInvoke, true);
+  const ch2 = f.send('Купи курс за 500 рублей', { userId: 136817688, anonymous: true, senderChatId: -100222 });
+  assert.equal(ch2.cooldownRemainingMs, 0);
+  assert.equal(f.snapshot(1, -100111).retainedEvidenceCount, 5);
+  assert.equal(f.snapshot(1, -100222).retainedEvidenceCount, 2);
+});
+
+test('severe score>=6 candidates bypass regular per-user cooldown while ordinary rules still respect cooldown', () => {
+  const f = fixture();
+  // Trigger a regular cooldown via 5x repeat_spam
+  for (let i = 0; i < 5; i++) f.send('повторная фраза для кулдауна');
+  assert.equal(f.send('повторная фраза для кулдауна').shouldInvoke, false, 'ordinary rule still respects 60s cooldown');
+
+  // Serious violations within 60s cooldown MUST still invoke immediately!
+  const mother = f.send('Ебал твою мать');
+  assert.equal(has(mother, 'mother_insult_candidate'), true);
+  assert.equal(mother.shouldInvoke, true);
+
+  const nazi = f.send('Зиг хайль 1488');
+  assert.equal(has(nazi, 'prohibited_symbol_candidate'), true);
+  assert.equal(nazi.shouldInvoke, true);
+
+  const violence = f.send('Призываю к насилию, идите убивать');
+  assert.equal(has(violence, 'violence_call_candidate'), true);
+  assert.equal(violence.shouldInvoke, true);
+
+  const hate = f.send('Убить всех верующих');
+  assert.equal(has(hate, 'hate_incitement_candidate'), true);
+  assert.equal(hate.shouldInvoke, true);
+
+  // Innocent follow-up still does NOT invoke
+  assert.equal(f.send('Обычное сообщение').shouldInvoke, false);
+});
+
+test('single-pass getChatTemperature matches getUserTemperature accurately and isolates chats via chatUsers index', () => {
+  const f = fixture();
+  // Populate another chat so chatUsers index isolation is exercised
+  for (let u = 100; u < 120; u++) f.send('Я тебя убью', { chatId: 99, userId: u, replyToUserId: 200 });
+
+  f.send('Ты мразь и уебок', { chatId: 1, userId: 11, replyToUserId: 50 });
+  f.send('Сдохни, тварь', { chatId: 1, userId: 12, replyToUserId: 50 });
+  const obs = f.send('Пошел нахуй, ничтожество', { chatId: 1, userId: 50, replyToUserId: 11 });
+
+  const chatTemp = f.detector.getChatTemperature(1, f.time(), { userId: 50, targetUserId: 11 });
+  const u50 = f.detector.getUserTemperature(1, 50, f.time());
+  const u11 = f.detector.getUserTemperature(1, 11, f.time());
+  assert.deepEqual(chatTemp.user, u50);
+  assert.deepEqual(chatTemp.target, u11);
+  assert.equal(chatTemp.recentMessages, 3);
+  assert.equal(chatTemp.urgentSignals, 0, 'urgent signals from chat 99 must not leak into chat 1');
+  assert.equal(obs.chatTemperature.recentMessages, 3);
 });

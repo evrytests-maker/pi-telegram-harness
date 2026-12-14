@@ -22,9 +22,9 @@ npm run check:instructions
 
 В `tools.json` можно менять `label`, `description` и текстовые пояснения `parameters`. Названия, JSON-схемы, обязательность аргументов и фактические полномочия остаются в коде. Неизвестные или отсутствующие поля вызывают ошибку проверки.
 
-Описываются `read_context`, `web_search`, `read_web`, `ping_admin`, `emergency_mute`, `request_moderation`, стандартные Pi-инструменты `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls` и администраторский `admin_database`. При **явном запросе** обе роли получают одинаковый разрешённый `PI_WORKER_TOOLS` набор при `SANDBOX_ENABLED=true`; автоматическая модерация не получает workspace/bash. DB-инструмент добавляется только для явного запроса от числового ID из `ADMIN_IDS`. Наличие описания в JSON само по себе не выдаёт права.
+Описываются `read_context`, `web_search`, `read_web`, `send_file`, `admin_database`, `chat_memory`, `ping_admin`, `emergency_mute`, `moderate_mute`, `delete_message`, `request_moderation`, `staff_moderate`, `bot_reports` и стандартные Pi-инструменты `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. При **явном запросе** все участники получают разрешённый `PI_WORKER_TOOLS` набор при `SANDBOX_ENABLED=true`; автоматическая модерация не получает workspace/bash. Запись в курируемую БД `admin_database` проверяется кодом по `ADMIN_IDS`/`OWNER_IDS`, а `chat_memory` служит для автономной памяти о участниках. Наличие описания в JSON само по себе не выдаёт права.
 
-Все Pi-инструменты одного запуска используют общую временную sandbox-папку и не имеют доступа к `.env`, этой папке инструкций или SQLite-файлу бота. Папка удаляется после запуска.
+Все Pi-инструменты одного чата/топика используют общий временный sandbox-workspace и не имеют доступа к `.env`, этой папке инструкций или SQLite-файлам бота. Папка удаляется после истечения простоя или сброса сессии.
 
 ## Важно
 

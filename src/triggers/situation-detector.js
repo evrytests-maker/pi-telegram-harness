@@ -3,6 +3,15 @@ import { compileRules, matchRules } from './custom.js';
 
 const DAY = 86400000;
 const CHAT_THRESHOLD = 2;
+const PRUNE_INTERVAL_MS = 5000;
+const PRUNE_EVERY_OBSERVATIONS = 25;
+const MAX_AUTONOMOUS_MUTE_SECONDS = 1800;
+const SEVERE_COOLDOWN_BYPASS_RULES = new Set([
+  'mother_insult_candidate',
+  'prohibited_symbol_candidate',
+  'violence_call_candidate',
+  'hate_incitement_candidate',
+]);
 const defaults = {
   threshold: 6, cooldownMs: 60000, windowMs: 600000, flamewarWindowMs: 1200000, retentionMs: DAY,
   maxUsers: 2000, maxMessagesPerUser: 128, maxTotalEvidence: 20000,
@@ -47,6 +56,13 @@ function optionsWithDefaults(input) {
   if (options.maxTextLength > 65536 || options.maxEvidencePerMark > 128) throw new TypeError('Text/evidence limit exceeds safe maximum');
   if (options.now !== undefined && typeof options.now !== 'function') throw new TypeError('now must be a function');
   return options;
+}
+
+function stateActorId(message) {
+  if (message.anonymous && Number.isSafeInteger(message.senderChatId)) {
+    return message.senderChatId;
+  }
+  return message.userId;
 }
 
 function targetOf(message) {
@@ -108,11 +124,16 @@ export class SituationDetector {
     this.now = options.now ?? Date.now;
     this.fingerprint = createFingerprinter();
     this.users = new Map();
+    this.chatUsers = new Map();
     this.chats = new Map();
     this.lastTime = 0;
+    this.lastPruneAt = -Infinity;
+    this.observeCountSincePrune = 0;
     this.order = 0;
     this.stats = { evictedUsers: 0, evictedEvidence: 0, evictedMarks: 0 };
     this.totalEvidence = 0;
+    this.totalMarks = 0;
+    this.totalMarkEvidence = 0;
   }
 
   _time() {
@@ -125,23 +146,109 @@ export class SituationDetector {
 
   _key(chatId, userId) { return `${chatId}:${userId}`; }
 
+  _addState(key, state) {
+    this.users.set(key, state);
+    let keys = this.chatUsers.get(state.chatId);
+    if (!keys) {
+      keys = new Set();
+      this.chatUsers.set(state.chatId, keys);
+    }
+    keys.add(key);
+  }
+
   _removeState(key) {
+    const state = this.users.get(key);
+    if (!state) return;
+    this.totalEvidence -= state.records.size;
+    this.totalMarks -= state.marks.size;
+    for (const mark of state.marks.values()) this.totalMarkEvidence -= mark.evidenceMessageIds.length;
     this.users.delete(key);
+    const keys = this.chatUsers.get(state.chatId);
+    if (keys) {
+      keys.delete(key);
+      if (keys.size === 0) this.chatUsers.delete(state.chatId);
+    }
+  }
+
+  _setRecord(state, messageId, record) {
+    if (!state.records.has(messageId)) this.totalEvidence++;
+    state.records.set(messageId, record);
+  }
+
+  _deleteRecord(state, messageId) {
+    if (state.records.delete(messageId)) {
+      this.totalEvidence--;
+      return true;
+    }
+    return false;
+  }
+
+  _setMarks(state, nextMarks) {
+    this.totalMarks -= state.marks.size;
+    for (const mark of state.marks.values()) this.totalMarkEvidence -= mark.evidenceMessageIds.length;
+    state.marks = nextMarks;
+    this.totalMarks += nextMarks.size;
+    for (const mark of nextMarks.values()) this.totalMarkEvidence += mark.evidenceMessageIds.length;
+  }
+
+  _deleteMark(state, id) {
+    const old = state.marks.get(id);
+    if (!old) return false;
+    state.marks.delete(id);
+    this.totalMarks--;
+    this.totalMarkEvidence -= old.evidenceMessageIds.length;
+    return true;
+  }
+
+  _pruneState(key, state, now) {
+    const cutoff = now - this.options.retentionMs;
+    for (const [id, record] of state.records) {
+      if (record.timestamp <= cutoff) this._deleteRecord(state, id);
+    }
+    for (const [id, mark] of state.marks) {
+      if (mark.expiresAt <= now || mark.evidenceMessageIds.some((messageId) => !state.records.has(messageId))) {
+        this._deleteMark(state, id);
+      }
+    }
+    if (!state.records.size && now - state.touchedAt >= this.options.retentionMs) {
+      this._removeState(key);
+      return false;
+    }
+    return true;
+  }
+
+  _hasExceededCaps() {
+    return this.users.size > this.options.maxUsers
+      || this.totalEvidence > this.options.maxTotalEvidence
+      || this.totalMarks > this.options.maxTotalMarks
+      || this.totalMarkEvidence > this.options.maxTotalMarkEvidence;
+  }
+
+  _maybePrune(now, touchedKey, touchedState) {
+    if (
+      now - this.lastPruneAt >= PRUNE_INTERVAL_MS
+      || this.observeCountSincePrune >= PRUNE_EVERY_OBSERVATIONS
+      || this.users.size > this.options.maxUsers
+    ) {
+      this._prune(now);
+      return this.users.get(touchedKey);
+    }
+    if (touchedState) {
+      const alive = this._pruneState(touchedKey, touchedState, now);
+      return alive ? touchedState : undefined;
+    }
+    return undefined;
   }
 
   _prune(now) {
-    const cutoff = now - this.options.retentionMs;
+    this.lastPruneAt = now;
+    this.observeCountSincePrune = 0;
     for (const [key, state] of this.users) {
-      for (const [id, record] of state.records) {
-        if (record.timestamp <= cutoff) state.records.delete(id);
-      }
-      for (const [id, mark] of state.marks) {
-        if (mark.expiresAt <= now || mark.evidenceMessageIds.some((messageId) => !state.records.has(messageId))) state.marks.delete(id);
-      }
-      if (!state.records.size && now - state.touchedAt >= this.options.retentionMs) this._removeState(key);
+      this._pruneState(key, state, now);
     }
-    const activeChats = new Set([...this.users.values()].map((state) => state.chatId));
-    for (const chatId of this.chats.keys()) if (!activeChats.has(chatId)) this.chats.delete(chatId);
+    for (const chatId of this.chats.keys()) {
+      if (!this.chatUsers.has(chatId)) this.chats.delete(chatId);
+    }
     this._enforceCaps();
   }
 
@@ -202,13 +309,32 @@ export class SituationDetector {
         evidenceCount -= mark.evidenceMessageIds.length;
         this.stats.evictedMarks++;
       }
+      totalMarks = markCount;
+      totalMarkEvidence = evidenceCount;
     }
     this.totalEvidence = totalRecords;
+    this.totalMarks = totalMarks;
+    this.totalMarkEvidence = totalMarkEvidence;
+  }
+
+  _chatStates(chatId) {
+    const keys = this.chatUsers.get(chatId);
+    if (!keys || keys.size === 0) return [];
+    const states = [];
+    for (const key of keys) {
+      const state = this.users.get(key);
+      if (state) states.push(state);
+    }
+    return states;
   }
 
   _chatRecords(chatId) {
-    return [...this.users.values()].filter((state) => state.chatId === chatId)
-      .flatMap((state) => [...state.records.values()]);
+    const states = this._chatStates(chatId);
+    const out = [];
+    for (const state of states) {
+      for (const record of state.records.values()) out.push(record);
+    }
+    return out;
   }
 
   _requested(record, chatRecords) {
@@ -264,19 +390,6 @@ export class SituationDetector {
       { evidenceTypes: ['admin_impersonation_claim'] });
     add('repeat_spam', 6, runs(recent, (record) => !!record.facts.textHash, this.options.repeatMinMessages, (a, b) => nearlyIdentical(a.facts, b.facts)),
       { evidenceTypes: ['consecutive', 'near_duplicate'] });
-    const rate = records.filter((record) => inWindow(record, this.options.rateWindowMs));
-    if (rate.length >= this.options.rateMinMessages) add('high_rate_candidate', 2, rate,
-      { windowMs: this.options.rateWindowMs, evidenceTypes: ['frequency_only'] });
-    add('meaningless_flood', 6, runs(rate, (record) => record.facts.lowSubstance, this.options.rateMinMessages),
-      { windowMs: this.options.rateWindowMs, evidenceTypes: ['high_rate', 'consecutive', 'narrow_low_substance'] });
-    const volume = records.filter((record) => inWindow(record, this.options.volumeWindowMs)
-      && record.facts.textOnly && record.facts.wordCount > 0);
-    const volumeWords = volume.reduce((sum, record) => sum + record.facts.wordCount, 0);
-    if (volume.length >= this.options.volumeMinMessages && volumeWords >= this.options.volumeMinWords) {
-      add('volume_flood', 6, volume, { windowMs: this.options.volumeWindowMs,
-        evidenceTypes: ['aggregate_words', 'aggregate_messages', 'multiple_text_messages'] });
-    }
-    add('ladder_candidate', 1, runs(recent, (record) => record.facts.short, this.options.ladderMinMessages), { evidenceTypes: ['consecutive', 'short_messages'] });
     add('voice_sequence_candidate', 2, runs(recent, (record) => record.facts.voice, this.options.voiceSequenceMinMessages), { evidenceTypes: ['consecutive', 'voice'] });
     add('long_voice_candidate', 1, recent.filter((record) => record.facts.longVoice), { evidenceTypes: ['voice', 'duration_over_120s'] });
 
@@ -316,9 +429,17 @@ export class SituationDetector {
         { windowMs: rule.windowMs, evidenceTypes: ['configured_pattern_candidate'] });
     }
     // Preserve strongest marks when the per-user cap is reached; do not multiply a score by frequency.
-    state.marks = new Map([...marks].sort((a, b) => Number(b[1].urgent) - Number(a[1].urgent) || b[1].score - a[1].score)
+    while (state.records.size > this.options.maxMessagesPerUser) {
+      const oldest = [...state.records.values()].reduce((a, b) => a.timestamp < b.timestamp || (a.timestamp === b.timestamp && a.order < b.order) ? a : b);
+      this._deleteRecord(state, oldest.messageId);
+      this.stats.evictedEvidence++;
+    }
+    const nextMarks = new Map([...marks]
+      .filter(([, mark]) => mark.evidenceMessageIds.every((messageId) => state.records.has(messageId)))
+      .sort((a, b) => Number(b[1].urgent) - Number(a[1].urgent) || b[1].score - a[1].score)
       .slice(0, this.options.maxMarksPerUser));
-    if (enforceCaps) this._enforceCaps();
+    this._setMarks(state, nextMarks);
+    if (enforceCaps && this._hasExceededCaps()) this._enforceCaps();
   }
 
   _deterministicAction(state, record, now) {
@@ -336,22 +457,6 @@ export class SituationDetector {
     runCandidate('repeat_spam', 600, trailingRun(recent, (item) => !!item.facts.textHash,
       (a, b) => nearlyIdentical(a.facts, b.facts)), this.options.repeatMinMessages);
 
-    const rate = records.filter((item) => inWindow(item, this.options.rateWindowMs));
-    runCandidate('meaningless_flood', 1800, trailingRun(rate, (item) => item.facts.lowSubstance),
-      this.options.rateMinMessages);
-
-    const volume = records.filter((item) => inWindow(item, this.options.volumeWindowMs)
-      && item.facts.textOnly && item.facts.wordCount > 0);
-    const qualifies = (items) => items.length >= this.options.volumeMinMessages
-      && items.reduce((sum, item) => sum + item.facts.wordCount, 0) >= this.options.volumeMinWords;
-    if (volume.some((item) => item.messageId === record.messageId) && qualifies(volume)
-      && !qualifies(volume.filter((item) => item.messageId !== record.messageId))) {
-      candidates.push({ reason: 'volume_flood', seconds: 1800, evidence: volume });
-    }
-
-    // Short standalone messages remain a weak review candidate only. Ordinary
-    // flooding and substantive ladders are allowed; there is no semantic proof
-    // of "unnecessary" content suitable for deterministic enforcement.
     runCandidate('voice_sequence_spam', 1800, trailingRun(recent, (item) => item.facts.voice),
       this.options.voiceSequenceMinMessages);
 
@@ -359,7 +464,7 @@ export class SituationDetector {
       candidates.push({
         reason: 'scam_job_spam',
         category: 'advertising',
-        seconds: 259200,
+        seconds: MAX_AUTONOMOUS_MUTE_SECONDS,
         deleteMessage: true,
         evidence: [record],
       });
@@ -376,7 +481,7 @@ export class SituationDetector {
       ...(selected.category ? { category: selected.category } : {}),
       ...(selected.deleteMessage ? { deleteMessage: true } : {}),
       chatId: state.chatId,
-      userId: state.userId,
+      userId: state.rawUserId ?? state.userId,
       evidenceMessageIds: selected.evidence.map((item) => item.messageId),
     };
   }
@@ -407,13 +512,13 @@ export class SituationDetector {
   // consumes its contributors together; a personal review consumes only that author.
   // When a flamewar ("срач") is active in the chat, sensitivity doubles (2x).
   _meters(chatId, userId, now, multiplier = 1) {
-    const members = [...this.users.values()].filter((s) => s.chatId === chatId);
+    const members = this._chatStates(chatId);
     let refreshed = false;
     for (const s of members) if (s.marks.size && s.nextExpiry <= now) {
       this._refresh(s, now, false);
       refreshed = true;
     }
-    if (refreshed) this._enforceCaps();
+    if (refreshed && this._hasExceededCaps()) this._enforceCaps();
     const contributors = [];
     let userPoints = 0, chatPoints = 0;
     for (const s of members) {
@@ -423,7 +528,7 @@ export class SituationDetector {
       }));
       if (!pending.length) continue;
       const points = pending.reduce((sum, m) => sum + (m.urgent ? Math.max(this.options.threshold, m.score) : m.score * multiplier), 0);
-      if (s.userId === userId) userPoints = points;
+      if (userId !== null && s.userId === userId) userPoints = points;
       chatPoints += Math.min(this.options.threshold, points);
       contributors.push({ state: s, pending });
     }
@@ -445,9 +550,9 @@ export class SituationDetector {
   // 2) Escalated flamewar (escalated): severe personal dehumanization / extrusion /
   //    death-wishes / incitement crossing the line -> 5-minute deterministic mute
   //    for the active offenders + public admin ping.
-  _analyzeFlamewar(chatId, messageId, now) {
+  _analyzeFlamewar(chatId, messageId, now, preFetchedChatRecords = null) {
     const windowMs = Math.min(this.options.flamewarWindowMs, this.options.retentionMs);
-    const chatRecords = this._chatRecords(chatId)
+    const chatRecords = (preFetchedChatRecords ?? this._chatRecords(chatId))
       .filter((r) => r.timestamp > now - windowMs && r.timestamp <= now)
       .sort((a, b) => a.sequence - b.sequence || a.order - b.order);
     if (chatRecords.length < 2) return { active: false, escalated: null };
@@ -561,52 +666,14 @@ export class SituationDetector {
     return score >= 75 ? 'critical' : score >= 50 ? 'hot' : score >= 25 ? 'warm' : 'calm';
   }
 
-  /**
-   * Computes a bounded 0..100 tension score for a specific participant in a chat:
-   * - outgoingScore: tension generated BY this person (hostility, severe/urgent signals, active marks)
-   * - incomingScore: tension/pressure directed AT this person (targeted attacks, pile-on, threats, doxxing)
-   */
-  getUserTemperature(chatId, userId, nowInput = null, { chatRecords = null, userScore = null } = {}) {
-    if (!Number.isSafeInteger(userId) || userId <= 0) return null;
-    const now = nowInput ?? this._time();
-    if (nowInput === null) this._prune(now);
-    const tempWindowMs = Math.min(300000, this.options.retentionMs);
-    const records = (chatRecords || this._chatRecords(chatId))
-      .filter((r) => r.timestamp > now - tempWindowMs && r.timestamp <= now);
-
-    let outHostile = 0;
-    let outSevere = 0;
-    let outUrgent = 0;
-    let inHostile = 0;
-    let inSevere = 0;
-    let inUrgent = 0;
-    const attackers = new Set();
-
-    for (const r of records) {
-      const f = r.facts || {};
-      const isHostile = Boolean(f.negative || f.directedAggression || f.severeAggression || f.motherInsult || f.bullyingIncitement || f.hateIncitement || f.violenceCall);
-      const isSevere = Boolean(f.severeAggression || f.urgentThreat || f.urgentDoxxing || f.threatReview || f.disclosureReview || f.violenceCall);
-      const isUrgent = Boolean(f.urgentThreat || f.urgentDoxxing);
-
-      if (r.userId === userId) {
-        if (isHostile) outHostile++;
-        if (isSevere) outSevere++;
-        if (isUrgent) outUrgent++;
-      } else if (r.targetId === userId) {
-        if (isHostile) {
-          inHostile++;
-          attackers.add(r.userId);
-        }
-        if (isSevere) {
-          inSevere++;
-          attackers.add(r.userId);
-        }
-        if (isUrgent) {
-          inUrgent++;
-          attackers.add(r.userId);
-        }
-      }
-    }
+  _scoreUserFromStats(chatId, userId, stat = null, userScore = null) {
+    const outHostile = stat?.outHostile ?? 0;
+    const outSevere = stat?.outSevere ?? 0;
+    const outUrgent = stat?.outUrgent ?? 0;
+    const inHostile = stat?.inHostile ?? 0;
+    const inSevere = stat?.inSevere ?? 0;
+    const inUrgent = stat?.inUrgent ?? 0;
+    const attackersCount = stat?.attackers?.size ?? 0;
 
     const state = this.users.get(this._key(chatId, userId));
     const marks = state ? [...state.marks.values()] : [];
@@ -621,7 +688,7 @@ export class SituationDetector {
       + Math.min(24, Math.round(effUserScore * 24));
     const outgoingScore = Math.max(0, Math.min(100, outgoingRaw));
 
-    const multiAttackerBonus = attackers.size >= 2 ? Math.min(25, attackers.size * 10) : 0;
+    const multiAttackerBonus = attackersCount >= 2 ? Math.min(25, attackersCount * 10) : 0;
     const incomingRaw = Math.min(36, inHostile * 12)
       + Math.min(30, inSevere * 15)
       + Math.min(45, inUrgent * 35)
@@ -641,22 +708,58 @@ export class SituationDetector {
       userScore: Number(effUserScore.toFixed(2)),
       outgoingScore,
       incomingScore,
-      attackers: attackers.size,
+      attackers: attackersCount,
       activeMarks: marks.length,
       urgentSignals: outUrgent + inUrgent,
     };
   }
 
   /**
-   * Computes bounded 0..100 live tension ("temperature") for BOTH the chat as a
-   * whole and the involved participants (author, target/victim, and hottest users).
+   * Computes a bounded 0..100 tension score for a specific participant in a chat:
+   * - outgoingScore: tension generated BY this person (hostility, severe/urgent signals, active marks)
+   * - incomingScore: tension/pressure directed AT this person (targeted attacks, pile-on, threats, doxxing)
    */
-  getChatTemperature(chatId, nowInput = null, { userId = null, targetUserId = null, flamewarActive = null, userScore = null, chatScore = null } = {}) {
+  getUserTemperature(chatId, userId, nowInput = null, { chatRecords = null, userScore = null } = {}) {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return null;
+    const now = nowInput ?? this._time();
+    if (nowInput === null) this._prune(now);
+    const tempWindowMs = Math.min(300000, this.options.retentionMs);
+    const records = (chatRecords || this._chatRecords(chatId))
+      .filter((r) => r.timestamp > now - tempWindowMs && r.timestamp <= now);
+
+    const stat = { outHostile: 0, outSevere: 0, outUrgent: 0, inHostile: 0, inSevere: 0, inUrgent: 0, attackers: new Set() };
+    for (const r of records) {
+      const f = r.facts || {};
+      const isHostile = Boolean(f.negative || f.directedAggression || f.severeAggression || f.motherInsult || f.bullyingIncitement || f.hateIncitement || f.violenceCall);
+      const isSevere = Boolean(f.severeAggression || f.urgentThreat || f.urgentDoxxing || f.threatReview || f.disclosureReview || f.violenceCall);
+      const isUrgent = Boolean(f.urgentThreat || f.urgentDoxxing);
+
+      if (r.userId === userId) {
+        if (isHostile) stat.outHostile++;
+        if (isSevere) stat.outSevere++;
+        if (isUrgent) stat.outUrgent++;
+      } else if (r.targetId === userId) {
+        if (isHostile) { stat.inHostile++; stat.attackers.add(r.userId); }
+        if (isSevere) { stat.inSevere++; stat.attackers.add(r.userId); }
+        if (isUrgent) { stat.inUrgent++; stat.attackers.add(r.userId); }
+      }
+    }
+
+    return this._scoreUserFromStats(chatId, userId, stat, userScore);
+  }
+
+  /**
+   * Computes bounded 0..100 live tension ("temperature") for BOTH the chat as a
+   * whole and the involved participants (author, target/victim, and hottest users)
+   * in a single O(R) pass over recent chat records.
+   */
+  getChatTemperature(chatId, nowInput = null, { userId = null, targetUserId = null, flamewarActive = null, userScore = null, chatScore = null, chatRecords = null } = {}) {
     const now = nowInput ?? this._time();
     if (nowInput === null) this._prune(now);
     const tempWindowMs = Math.min(300000, this.options.retentionMs);
     const velocityWindowMs = Math.min(60000, this.options.retentionMs);
-    const records = this._chatRecords(chatId).filter((r) => r.timestamp > now - tempWindowMs && r.timestamp <= now);
+    const allChatRecords = chatRecords ?? this._chatRecords(chatId);
+    const records = allChatRecords.filter((r) => r.timestamp > now - tempWindowMs && r.timestamp <= now);
 
     let messagesPerMin = 0;
     let hostileMessages = 0;
@@ -664,27 +767,48 @@ export class SituationDetector {
     let urgentSignals = 0;
     const authors = new Set();
     const participantIds = new Set();
+    const userStats = new Map();
+    const ensureStat = (uid) => {
+      let st = userStats.get(uid);
+      if (!st) {
+        st = { outHostile: 0, outSevere: 0, outUrgent: 0, inHostile: 0, inSevere: 0, inUrgent: 0, attackers: new Set() };
+        userStats.set(uid, st);
+      }
+      return st;
+    };
 
     for (const r of records) {
       authors.add(r.userId);
-      participantIds.add(r.userId);
+      if (Number.isSafeInteger(r.userId) && r.userId > 0) participantIds.add(r.userId);
       if (Number.isSafeInteger(r.targetId) && r.targetId > 0) participantIds.add(r.targetId);
       if (r.timestamp > now - velocityWindowMs) messagesPerMin++;
       const f = r.facts || {};
-      if (f.negative || f.directedAggression || f.severeAggression || f.motherInsult || f.bullyingIncitement || f.hateIncitement || f.violenceCall) {
-        hostileMessages++;
-      }
-      if (f.severeAggression || f.urgentThreat || f.urgentDoxxing || f.threatReview || f.disclosureReview || f.violenceCall) {
-        severeMessages++;
-      }
-      if (f.urgentThreat || f.urgentDoxxing) {
-        urgentSignals++;
+      const isHostile = Boolean(f.negative || f.directedAggression || f.severeAggression || f.motherInsult || f.bullyingIncitement || f.hateIncitement || f.violenceCall);
+      const isSevere = Boolean(f.severeAggression || f.urgentThreat || f.urgentDoxxing || f.threatReview || f.disclosureReview || f.violenceCall);
+      const isUrgent = Boolean(f.urgentThreat || f.urgentDoxxing);
+      if (isHostile) hostileMessages++;
+      if (isSevere) severeMessages++;
+      if (isUrgent) urgentSignals++;
+
+      if (isHostile || isSevere || isUrgent) {
+        if (Number.isSafeInteger(r.userId) && r.userId > 0) {
+          const outStat = ensureStat(r.userId);
+          if (isHostile) outStat.outHostile++;
+          if (isSevere) outStat.outSevere++;
+          if (isUrgent) outStat.outUrgent++;
+        }
+        if (Number.isSafeInteger(r.targetId) && r.targetId > 0 && r.targetId !== r.userId) {
+          const inStat = ensureStat(r.targetId);
+          if (isHostile) { inStat.inHostile++; inStat.attackers.add(r.userId); }
+          if (isSevere) { inStat.inSevere++; inStat.attackers.add(r.userId); }
+          if (isUrgent) { inStat.inUrgent++; inStat.attackers.add(r.userId); }
+        }
       }
     }
 
-    const fwActive = flamewarActive !== null ? Boolean(flamewarActive) : this._analyzeFlamewar(chatId, null, now).active;
+    const fwActive = flamewarActive !== null ? Boolean(flamewarActive) : this._analyzeFlamewar(chatId, null, now, allChatRecords).active;
     const scoreMultiplier = fwActive ? 2 : 1;
-    const effectiveChatScore = chatScore !== null ? chatScore : this._meters(chatId, -1, now, scoreMultiplier).chatScore;
+    const effectiveChatScore = chatScore !== null ? chatScore : this._meters(chatId, null, now, scoreMultiplier).chatScore;
 
     const rawScore = Math.min(15, Math.round(messagesPerMin * 1.2))
       + Math.min(30, hostileMessages * 6)
@@ -696,17 +820,17 @@ export class SituationDetector {
     const level = this._tempLevel(score);
 
     const user = Number.isSafeInteger(userId) && userId > 0
-      ? this.getUserTemperature(chatId, userId, now, { chatRecords: records, userScore })
+      ? this._scoreUserFromStats(chatId, userId, userStats.get(userId), userScore)
       : null;
     const target = Number.isSafeInteger(targetUserId) && targetUserId > 0 && targetUserId !== userId
-      ? this.getUserTemperature(chatId, targetUserId, now, { chatRecords: records })
+      ? this._scoreUserFromStats(chatId, targetUserId, userStats.get(targetUserId), null)
       : null;
 
     const hotUsers = [];
     for (const uid of participantIds) {
       const ut = uid === userId && user
         ? user
-        : (uid === targetUserId && target ? target : this.getUserTemperature(chatId, uid, now, { chatRecords: records }));
+        : (uid === targetUserId && target ? target : this._scoreUserFromStats(chatId, uid, userStats.get(uid), null));
       if (ut && ut.score >= 25) {
         hotUsers.push({
           userId: ut.userId,
@@ -740,10 +864,11 @@ export class SituationDetector {
   observe(message) {
     validateMessage(message);
     const now = this._time();
-    this._prune(now);
-    const key = this._key(message.chatId, message.userId);
-    let state = this.users.get(key);
-    const base = { chatId: message.chatId, userId: message.userId, messageId: message.messageId };
+    this.observeCountSincePrune++;
+    const actorId = stateActorId(message);
+    const key = this._key(message.chatId, actorId);
+    let state = this._maybePrune(now, key, this.users.get(key));
+    const base = { chatId: message.chatId, userId: message.userId, targetUserId: message.userId, messageId: message.messageId };
     if (message.isBot) return this._result(null, now, { ...base, ignored: 'bot', marks: [], reasons: [], score: 0, evidenceMessageIds: [] });
     if (message.isOwner) {
       // Bot owner is immune to detector triggers, while still advancing chat sequence so spam runs break cleanly.
@@ -758,22 +883,24 @@ export class SituationDetector {
     }
     if (!state) {
       state = {
-        chatId: message.chatId, userId: message.userId, records: new Map(), marks: new Map(),
+        chatId: message.chatId, userId: actorId, rawUserId: message.userId, records: new Map(), marks: new Map(),
         lastInvokedAt: null, touchedAt: now, touchedOrder: ++this.order,
       };
-      this.users.set(key, state);
+      this._addState(key, state);
     }
     const old = state.records.get(message.messageId);
     const targetId = targetOf(message);
     const extracted = extractFacts(message, targetId, this.options, this.fingerprint);
     const customMatches = matchRules(this.rules, extracted.sources, targetId);
+    const tempUserId = actorId > 0 ? actorId : null;
     if (old && old.digest === extracted.digest && JSON.stringify(old.customMatches) === JSON.stringify(customMatches)) {
       this._refresh(state, now);
-      const { active: flamewarActive } = this._analyzeFlamewar(message.chatId, null, now);
+      const chatRecords = this._chatRecords(message.chatId);
+      const { active: flamewarActive } = this._analyzeFlamewar(message.chatId, null, now, chatRecords);
       const scoreMultiplier = flamewarActive ? 2 : 1;
-      const { userScore, chatScore } = this._meters(message.chatId, message.userId, now, scoreMultiplier);
+      const { userScore, chatScore } = this._meters(message.chatId, actorId, now, scoreMultiplier);
       const chatTemperature = this.getChatTemperature(message.chatId, now, {
-        userId: message.userId, targetUserId: targetId, flamewarActive, userScore, chatScore,
+        userId: tempUserId, targetUserId: targetId, flamewarActive, userScore, chatScore, chatRecords,
       });
       return this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature, duplicate: true, edited: false });
     }
@@ -786,7 +913,7 @@ export class SituationDetector {
     }
     const timestamp = old?.timestamp ?? Math.min(message.timestamp, now);
     const record = {
-      messageId: message.messageId, userId: message.userId, timestamp,
+      messageId: message.messageId, userId: actorId, timestamp,
       sequence: old?.sequence ?? ++chat.sequence, order: old?.order ?? ++this.order,
       targetId, replyToUserId: Number.isSafeInteger(message.replyToUserId) ? message.replyToUserId : null,
       digest: extracted.digest, facts: extracted.facts,
@@ -796,13 +923,14 @@ export class SituationDetector {
       urgentDelivered: old?.urgentDelivered ?? [],
       invokedRules: old?.invokedRules ?? [],
     };
-    state.records.set(message.messageId, record);
+    this._setRecord(state, message.messageId, record);
     this._refresh(state, now);
-    const { active: flamewarActive, escalated: flamewar } = this._analyzeFlamewar(message.chatId, message.messageId, now);
+    const chatRecords = this._chatRecords(message.chatId);
+    const { active: flamewarActive, escalated: flamewar } = this._analyzeFlamewar(message.chatId, message.messageId, now, chatRecords);
     const scoreMultiplier = flamewarActive ? 2 : 1;
-    const { userScore, chatScore, pendingScore, contributors } = this._meters(message.chatId, message.userId, now, scoreMultiplier);
+    const { userScore, chatScore, pendingScore, contributors } = this._meters(message.chatId, actorId, now, scoreMultiplier);
     const chatTemperature = this.getChatTemperature(message.chatId, now, {
-      userId: message.userId, targetUserId: targetId, flamewarActive, userScore, chatScore,
+      userId: tempUserId, targetUserId: targetId, flamewarActive, userScore, chatScore, chatRecords,
     });
     const result = this._result(state, now, { ...base, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature, edited: !!old, duplicate: false });
     if (!state.records.has(message.messageId)) return { ...result, ignored: 'capacity' };
@@ -810,12 +938,12 @@ export class SituationDetector {
       ? (record.facts.scamJobSpam && !old.facts?.scamJobSpam
         ? {
           action: 'mute',
-          seconds: 259200,
+          seconds: MAX_AUTONOMOUS_MUTE_SECONDS,
           reason: 'scam_job_spam',
           category: 'advertising',
           deleteMessage: true,
           chatId: state.chatId,
-          userId: state.userId,
+          userId: message.userId,
           evidenceMessageIds: [record.messageId],
         }
         : null)
@@ -838,7 +966,10 @@ export class SituationDetector {
     }
     // Previously delivered strong marks must not lend their score to an
     // unrelated innocent follow-up (e.g. a new low-confidence ladder mark).
-    const eligible = result.cooldownRemainingMs === 0 && newRules.length > 0;
+    // Severe score>=6 violation candidates bypass regular per-user cooldown so
+    // an earlier regular trigger cannot suppress a serious violation within 60s.
+    const hasNewSevereRule = fresh && newRules.some((rule) => SEVERE_COOLDOWN_BYPASS_RULES.has(rule));
+    const eligible = (result.cooldownRemainingMs === 0 || hasNewSevereRule) && newRules.length > 0;
     const chatCooldownReady = now - (chat.lastReviewAt ?? -Infinity) >= this.options.cooldownMs;
     const chatReady = chatCooldownReady && (!!flamewar || (newRules.length > 0 && chatScore >= CHAT_THRESHOLD));
     const activation = urgent ? 'urgent' : chatReady ? 'chat' : eligible && userScore >= 1 ? 'user' : null;
@@ -851,7 +982,7 @@ export class SituationDetector {
         reason: 'flamewar',
         category: 'flamewar',
         chatId: state.chatId,
-        userId: state.userId,
+        userId: message.userId,
         targetUserIds: flamewar.participantUserIds,
         evidenceMessageIds: flamewar.mark.evidenceMessageIds,
       };
@@ -891,10 +1022,11 @@ export class SituationDetector {
     this._prune(now);
     const state = this.users.get(this._key(chatId, userId));
     if (state) this._refresh(state, now);
-    const { active: flamewarActive } = this._analyzeFlamewar(chatId, null, now);
+    const chatRecords = this._chatRecords(chatId);
+    const { active: flamewarActive } = this._analyzeFlamewar(chatId, null, now, chatRecords);
     const scoreMultiplier = flamewarActive ? 2 : 1;
     const { userScore, chatScore } = this._meters(chatId, userId, now, scoreMultiplier);
-    const chatTemperature = this.getChatTemperature(chatId, now, { userId, flamewarActive, userScore, chatScore });
+    const chatTemperature = this.getChatTemperature(chatId, now, { userId: userId > 0 ? userId : null, flamewarActive, userScore, chatScore, chatRecords });
     const result = this._result(state, now, { chatId, userId, userScore, chatScore, flamewarActive, scoreMultiplier, chatTemperature });
     return {
       ...result,

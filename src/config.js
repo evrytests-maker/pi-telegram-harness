@@ -1,3 +1,4 @@
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { compile } from '@earendil-works/pi-schema';
 import { CompatSchemasByApi } from '@earendil-works/pi-ai/providers/compat-schema';
@@ -6,6 +7,21 @@ import { MODEL_THINKING_LEVELS } from '@earendil-works/pi-ai/providers/model-sch
 export const CONTEXT_OUTPUT_RESERVE_TOKENS = 512;
 export const INSTRUCTIONS_TOKEN_LIMIT = 2000;
 export const THINKING_LEVELS = MODEL_THINKING_LEVELS;
+
+const telegramTokenRegex = /^\d+:[\w-]{20,}$/;
+const emptyToUndefined = (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
+const optionalTelegramToken = z.preprocess(emptyToUndefined, z.string().regex(telegramTokenRegex).optional());
+
+const cleanToken = (v) => (typeof v === 'string' ? v.trim() : '');
+
+export function resolveBotToken(config) {
+  if (!config || typeof config !== 'object') return '';
+  const modToken = cleanToken(config.TELEGRAM_BOT_TOKEN);
+  if (config.BOT_MODE === 'universal') {
+    return cleanToken(config.UNIVERSAL_TELEGRAM_BOT_TOKEN) || modToken;
+  }
+  return modToken;
+}
 
 const bool = (fallback) => z.enum(['true', 'false']).default(String(fallback)).transform((v) => v === 'true');
 const integer = (fallback, min, max) => z.coerce.number().int().min(min).max(max).default(fallback);
@@ -49,12 +65,15 @@ function parseCompat(value, api) {
 
 export function loadConfig(env = process.env) {
   const schema = z.object({
-    TELEGRAM_BOT_TOKEN: z.string().regex(/^\d+:[\w-]{20,}$/),
+    BOT_MODE: z.enum(['moderator', 'universal']).default('moderator'),
+    TELEGRAM_BOT_TOKEN: optionalTelegramToken,
+    UNIVERSAL_TELEGRAM_BOT_TOKEN: optionalTelegramToken,
     ADMIN_IDS: z.string().min(1).transform(ids).refine((v) => v.length > 0 && v.every((n) => n > 0)),
     OWNER_IDS: z.string().default('').transform(ids).refine((v) => v.every((n) => n > 0)),
     SANDBOX_IDS: z.string().default('').transform(ids).refine((v) => v.every((n) => n > 0)),
     ADMIN_SENDER_CHAT_IDS: z.string().default('').transform(ids).refine((v) => v.every((n) => n < 0)),
     ALLOWED_CHAT_IDS: z.string().min(1).transform(ids).refine((v) => v.length > 0),
+    ALLOWED_DM_IDS: z.string().default('').transform(ids).refine((v) => v.every((n) => n > 0)),
     ADMIN_USERNAMES: z.string().default('Vestnik_Base,VIDGERTEST'),
     LLM_PROVIDER: z.string().min(1).default('openai'),
     LLM_MODEL: z.string().min(1).default('gpt-4.1-mini'),
@@ -63,6 +82,9 @@ export function loadConfig(env = process.env) {
     LLM_API: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']).default('openai-completions'),
     LLM_THINKING_LEVEL: z.enum(THINKING_LEVELS).default('off'),
     LLM_CUSTOM_REASONING: bool(false),
+    OPENROUTER_FREE_ONLY: bool(false),
+    LLM_FALLBACK_MODELS: z.string().default('').transform(v => v.split(',').map(s => s.trim()).filter(Boolean))
+      .refine(ids => ids.length <= 5 && ids.every(id => /^[\w.-]+\/[^\s,]+$/.test(id))),
     LLM_COMPAT_JSON: z.string().max(16384).default('{}'),
     LLM_CONTEXT_WINDOW: integer(128000, 8192, 2000000),
     LLM_MAX_OUTPUT_TOKENS: integer(1800, 128, 32768),
@@ -75,6 +97,7 @@ export function loadConfig(env = process.env) {
     MAX_CONCURRENT_RUNS: integer(2, 1, 8),
     MAX_TOOL_CALLS: integer(18, 1, 50),
     INSTRUCTIONS_DIR: z.string().min(1).default('./instructions'),
+    UNIVERSAL_INSTRUCTIONS_DIR: z.preprocess(emptyToUndefined, z.string().min(1).default('./instructions-universal')),
     TRIGGER_THRESHOLD: integer(6, 2, 100),
     TRIGGER_COOLDOWN_MS: integer(60000, 1000, 3600000),
     TRIGGER_WINDOW_MS: integer(600000, 60000, 86400000),
@@ -134,9 +157,11 @@ export function loadConfig(env = process.env) {
     EMERGENCY_LLM_THINKING_LEVEL: z.enum(THINKING_LEVELS).default('low'),
     ADMIN_PING_COOLDOWN_MS: integer(300000, 10000, 3600000),
     DATABASE_PATH: z.string().default('/data/moderation.sqlite'),
-    ERROR_REPORTS_DIR: z.string().default(''),
+    CHAT_DATABASE_DIR: z.string().trim().default(''),
+    UNIVERSAL_DATABASE_PATH: z.string().trim().default(''),
+    ERROR_REPORTS_DIR: z.string().trim().default(''),
     SHADOW_MODE_DEFAULT: bool(false),
-    PI_AGENT_DIR: z.string().default(''),
+    PI_AGENT_DIR: z.string().trim().default(''),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
     SESSION_MAX_CONTEXT_TOKENS: z.coerce.number().int().refine((v) => v === 0 || (v >= 2000 && v <= 500000), { message: 'Expected 0 (auto) or integer 2000..500000' }).default(48000),
     SESSION_MAX_TURNS: z.coerce.number().int().refine((v) => v === 0 || (v >= 2 && v <= 100), { message: 'Expected 0 (unlimited) or integer 2..100' }).default(24),
@@ -149,7 +174,10 @@ export function loadConfig(env = process.env) {
     PROVIDER_PING_ENABLED: bool(true),
     PROVIDER_PING_INTERVAL_MS: integer(300000, 15000, 3600000),
     PROVIDER_PING_TIMEOUT_MS: integer(8000, 1000, 30000),
-    UI_AUTO_DELETE_MS: integer(30000, 1000, 600000),
+    UI_AUTO_DELETE_MS: z.coerce.number().int().refine(
+      (v) => v === 0 || (v >= 1000 && v <= 600000),
+      { message: 'Expected 0 (disabled) or integer 1000..600000' },
+    ).default(30000),
   });
   const parsed = schema.safeParse(env);
   if (!parsed.success) {
@@ -157,6 +185,16 @@ export function loadConfig(env = process.env) {
     throw new Error(`Invalid .env: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
   }
   const c = parsed.data;
+  if (c.BOT_MODE === 'moderator' && !c.TELEGRAM_BOT_TOKEN) {
+    throw new Error('Invalid .env: TELEGRAM_BOT_TOKEN: Required');
+  }
+  const activeBotToken = resolveBotToken(c);
+  if (c.BOT_MODE === 'universal' && !activeBotToken) {
+    throw new Error('Invalid .env: UNIVERSAL_TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN is required when BOT_MODE=universal');
+  }
+  const baseDbDir = dirname(c.DATABASE_PATH || '/data/moderation.sqlite');
+  const chatDatabaseDir = c.CHAT_DATABASE_DIR || (c.DATABASE_PATH === ':memory:' ? ':memory:' : join(baseDbDir, 'chats'));
+  const universalDatabasePath = c.UNIVERSAL_DATABASE_PATH || (c.DATABASE_PATH === ':memory:' ? ':memory:' : join(baseDbDir, 'universal.sqlite'));
   let triggerRules;
   try { triggerRules = JSON.parse(c.TRIGGER_RULES_JSON); } catch { throw new Error('TRIGGER_RULES_JSON must be valid JSON'); }
   if (!Array.isArray(triggerRules)) throw new Error('TRIGGER_RULES_JSON must be an array');
@@ -182,6 +220,9 @@ export function loadConfig(env = process.env) {
   const ownerList = c.OWNER_IDS.length ? c.OWNER_IDS : c.ADMIN_IDS;
   return {
     ...c,
+    activeBotToken,
+    CHAT_DATABASE_DIR: chatDatabaseDir,
+    UNIVERSAL_DATABASE_PATH: universalDatabasePath,
     llmCompat,
     adminIds: new Set(c.ADMIN_IDS),
     ownerIds: new Set(ownerList),
@@ -190,6 +231,7 @@ export function loadConfig(env = process.env) {
     adminSenderChatIds: new Set(c.ADMIN_SENDER_CHAT_IDS),
     staffIds: new Set([...c.ADMIN_IDS, ...ownerList, ...c.ADMIN_SENDER_CHAT_IDS]),
     allowedChats: new Set(c.ALLOWED_CHAT_IDS),
+    allowedDmIds: new Set([...c.ALLOWED_DM_IDS, ...c.ALLOWED_CHAT_IDS.filter((n) => n > 0)]),
     adminUsernames: c.ADMIN_USERNAMES.split(',').map((s) => s.trim().replace(/^@/, '')).filter((s) => /^[a-zA-Z0-9_]{5,32}$/.test(s)),
     triggerRules,
   };

@@ -13,6 +13,7 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY instructions ./instructions
+COPY instructions-universal ./instructions-universal
 RUN mkdir /data && chown node:node /data
 USER node
 CMD ["node", "src/main.js"]
@@ -27,7 +28,7 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY --from=languages /opt/tessdata /opt/tessdata
 COPY package.json ./
 COPY src/worker ./src/worker
-RUN mkdir /workspace && chmod 1777 /workspace
+RUN mkdir /workspace && chmod 0711 /workspace
 # Only the trusted controller is root. Every Pi session receives a unique UID/GID;
 # tool subprocesses and OCR receive a clean environment and never inherit WORKER_TOKEN.
 CMD ["node", "src/worker/server.js"]

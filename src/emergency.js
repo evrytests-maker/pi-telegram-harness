@@ -26,6 +26,9 @@ export class EmergencySwarm {
    */
   shouldFastTrack(run, { primaryBusy = false, chatTemperature = null } = {}) {
     if (this.maxConcurrent <= 0 || this.maxPerChat <= 0) return false;
+    // Explicit commands from configured staff (L1/L2) must stay on the primary lane
+    // and never be hijacked or silenced by lean emergency moderation workers.
+    if (run?.explicit && (run?.isAdmin || run?.isOwner)) return false;
     const decision = run?.decision;
     if (!decision?.shouldInvoke) return false;
     // Urgent threats & personal data leaks ALWAYS fast-track to the emergency lane.

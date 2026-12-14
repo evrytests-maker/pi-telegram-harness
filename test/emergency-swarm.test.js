@@ -64,6 +64,9 @@ test('EmergencySwarm coordinates multiple parallel workers per chat, enforces ca
   const swarm = new EmergencySwarm({ maxConcurrent: 3, maxPerChat: 2, actionRetentionMs: 60000, now: () => now });
 
   assert.equal(swarm.shouldFastTrack({ decision: { shouldInvoke: true, urgent: true } }), true);
+  assert.equal(swarm.shouldFastTrack({ explicit: true, isAdmin: true, decision: { shouldInvoke: true, urgent: true } }, { primaryBusy: true, chatTemperature: { score: 95, level: 'critical' } }), false);
+  assert.equal(swarm.shouldFastTrack({ explicit: true, isOwner: true, decision: { shouldInvoke: true, urgent: true } }, { primaryBusy: true }), false);
+  assert.equal(swarm.shouldFastTrack({ explicit: true, isAdmin: false, decision: { shouldInvoke: true, urgent: true } }), true);
   assert.equal(swarm.shouldFastTrack({ explicit: true, decision: { shouldInvoke: true, urgent: false } }, { primaryBusy: true }), false);
   assert.equal(swarm.shouldFastTrack({ explicit: false, decision: { shouldInvoke: true, urgent: false, flamewarActive: true } }, { primaryBusy: true }), true);
   assert.equal(swarm.shouldFastTrack({ explicit: false, decision: { shouldInvoke: true, urgent: false } }, { primaryBusy: false, chatTemperature: { score: 80, level: 'critical' } }), true);

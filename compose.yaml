@@ -28,6 +28,44 @@ services:
       driver: json-file
       options: { max-size: 10m, max-file: "3" }
 
+  bot-universal:
+    # Optional universal (non-moderation) companion bot. Opt in via:
+    #   docker compose --profile universal up -d
+    # Requires a separate UNIVERSAL_TELEGRAM_BOT_TOKEN in .env so it never polls
+    # the same Telegram token as `bot` (which causes 409 Conflicts & crash loops).
+    profiles: ["universal"]
+    build:
+      context: .
+      target: bot
+    command: ["node", "src/main.js", "--mode", "universal"]
+    env_file: .env
+    environment:
+      BOT_MODE: universal
+      TELEGRAM_BOT_TOKEN: ""
+    # Quad9 + Cloudflare security-filtered upstreams; Docker still resolves sandbox locally.
+    dns: [9.9.9.9, 1.1.1.2]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - bot-data:/data
+      - ./instructions-universal:/app/instructions-universal:ro
+    networks: [internet, worker]
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 96
+    stop_grace_period: 150s
+    depends_on:
+      sandbox:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
   egress-proxy:
     image: ubuntu/squid:latest
     dns: [9.9.9.9, 1.1.1.2]
@@ -44,7 +82,7 @@ services:
       - /var/spool/squid:size=16m,mode=1777,noexec,nosuid,nodev
     volumes:
       - ./docker/squid.conf:/etc/squid/squid.conf:ro
-    networks: [internet, sandbox-egress]
+    networks: [proxy-internet, sandbox-egress]
     mem_limit: 128m
     cpus: 0.5
     pids_limit: 32
@@ -86,8 +124,8 @@ services:
     cap_add: [SETUID, SETGID, KILL, CHOWN, DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]
     tmpfs:
-      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
-      - /workspace:size=64m,mode=1777,noexec,nosuid,nodev
+      - /tmp:size=64m,mode=0700,noexec,nosuid,nodev
+      - /workspace:size=64m,mode=0711,noexec,nosuid,nodev
     networks: [worker, sandbox-egress]
     depends_on:
       egress-proxy:
@@ -106,6 +144,13 @@ services:
 
 networks:
   internet: {}
+  # Dedicated subnet for egress-proxy so host DOCKER-USER firewall rules isolate sandbox egress
+  # from private/cloud-metadata/RFC1918 networks without affecting bot or host services.
+  proxy-internet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.240.0/24
   worker:
     internal: true
   sandbox-egress:

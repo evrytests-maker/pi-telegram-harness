@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {
   TOOL_LABELS,
   redactSecrets,
+  registerRedactedSecrets,
   formatToolStatus,
   toolStatusLabel,
   TelegramLiveStream,
 } from '../src/stream.js';
-import { splitUtf16Safe, sendText } from '../src/util.js';
+import { splitUtf16Safe, sendText, BoundedCooldown, formatCategoryRu, formatActionRu, formatSourceRu, formatTempLevelRu } from '../src/util.js';
 
 function mockApi({ failDraft = false, editErrorOnce = null } = {}) {
   const calls = [];
@@ -133,21 +134,36 @@ test('formatToolStatus formats concrete, secret-safe Russian labels for all tool
   assert.equal(formatToolStatus('staff_moderate', { action: 'unmute' }), 'модерация: размут');
   assert.equal(formatToolStatus('staff_moderate', { action: 'unban' }), 'модерация: разбан');
 
-  assert.equal(formatToolStatus('ping_admin', { category: 'spam' }), 'зову админов (spam)');
+  assert.equal(formatToolStatus('ping_admin', { category: 'spam' }), 'зову админов (спам)');
   assert.equal(
     formatToolStatus('request_moderation', { action: 'mute' }),
-    'готовлю запрос админам: mute',
+    'готовлю запрос админам: мут',
   );
-  assert.equal(formatToolStatus('emergency_mute', { category: 'threat' }), 'экстренный мут (threat)');
+  assert.equal(formatToolStatus('emergency_mute', { category: 'threat' }), 'экстренный мут (угроза)');
 
   const dbLabel = formatToolStatus('admin_database', {
     action: 'add',
     noteId: 42,
     text: 'super secret admin note contents',
   });
-  assert.equal(dbLabel, 'база данных: add');
+  assert.equal(dbLabel, 'база данных: добавление заметки');
   assert(!dbLabel.includes('secret'));
   assert(!dbLabel.includes('42'));
+  assert.equal(formatToolStatus('admin_database', { action: 'search', query: 'secret' }), 'база данных: поиск');
+  assert.equal(formatToolStatus('admin_database', { action: 'read', noteId: 7 }), 'база данных: чтение записи');
+
+  assert.equal(toolStatusLabel('chat_memory'), TOOL_LABELS.chat_memory);
+  const memRemember = formatToolStatus('chat_memory', {
+    action: 'remember',
+    username: 'alice',
+    text: 'secret user fact',
+  });
+  assert.equal(memRemember, 'память: сохранение факта');
+  assert(!memRemember.includes('secret'));
+  assert(!memRemember.includes('alice'));
+  assert.equal(formatToolStatus('chat_memory', { action: 'search', query: 'coffee' }), 'память: поиск');
+  assert.equal(formatToolStatus('chat_memory', { action: 'forget', memoryId: 9 }), 'память: удаление факта');
+  assert.equal(formatToolStatus('chat_memory', { action: 'list' }), 'память: чтение заметок');
 
   const bashLabel = formatToolStatus('bash', {
     command: 'curl -H "Bearer tok123456" https://example.com/very/long/endpoint/path/that/exceeds/fifty/chars',
@@ -269,7 +285,7 @@ test('group chat skips sendMessageDraft, marks completed steps with ✓, edits p
   assert.equal(sent[0].text, '> читаю контекст чата...');
 
   const edits = calls.filter((c) => c.m === 'editMessageText');
-  assert(edits.some((e) => e.text === '✓ читаю контекст чата...\n> ищу в сети...'));
+  assert(edits.some((e) => e.text === '✓ читаю контекст чата\n> ищу в сети...'));
   assert.equal(edits.at(-1).text, 'Нашла ответ в доке :)');
   assert.equal(edits.at(-1).messageId, sent[0].message_id);
 });
@@ -339,9 +355,9 @@ test('tool animation cycles dots without doubling and tool_end transitions to sy
   assert(previewTexts.includes('> ищу в сети.'));
   assert(previewTexts.includes('> ищу в сети..'));
   assert(!previewTexts.some((t) => t.includes('......')));
-  assert(previewTexts.includes('✓ ищу в сети...\n> формулирую ответ.'));
-  assert(previewTexts.includes('✓ ищу в сети...\n> формулирую ответ..'));
-  assert(previewTexts.some((t) => t.startsWith('✓ ищу в сети...\n× открываю: example.com/doc\n> формулирую ответ')));
+  assert(previewTexts.includes('✓ ищу в сети\n> формулирую ответ.'));
+  assert(previewTexts.includes('✓ ищу в сети\n> формулирую ответ..'));
+  assert(previewTexts.some((t) => t.startsWith('✓ ищу в сети\n× открываю: example.com/doc\n> формулирую ответ')));
   assert.equal(previewTexts.at(-1), 'Итоговый ответ');
 });
 
@@ -441,8 +457,106 @@ test('splitUtf16Safe and sendText never split surrogate pairs (emoji) across chu
   assert.equal(chunks.join(''), payload);
 
   const sent = [];
-  await sendText({ sendMessage: async (_c, text) => { sent.push(text); return { message_id: sent.length }; } }, -1, payload);
+  const paramsList = [];
+  await sendText({
+    sendMessage: async (_c, text, params) => { sent.push(text); paramsList.push(params); return { message_id: sent.length }; },
+  }, -1, payload, { replyTo: 77 });
   assert.equal(sent.length, 2);
   assert.equal(sent[0].endsWith('\uD83D'), false);
   assert.equal(sent[1].startsWith('🚀'), true);
+  assert.equal(paramsList[0].reply_parameters?.message_id, 77);
+  assert.equal(paramsList[1].reply_parameters, undefined, 'Continuation chunks must omit reply_parameters');
+});
+
+test('splitUtf16Safe prefers paragraph, newline, and whitespace boundaries; sendText appends truncation notice cleanly', async () => {
+  const paraText = `${'a'.repeat(3300)}\n\n${'b'.repeat(400)}`;
+  const paraChunks = splitUtf16Safe(paraText, 3500);
+  assert.equal(paraChunks.length, 2);
+  assert.equal(paraChunks[0], `${'a'.repeat(3300)}\n\n`);
+  assert.equal(paraChunks[1], 'b'.repeat(400));
+  assert.equal(paraChunks.join(''), paraText);
+
+  const lineText = `${'a'.repeat(3350)}\n${'b'.repeat(400)}`;
+  const lineChunks = splitUtf16Safe(lineText, 3500);
+  assert.equal(lineChunks[0], `${'a'.repeat(3350)}\n`);
+  assert.equal(lineChunks[1], 'b'.repeat(400));
+
+  const wordText = `${'a'.repeat(3400)} ${'b'.repeat(300)}`;
+  const wordChunks = splitUtf16Safe(wordText, 3500);
+  assert.equal(wordChunks[0], `${'a'.repeat(3400)} `);
+  assert.equal(wordChunks[1], 'b'.repeat(300));
+
+  const sent = [];
+  await sendText(
+    { sendMessage: async (_c, text) => { sent.push(text); return { message_id: sent.length }; } },
+    -1,
+    'x'.repeat(13500),
+  );
+  const full = sent.join('');
+  assert(full.length <= 12000);
+  assert(full.endsWith('… (ответ обрезан по лимиту длины)'));
+});
+
+test('registerRedactedSecrets scrubs exact secrets, JSON secret fields, and JWTs', () => {
+  registerRedactedSecrets(['super-unique-worker-secret-9876543210', 'short']);
+  const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+  const raw = `err super-unique-worker-secret-9876543210 {"api_key":"my-json-key","apiKey":"anotherKey","secret":"topsec"} jwt=${jwt} short`;
+  const clean = redactSecrets(raw);
+  assert(!clean.includes('super-unique-worker-secret-9876543210'));
+  assert(!clean.includes('my-json-key'));
+  assert(!clean.includes('anotherKey'));
+  assert(!clean.includes('topsec'));
+  assert(!clean.includes(jwt));
+  assert(clean.includes('short'), 'Secrets < 8 chars must not be registered');
+});
+
+test('sendMessageDraft fallback disables animation timer and message-to-edit-not-found disables further edits', async () => {
+  // 1. Draft fallback stops animTimer and disables animEnabled
+  const { api, calls } = mockApi({ failDraft: true });
+  const stream = new TelegramLiveStream({
+    api, chatId: 777, replyTo: 99, chatType: 'private',
+    draftIntervalMs: 0, editIntervalMs: 10, typingIntervalMs: 60000, thinkingDelayMs: 60000, animIntervalMs: 15,
+  });
+  stream.onProgress({ type: 'tool', toolName: 'web_search' });
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(stream.useDraft, false);
+  assert.equal(stream.animEnabled, false);
+  assert.equal(stream.animTimer, null);
+  assert.equal(calls.filter((c) => c.m === 'editMessageText').length, 0);
+  await stream.finalize('Ответ');
+
+  // 2. "message to edit not found" disables preview edits and finalize falls back to sendMessage
+  const missingErr = new Error('Bad Request: message to edit not found');
+  const { api: api2, calls: calls2 } = mockApi({ editErrorOnce: missingErr });
+  const stream2 = new TelegramLiveStream({
+    api: api2, chatId: -1001, replyTo: 15, chatType: 'supergroup',
+    editIntervalMs: 0, typingIntervalMs: 60000, thinkingDelayMs: 60000,
+  });
+  stream2.onProgress({ type: 'tool', toolName: 'read_context' });
+  await new Promise((r) => setTimeout(r, 15));
+  stream2.onProgress({ type: 'tool', toolName: 'web_search' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(stream2.previewMessageId, null);
+  assert.equal(stream2.useGroupEdit, false);
+  stream2.onProgress({ type: 'text', text: 'Промежуточный текст' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls2.filter((c) => c.m === 'editMessageText').length, 1);
+  const ok = await stream2.finalize('Финал после удаления превью');
+  assert.equal(ok, true);
+  assert.equal(calls2.filter((c) => c.m === 'sendMessage').at(-1).text, 'Финал после удаления превью');
+});
+
+test('BoundedCooldown lazily expires keys and Russian label formatters translate UI values', () => {
+  let now = 1000;
+  const cd = new BoundedCooldown(3, () => now);
+  assert.equal(cd.take('a', 500), true);
+  assert.equal(cd.isCoolingDown('a'), true);
+  now = 1500;
+  assert.equal(cd.isCoolingDown('a'), false);
+  assert.equal(cd.entries.has('a'), false);
+  assert.equal(formatCategoryRu('personal_data'), 'личные данные');
+  assert.equal(formatCategoryRu('mother_insult'), 'оскорбление матери');
+  assert.equal(formatActionRu('emergency_mute'), 'экстренный мут');
+  assert.equal(formatSourceRu('emergency_parallel'), 'экстренная модерация');
+  assert.equal(formatTempLevelRu('hot'), 'напряжённо');
 });

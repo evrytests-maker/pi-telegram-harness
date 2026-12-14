@@ -5,27 +5,34 @@ import {
   retryDelayMs as piRetryDelayMs,
 } from '@earendil-works/pi-ai';
 import { sleep } from '@earendil-works/pi-ai/utils/sleep';
-import { raceWithAbortSignal } from '@earendil-works/pi-ai/utils/abort';
+import { operationSignal, raceWithAbortSignal } from '@earendil-works/pi-ai/utils/abort';
 import { redactSecrets } from './stream.js';
 
-const NON_RETRYABLE_PATTERN = /(?:^|[\s(:=])(?:400|401|403|404|422)(?=$|[\s.,;:}\)])|invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|context token budget exceeded|credit balance|insufficient_quota|billing|usage limit|GoUsageLimitError|"code"\s*:\s*"?1308(?![0-9])|invalid api key|unauthorized|forbidden/i;
-const RETRYABLE_PATTERN = /(?:^|(?:http|status|code|error)[\s:=]*)(?:408|429|500|502|503|504|520|522|524|529)(?=$|[\s.,;:}\)])|overloaded|rate[_ -]?limit|too many requests|api_error|server_error|internal[_ -]?error|internal server error|temporar|timeout|timed[_ -]?out|headers_timeout|body_timeout|stall|econnreset|econnrefused|epipe|etimedout|enotfound|ehostunreach|socket|network|fetch failed|undici|err_stream|premature close|unexpected end|\beof\b|stream closed|stream aborted|connection closed|connection interrupted|connection reset|other side closed|terminated|bad[_ -]?gateway|service[_ -]?unavailable|gateway[_ -]?timeout|upstream|downstream|try again|capacity|busy|empty response/i;
+const CONTENT_FILTER_PATTERN = /content_filter|considered high risk/i;
+const EXTRA_NON_RETRYABLE_PATTERN = /(?:^|(?:http|status|code)["']?[\s:=]+["']?)(?:400|401|403|404|422)(?![0-9])|invalid_request_error|authentication_error|permission_error|not_found_error|content_filter|considered high risk|invalid api key|unauthorized|forbidden|credit balance|insufficient_quota|billing|usage limit|GoUsageLimitError|FreeUsageLimitError|"code"\s*:\s*"?1308(?![0-9])/i;
+const EXTRA_RETRYABLE_TRANSPORT_PATTERN = /^Stream stalled\b|connection interrupted|connection reset|connection closed|empty response|\b(?:econnreset|econnrefused|epipe|etimedout|ehostunreach|headers_timeout|body_timeout|err_stream|eof)\b|premature close|unexpected end|(?<![a-z0-9])(?:408|522|529)(?![a-z0-9])/i;
 const SUBSTANTIVE_EVENT_TYPES = new Set(['thinking_delta', 'text_delta', 'toolcall_start', 'toolcall_delta', 'toolcall_end']);
+const BLOCK_START_TYPES = {
+  text_start: 'text',
+  thinking_start: 'thinking',
+  toolcall_start: 'toolcall',
+};
+const BLOCK_END_TYPES = new Set(['text_end', 'thinking_end', 'toolcall_end']);
 
-export function isRetryableStreamError(message) {
-  if (!message) return false;
-  if (isContextOverflow(message)) return false;
-  const err = String(message.errorMessage || '').trim();
-  if (!err) return message.stopReason === 'error' || message.stopReason === 'aborted';
-  if (NON_RETRYABLE_PATTERN.test(err)) return false;
-  if (isRetryableAssistantError(message)) return true;
-  return RETRYABLE_PATTERN.test(err);
+export function isContentFilterError(value) {
+  const text = typeof value === 'string' ? value : (value?.errorMessage || value?.message || '');
+  return CONTENT_FILTER_PATTERN.test(String(text));
 }
 
-function sleepAbortable(ms, signal) {
-  if (ms <= 0) return Promise.resolve();
-  const effectiveSignal = signal || new AbortController().signal;
-  return sleep(ms, effectiveSignal);
+export function isRetryableStreamError(message, model = null) {
+  if (!message || message.stopReason !== 'error') return false;
+  if (isContextOverflow(message, model?.contextWindow)) return false;
+  const err = String(message.errorMessage || '').trim();
+  if (/context token budget exceeded/i.test(err)) return false;
+  if (!err) return true;
+  if (EXTRA_NON_RETRYABLE_PATTERN.test(err)) return false;
+  if (isRetryableAssistantError(message)) return true;
+  return EXTRA_RETRYABLE_TRANSPORT_PATTERN.test(err);
 }
 
 function raceWithTimeout(promise, ms, signal, onTimeout) {
@@ -92,6 +99,31 @@ export function streamWithRetry({
 
   (async () => {
     let emittedStart = false;
+    const openBlocks = new Map();
+    let lastPartial = null;
+
+    const closeOpenBlocks = () => {
+      if (!openBlocks.size) return;
+      const basePartial = lastPartial
+        ? { ...lastPartial, content: [] }
+        : { ...makeErrorMessage(model, 'stop', ''), errorMessage: undefined };
+      delete basePartial.errorMessage;
+      for (const [contentIndex, blockType] of openBlocks.entries()) {
+        if (blockType === 'text') {
+          outer.push({ type: 'text_end', contentIndex, content: '', partial: basePartial });
+        } else if (blockType === 'thinking') {
+          outer.push({ type: 'thinking_end', contentIndex, content: '', partial: basePartial });
+        } else if (blockType === 'toolcall') {
+          const existing = lastPartial?.content?.[contentIndex];
+          const toolCall = existing && existing.type === 'toolCall'
+            ? existing
+            : { type: 'toolCall', id: '', name: '', arguments: {} };
+          outer.push({ type: 'toolcall_end', contentIndex, toolCall, partial: basePartial });
+        }
+      }
+      openBlocks.clear();
+      lastPartial = basePartial;
+    };
 
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
       if (outerSignal?.aborted) {
@@ -164,11 +196,19 @@ export function streamWithRetry({
             break;
           }
 
+          if (event.partial) lastPartial = event.partial;
+
           if (event.type === 'start') {
             if (emittedStart) continue;
             emittedStart = true;
             outer.push(event);
             continue;
+          }
+
+          if (Object.hasOwn(BLOCK_START_TYPES, event.type)) {
+            openBlocks.set(event.contentIndex, BLOCK_START_TYPES[event.type]);
+          } else if (BLOCK_END_TYPES.has(event.type)) {
+            openBlocks.delete(event.contentIndex);
           }
 
           if (SUBSTANTIVE_EVENT_TYPES.has(event.type)) {
@@ -189,6 +229,7 @@ export function streamWithRetry({
 
       // Clean completion!
       if (terminalEvent?.type === 'done') {
+        openBlocks.clear();
         outer.push(terminalEvent);
         outer.end(terminalEvent.message);
         return;
@@ -210,7 +251,7 @@ export function streamWithRetry({
         ? { ...terminalEvent.error, ...(stalled ? { stopReason: 'error', errorMessage: errorText } : {}) }
         : makeErrorMessage(model, 'error', errorText);
 
-      const retryable = stalled || isRetryableStreamError(syntheticErrMsg);
+      const retryable = stalled || isRetryableStreamError(syntheticErrMsg, model);
       const canRetry = attempt < totalAttempts && retryable;
 
       if (!canRetry) {
@@ -230,6 +271,9 @@ export function streamWithRetry({
         outer.end(syntheticErrMsg);
         return;
       }
+
+      // Close any partially opened content blocks from the failed attempt before starting the next attempt.
+      closeOpenBlocks();
 
       const delayMs = piRetryDelayMs({ baseDelayMs: retryDelayMs, maxAgentDelayMs: 10000 }, attempt);
       logger?.warn?.({
@@ -255,7 +299,9 @@ export function streamWithRetry({
       } catch { /* ignore UI progress hook errors */ }
 
       try {
-        await sleepAbortable(delayMs, outerSignal);
+        if (delayMs > 0) {
+          await sleep(delayMs, operationSignal(outerSignal));
+        }
       } catch {
         const msg = makeErrorMessage(model, 'aborted', 'Request aborted during retry backoff');
         outer.push({ type: 'error', reason: 'aborted', error: msg });

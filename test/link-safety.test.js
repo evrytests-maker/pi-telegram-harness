@@ -43,7 +43,8 @@ test('Safe Browsing SOCIAL_ENGINEERING is confirmed phishing with admin alert an
   assert.equal(calls.length, 1);
   const endpoint = new URL(calls[0].url);
   assert.equal(endpoint.hostname, 'safebrowsing.googleapis.com');
-  assert.equal(endpoint.searchParams.get('key'), 'unit-test-key');
+  assert.equal(endpoint.searchParams.get('key'), null, 'API key must not be placed in query string');
+  assert.equal(calls[0].init.headers['X-Goog-Api-Key'], 'unit-test-key');
   assert.equal(calls[0].init.redirect, 'error');
   assert.equal(calls[0].init.credentials, 'omit');
   assert.equal(calls[0].init.signal.aborted, false);
@@ -267,4 +268,72 @@ test('bare Telegram and www links are checked without fetching the submitted des
   } });
   await checker.checkMessage(message('t.me/example_channel и www.example.test/help'));
   assert.deepEqual(submitted, ['https://t.me/example_channel', 'https://www.example.test/help']);
+});
+
+test('URLs containing deceptive @ userinfo are stripped and still checked rather than bypassed', async () => {
+  const submitted = [];
+  const checker = new LinkSafetyChecker({
+    providers: [google()],
+    fetch: async (_endpoint, init) => {
+      const urls = JSON.parse(init.body).threatInfo.threatEntries.map((entry) => entry.url);
+      submitted.push(...urls);
+      return json(googleMatch(urls[0]));
+    },
+  });
+  const report = await checker.checkMessage(message('https://trusted.google.com:pass@evil-phish.example/login'));
+  assert.deepEqual(submitted, ['https://evil-phish.example/login']);
+  assert.equal(report.checkedUrlCount, 1);
+  assert.equal(report.confirmedPhishing, true);
+  assert.equal(report.deterministicAction.action, 'mute');
+});
+
+test('verdict cache avoids duplicate provider calls within TTL, expires after TTL, bounds size, and never caches errors', async () => {
+  let now = 10000;
+  let calls = 0;
+  let shouldFail = false;
+  const checker = new LinkSafetyChecker({
+    providers: [google()],
+    cacheTtlMs: 300000,
+    cacheMaxEntries: 2,
+    now: () => now,
+    fetch: async (_endpoint, init) => {
+      calls++;
+      if (shouldFail) return json({}, 503);
+      const urls = JSON.parse(init.body).threatInfo.threatEntries.map((entry) => entry.url);
+      return json(urls.includes('https://bad.example/a') ? googleMatch('https://bad.example/a') : {});
+    },
+  });
+
+  // First check hits network
+  const first = await checker.checkMessage(message('https://bad.example/a', { messageId: 1 }));
+  assert.equal(first.confirmedPhishing, true);
+  assert.equal(calls, 1);
+
+  // Second check within TTL hits cache without network call
+  const second = await checker.checkMessage(message('https://bad.example/a', { messageId: 2 }));
+  assert.equal(second.confirmedPhishing, true);
+  assert.deepEqual(second.deterministicAction.evidenceMessageIds, [2]);
+  assert.equal(calls, 1);
+
+  // Advance past TTL -> re-queries provider
+  now += 300001;
+  await checker.checkMessage(message('https://bad.example/a', { messageId: 3 }));
+  assert.equal(calls, 2);
+
+  // Bound max entries to 2 (LRU eviction): add b and c, evicting a
+  await checker.checkMessage(message('https://ok.example/b', { messageId: 4 }));
+  await checker.checkMessage(message('https://ok.example/c', { messageId: 5 }));
+  assert.equal(calls, 4);
+  await checker.checkMessage(message('https://bad.example/a', { messageId: 6 }));
+  assert.equal(calls, 5, 'evicted URL must be queried again');
+
+  // Errors are never cached
+  shouldFail = true;
+  const errReport = await checker.checkMessage(message('https://flaky.example/x', { messageId: 7 }));
+  assert.equal(errReport.status, 'unknown');
+  assert.equal(calls, 6);
+  shouldFail = false;
+  const recovered = await checker.checkMessage(message('https://flaky.example/x', { messageId: 8 }));
+  assert.equal(recovered.status, 'not_confirmed');
+  assert.equal(calls, 7, 'transient error must not be cached');
 });

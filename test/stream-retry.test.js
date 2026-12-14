@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import { streamWithRetry, isRetryableStreamError } from '../src/stream-retry.js';
+import { streamWithRetry, isRetryableStreamError, isContentFilterError } from '../src/stream-retry.js';
 import { HarnessAgent } from '../src/agent.js';
 import { ChatContext } from '../src/context.js';
 import { loadConfig } from '../src/config.js';
@@ -340,4 +340,146 @@ test('TelegramLiveStream in group clears retry notice back to thinking status on
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(edits.at(-1), '> думаю...');
   live.stop();
+});
+
+test('isRetryableStreamError retries "upstream 502 error after 400 ms", never retries aborted empty errors, and delegates overflow to Pi', async () => {
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: 'upstream 502 error after 400 ms' }), true);
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: 'Stream stalled (mid_stream) after 30s without chunks' }), true);
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: 'empty response' }), true);
+  assert.equal(isRetryableStreamError({ stopReason: 'aborted', errorMessage: '' }), false);
+  assert.equal(isRetryableStreamError({ stopReason: 'aborted', errorMessage: 'Request aborted' }), false);
+  // Silent overflow via contextWindow passed to Pi isContextOverflow
+  assert.equal(
+    isRetryableStreamError(
+      { stopReason: 'error', errorMessage: 'prompt is too long: 150000 tokens > 128000 maximum' },
+      { contextWindow: 128000 },
+    ),
+    false,
+  );
+
+  // Verify streamWithRetry actually retries "upstream 502 error after 400 ms" and closes open partial blocks before attempt 2 (C4)
+  let attempts = 0;
+  const events = [];
+  const stream = streamWithRetry({
+    model: mockModel,
+    maxRetries: 2,
+    retryDelayMs: 5,
+    streamFactory: () => {
+      attempts++;
+      const s = createAssistantMessageEventStream();
+      if (attempts === 1) {
+        const partial = makeAssistantMessage('partial', 'stop');
+        const err = makeAssistantMessage('', 'error', 'upstream 502 error after 400 ms');
+        s.push({ type: 'start', partial });
+        s.push({ type: 'text_start', contentIndex: 0, partial });
+        s.push({ type: 'text_delta', contentIndex: 0, delta: 'partial', partial });
+        // Drop without text_end!
+        s.push({ type: 'error', reason: 'error', error: err });
+        s.end(err);
+      } else {
+        const finalMsg = makeAssistantMessage('clean retry answer', 'stop');
+        s.push({ type: 'start', partial: finalMsg });
+        s.push({ type: 'text_start', contentIndex: 0, partial: finalMsg });
+        s.push({ type: 'text_delta', contentIndex: 0, delta: 'clean retry answer', partial: finalMsg });
+        s.push({ type: 'text_end', contentIndex: 0, content: 'clean retry answer', partial: finalMsg });
+        s.push({ type: 'done', reason: 'stop', message: finalMsg });
+        s.end(finalMsg);
+      }
+      return s;
+    },
+  });
+  for await (const ev of stream) events.push(ev);
+  const res = await stream.result();
+  assert.equal(attempts, 2);
+  assert.equal(res.stopReason, 'stop');
+  assert.equal(res.content[0].text, 'clean retry answer');
+  assert.equal(events.filter((e) => e.type === 'start').length, 1);
+  // Every text_start is matched by a text_end (attempt 1 closed before attempt 2 started)
+  assert.equal(events.filter((e) => e.type === 'text_start').length, 2);
+  assert.equal(events.filter((e) => e.type === 'text_end').length, 2);
+  const firstEndIdx = events.findIndex((e) => e.type === 'text_end');
+  const secondStartIdx = events.findLastIndex((e) => e.type === 'text_start');
+  assert(firstEndIdx > 0 && firstEndIdx < secondStartIdx, 'Attempt 1 open text block must close before attempt 2 starts');
+});
+
+test('isRetryableStreamError rejects 400 content_filter even when NetEase category "500" appears in JSON', () => {
+  const kimiFilterErr = '400: {"code":400,"message":"The request was rejected because it was considered high risk","param":"prompt","type":"content_filter","innererror":{"content_filter_result":{"500":{"filtered":true,"severity":"high","ref":"2013","source":"netease","note":"500070","score":1,"labels":["500"]}}}}';
+  assert.equal(isContentFilterError(kimiFilterErr), true);
+  assert.equal(isRetryableStreamError({ stopReason: 'error', errorMessage: kimiFilterErr }), false);
+});
+
+test('HarnessAgent recovers once from provider content_filter caused by poisoned chat session history', async () => {
+  const seenPayloads = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    seenPayloads.push(raw);
+    if (raw.includes('POISON_TOKEN')) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        code: 400,
+        message: 'The request was rejected because it was considered high risk',
+        param: 'prompt',
+        type: 'content_filter',
+        innererror: { content_filter_result: { 500: { filtered: true, source: 'netease', note: '500070' } } },
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({
+      id: 'ok-after-filter', object: 'chat.completion.chunk', created: 1, model: 'test',
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'Чистый ответ :)' }, finish_reason: 'stop' }],
+    })}\n\n`);
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz', ADMIN_IDS: '10', ALLOWED_CHAT_IDS: '-1',
+      LLM_API_KEY: 'test-only', WORKER_TOKEN: 'x'.repeat(64),
+      LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, LLM_MODEL: 'test',
+      LLM_MAX_RETRIES: '3', LLM_RETRY_DELAY_MS: '100', SANDBOX_ENABLED: 'false',
+    });
+    const context = new ChatContext();
+    const msg1 = { chatId: -1, userId: 5, messageId: 900, text: 'POISON_TOKEN старое сообщение', timestamp: Date.now(), revision: 1 };
+    const msg2 = { chatId: -1, userId: 5, messageId: 901, text: 'тали привет', timestamp: Date.now(), revision: 1 };
+    context.add(msg1);
+    context.add(msg2);
+    const agent = new HarnessAgent({ config, context, worker: {}, database: {}, moderation: {} });
+
+    const out = await agent.run({
+      message: msg2,
+      decision: { shouldInvoke: false, urgent: false },
+      explicit: true,
+      isAdmin: false,
+    });
+    assert.equal(out, 'Чистый ответ :)');
+    // Exactly 2 requests: 1st failed fast with 400 content_filter (no retries!), 2nd isolated retry succeeded!
+    assert.equal(seenPayloads.length, 2);
+    assert(seenPayloads[0].includes('POISON_TOKEN'));
+    assert(!seenPayloads[1].includes('POISON_TOKEN'));
+
+    // Subsequent benign message succeeds in 1 request because poisoned session was reset and advanced past msg1.
+    const msg3 = { chatId: -1, userId: 5, messageId: 902, text: 'тали как дела', timestamp: Date.now(), revision: 1 };
+    context.add(msg3);
+    const out2 = await agent.run({
+      message: msg3,
+      decision: { shouldInvoke: false, urgent: false },
+      explicit: true,
+      isAdmin: false,
+    });
+    assert.equal(out2, 'Чистый ответ :)');
+    assert.equal(seenPayloads.length, 3);
+
+    // If the current message itself triggers content_filter, fail fast with err.isContentFilter = true.
+    const msg4 = { chatId: -1, userId: 5, messageId: 903, text: 'тали POISON_TOKEN', timestamp: Date.now(), revision: 1 };
+    context.add(msg4);
+    await assert.rejects(
+      () => agent.run({ message: msg4, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false }),
+      (err) => err?.isContentFilter === true,
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

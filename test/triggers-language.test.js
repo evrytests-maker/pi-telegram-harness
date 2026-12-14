@@ -153,7 +153,7 @@ test('numeric prices in RUB words and USD are promotion signals only with commer
   assert.equal(fixture().send('Стоимость книги 20 USD').score, 0);
 });
 
-test('URL-like Telegram spans and exact URL entities do not inflate aggregate word flood', () => {
+test('URL-like Telegram spans and exact URL entities do not trigger flood marks', () => {
   const f = fixture({ repeatMinMessages: 128 });
   let result;
   for (let i = 0; i < 20; i++) {
@@ -162,7 +162,7 @@ test('URL-like Telegram spans and exact URL entities do not inflate aggregate wo
   }
   assert.equal(has(result, 'volume_flood'), false);
   assert.equal(result.deterministicAction, null);
-  assert.equal(has(result, 'high_rate_candidate'), true);
+  assert.equal(has(result, 'high_rate_candidate'), false);
 
   const entity = fixture({ repeatMinMessages: 128 });
   for (let i = 0; i < 20; i++) {
@@ -172,11 +172,11 @@ test('URL-like Telegram spans and exact URL entities do not inflate aggregate wo
   assert.equal(has(result, 'volume_flood'), false);
 });
 
-test('four short messages never enforce a ladder mute and unresolved mentions exclude low-substance flood', () => {
+test('four short messages and low-substance bursts do not trigger flood or ladder marks', () => {
   const ladder = fixture();
   let result;
   for (const text of ['понял', 'согласен', 'проверю', 'напишу']) result = ladder.send(text);
-  assert.equal(has(result, 'ladder_candidate'), true);
+  assert.equal(has(result, 'ladder_candidate'), false);
   assert.equal(result.deterministicAction, null);
 
   const mentions = fixture({ repeatMinMessages: 128 });

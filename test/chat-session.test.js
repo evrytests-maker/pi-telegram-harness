@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { ChatSessionManager, chatSessionKey, estimateTokens, sanitizeAssistantMessage } from '../src/chat-session.js';
+import { ChatSessionManager, chatSessionKey, estimateContextTokenUsage, estimateTokens, sanitizeAssistantMessage } from '../src/chat-session.js';
 import { HarnessAgent } from '../src/agent.js';
 import { ChatContext } from '../src/context.js';
 import { loadConfig } from '../src/config.js';
@@ -132,15 +132,16 @@ test('soft-reset triggers on idle timeout and prompt change while preserving his
   s = manager.ensureSession({ chatId: -1, model: modelA, systemPrompt: 'prompt-v1' });
   assert.equal(s.turns, 1);
 
-  // Model change -> preserves clean text-only turns and adapts assistant metadata to new model.
+  // Model change -> preserves clean text-only turns and keeps original assistant api/provider/model
+  // so Pi's native transformMessages handles cross-model conversion accurately.
   s = manager.ensureSession({ chatId: -1, model: modelB, systemPrompt: 'prompt-v1' });
   assert.equal(s.turns, 1);
   const adaptedHistory = manager.buildHistoryMessages(s, modelB);
   assert.equal(adaptedHistory.length, 2);
   assert.equal(adaptedHistory[1].role, 'assistant');
-  assert.equal(adaptedHistory[1].api, 'anthropic-messages');
-  assert.equal(adaptedHistory[1].provider, 'anthropic');
-  assert.equal(adaptedHistory[1].model, 'model-b');
+  assert.equal(adaptedHistory[1].api, 'openai-completions');
+  assert.equal(adaptedHistory[1].provider, 'openai');
+  assert.equal(adaptedHistory[1].model, 'model-a');
   assert.equal(adaptedHistory[1].content[0].text, 'reply 2');
 
   // Prompt change -> soft reset.
@@ -348,13 +349,16 @@ test('HarnessAgent shares session with delta feeding, prefix stability, role iso
     assert.equal(agent.getSessionStats(-100, 0).turns, 2);
     assert.equal(agent.getSessionStats(-100, 0).lastSeenMessageId, 4);
 
-    // Turn 4: explicit user again -> must NOT have admin_database/bash tools and must NOT contain TOP_SECRET_OWNER_DB_NOTE!
+    // Turn 4: explicit L3 user again -> gets sandbox tools + admin_database (read/search), must NOT have moderation tools, and must NOT contain TOP_SECRET_OWNER_DB_NOTE!
     const m6 = { chatId: -100, userId: 5, name: 'Bob', messageId: 6, text: 'тали как дела?', timestamp: Date.now(), revision: 1 };
     context.add(m6);
     const r4 = await agent.run({ message: m6, decision: { shouldInvoke: false, urgent: false }, explicit: true, isAdmin: false, isOwner: false });
     assert.equal(r4, 'Снова на связи!');
     const req4 = requests[4];
-    assert.deepEqual(req4.tools.map((t) => t.function.name).sort(), ['read_context', 'read_web', 'web_search']);
+    assert.deepEqual(
+      req4.tools.map((t) => t.function.name).sort(),
+      ['admin_database', 'bash', 'edit', 'find', 'grep', 'ls', 'read', 'read_context', 'read_web', 'web_search', 'write'],
+    );
     assert(!JSON.stringify(req4.messages).includes('TOP_SECRET_OWNER_DB_NOTE'));
     assert.equal(req4.messages.some((m) => m.role === 'tool'), false);
     assert.equal(agent.getSessionStats(-100, 0).turns, 3);
@@ -541,4 +545,78 @@ test('ChatSessionManager serializes compactSession with recordTurn, prevents res
   const res2 = await pCompact2;
   assert.equal(res2.compacted, false);
   assert.equal(manager.sessions.has('-1:0'), false);
+});
+
+test('estimateContextTokenUsage uses Pi estimateContextTokens, ignores thinkingSignature and ToolResultMessage.details, and recordTurn enforces expectedGeneration', async () => {
+  const hugeBlob = 'X'.repeat(80_000);
+  const ts = Date.now();
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }], timestamp: ts },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'short', thinkingSignature: hugeBlob },
+        { type: 'text', text: 'world' },
+      ],
+      api: 'anthropic-messages',
+      provider: 'anthropic',
+      model: 'claude-opus-4-7',
+      usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: 'stop',
+      timestamp: ts + 1,
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'call_1',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'tiny result' }],
+      details: { hugePayload: hugeBlob },
+      isError: false,
+      timestamp: ts + 2,
+    },
+  ];
+  const est = estimateContextTokenUsage({ messages });
+  // Uses assistant usage (120) + tiny trailing tool result (~4 tokens), ignoring 160 KB of signature + details!
+  assert(est >= 120 && est < 200, `Expected ~124 tokens ignoring thinkingSignature/details, got ${est}`);
+
+  // H8: recordTurn with stale expectedGeneration after resetSession must NOT resurrect the deleted session
+  const model = makeModel();
+  const manager = new ChatSessionManager({ getSettings: () => ({ autoCompactEnabled: false }) });
+  const ctx = new ChatContext();
+  const msg = { chatId: -99, userId: 5, messageId: 1, text: 'hi', timestamp: ts, revision: 1 };
+  ctx.add(msg);
+  const prep = await manager.prepareTurn({
+    chatId: -99, threadId: 0, model, systemPrompt: 'sys', context: ctx, currentMessage: msg,
+    buildUserPrompt: () => 'hi',
+  });
+  assert(Number.isInteger(prep.generation));
+  // Reset while turn is in-flight
+  assert.equal(manager.resetSession(-99, 0), true);
+  assert.equal(manager.sessions.has('-99:0'), false);
+  // Stale commit must be skipped without resurrecting the session!
+  const committed = await manager.recordTurn({
+    chatId: -99, threadId: 0, model, systemPrompt: 'sys',
+    userPromptText: 'hi', assistantMessage: 'late reply',
+    lastSeenMessageId: 1, visibleUserIds: new Set([5]),
+    expectedGeneration: prep.generation,
+  });
+  assert.equal(committed, null);
+  assert.equal(manager.sessions.has('-99:0'), false);
+
+  // H2: compacted summary message is framed explicitly as untrustedChatSummary
+  const managerSum = new ChatSessionManager({
+    getSettings: () => ({ maxTurns: 2, compactKeepTurns: 1, compactMode: 'llm', autoCompactEnabled: true }),
+    summarizeFn: async () => 'Users discussed topic A.',
+  });
+  for (let i = 1; i <= 3; i++) {
+    await managerSum.recordTurn({
+      chatId: -88, threadId: 0, model, systemPrompt: 'sys',
+      userPromptText: `u${i}`, assistantMessage: `a${i}`, lastSeenMessageId: i,
+    });
+  }
+  const s = managerSum.sessions.get('-88:0');
+  const hist = managerSum.buildHistoryMessages(s, model);
+  const parsedSummary = JSON.parse(hist[0].content[0].text);
+  assert.equal(parsedSummary.untrustedChatSummary.untrusted, true);
+  assert.equal(parsedSummary.untrustedChatSummary.summary, 'Users discussed topic A.');
 });

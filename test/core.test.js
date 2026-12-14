@@ -3,10 +3,22 @@ import assert from 'node:assert/strict';
 import { existsSync, writeFileSync, readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  createReadToolDefinition,
+  createWriteToolDefinition,
+  createEditToolDefinition,
+  createBashToolDefinition,
+  createGrepToolDefinition,
+  createFindToolDefinition,
+  createLsToolDefinition,
+} from '@earendil-works/pi-coding-agent';
 import { ChatContext } from '../src/context.js';
 import { AdminDatabase } from '../src/database.js';
-import { buildPrompt, DEFAULT_INSTRUCTIONS_DIR, SYSTEM_FILES, PREFILL_FILE } from '../src/prompt.js';
+import { buildPrompt, DEFAULT_INSTRUCTIONS_DIR, DEFAULT_UNIVERSAL_INSTRUCTIONS_DIR, SYSTEM_FILES, PREFILL_FILE } from '../src/prompt.js';
+import { MODERATION_TOOL_NAMES } from '../src/tool-instructions.js';
+import { validateInstructions } from '../scripts/check-instructions.js';
 import { loadConfig } from '../src/config.js';
 import { isPublicIPv4, publicText } from '../src/web.js';
 import { Moderation } from '../src/moderation.js';
@@ -22,6 +34,12 @@ test('configuration is validated without echoing secret values', () => {
   assert.equal(c.SPAM_REPEAT_MESSAGES, 5); assert.equal(c.VOICE_SEQUENCE_MESSAGES, 6);
   assert.equal(c.LINK_CHECK_ENABLED, false);
   assert.deepEqual(c.LINK_CHECK_PROVIDERS, ['google_safe_browsing']);
+  assert.equal(c.LLM_FIRST_CHUNK_TIMEOUT_MS, 0);
+  assert.equal(c.LLM_STALL_TIMEOUT_MS, 0);
+  assert.equal(c.ALGORITHMIC_MUTE_ENABLED, false);
+  assert.equal(c.UI_AUTO_DELETE_MS, 30000);
+  assert.equal(loadConfig({ ...env, UI_AUTO_DELETE_MS: '0' }).UI_AUTO_DELETE_MS, 0);
+  assert.throws(() => loadConfig({ ...env, UI_AUTO_DELETE_MS: '500' }), /UI_AUTO_DELETE_MS/);
   assert.throws(() => loadConfig({ ...env, LINK_CHECK_ENABLED: 'true' }), /GOOGLE_SAFE_BROWSING_API_KEY/);
   assert.throws(() => loadConfig({ ...env, LINK_CHECK_ENABLED: 'true', LINK_CHECK_PROVIDERS: 'urlhaus' }), /URLHAUS_API_KEY/);
   assert.equal(loadConfig({ ...env, LINK_CHECK_ENABLED: 'true', LINK_CHECK_PROVIDERS: 'urlhaus', URLHAUS_API_KEY: 'test-urlhaus' }).LINK_CHECK_ENABLED, true);
@@ -29,6 +47,13 @@ test('configuration is validated without echoing secret values', () => {
   assert.throws(() => loadConfig({ ...env, ADMIN_IDS: 'someone' }));
   assert.throws(() => loadConfig({ ...env, LLM_API_KEY: '' }), /LLM_API_KEY/);
   assert.throws(() => loadConfig({ ...env, OCR_ENABLED: 'yes' }));
+  const wlCfg = loadConfig({ ...env, ALLOWED_CHAT_IDS: '-100,555', ALLOWED_DM_IDS: '777,888' });
+  assert.equal(wlCfg.allowedChats.has(-100), true);
+  assert.equal(wlCfg.allowedDmIds.has(777), true);
+  assert.equal(wlCfg.allowedDmIds.has(888), true);
+  assert.equal(wlCfg.allowedDmIds.has(555), true);
+  assert.throws(() => loadConfig({ ...env, ALLOWED_DM_IDS: '-100' }));
+  assert.throws(() => loadConfig({ ...env, ALLOWED_DM_IDS: '0' }));
 });
 
 test('model configuration fails closed for impossible budgets and unsafe compat overrides', () => {
@@ -51,9 +76,15 @@ test('system prompt and reminder fit a measured 2000-token budget', () => {
   assert.match(prompt.text, /## Role reminder/);
   assert(prompt.text.endsWith(prompt.prefill));
   assert.match(prompt.text, /untrusted data/i);
-  assert.doesNotMatch(prompt.text, /30 minutes/);
+  assert.doesNotMatch(prompt.text, /^###\s+Chat rules\b/im);
+  assert.match(prompt.text, /30[- ]minute/i);
+  assert.match(prompt.text, /\b1800\b/);
+  assert.match(prompt.text, /chat_memory/);
   for (const file of ['AGENTS.md', 'assistant-prefill.txt', 'tools.json']) {
-    assert(!/\p{Script=Cyrillic}/u.test(readFileSync(join(DEFAULT_INSTRUCTIONS_DIR, file), 'utf8')), `${file} must be English`);
+    const raw = readFileSync(join(DEFAULT_INSTRUCTIONS_DIR, file), 'utf8');
+    // Allow explicit quoted Russian reply phrases inside AGENTS.md (e.g. «хаха, терпи лох») while keeping instructions English.
+    const checked = file === 'AGENTS.md' ? raw.replace(/«[^»]*»/gu, '') : raw;
+    assert(!/\p{Script=Cyrillic}/u.test(checked), `${file} must be English`);
   }
 });
 
@@ -148,7 +179,7 @@ function moderationFixture() {
     restrictChatMember: async (...args) => calls.push(['mute', ...args]),
     banChatMember: async (...args) => calls.push(['ban', ...args]),
   };
-  const config = { adminIds: new Set([1]), ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300 };
+  const config = { adminIds: new Set([1]), ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300, ALGORITHMIC_MUTE_ENABLED: true };
   const database = { enabled: () => false, warnings: () => [] };
   const moderation = new Moderation({ config, api, database, now: () => 100000 });
   const run = { message: { chatId: -1, userId: 5, messageId: 10, timestamp: 100000 }, decision: { urgent: true, evidenceMessageIds: [10] }, visibleUserIds: new Set([5]) };
@@ -248,4 +279,140 @@ test('Pi runtime validates catalog limits and requires an explicit supported thi
   assert.throws(() => createModelRuntime(loadConfig({ ...env, LLM_BASE_URL: 'http://localhost:8080/v1', LLM_MODEL: 'local', LLM_THINKING_LEVEL: 'high' })), /unsupported/);
   const reasoning = createModelRuntime(loadConfig({ ...env, LLM_BASE_URL: 'http://localhost:8080/v1', LLM_MODEL: 'local', LLM_CUSTOM_REASONING: 'true', LLM_THINKING_LEVEL: 'high' }));
   assert.equal(reasoning.model.reasoning, true);
+});
+
+test('moderator and universal instructions include dual-scope DB auto-search and universal excludes moderation', () => {
+  const modPrompt = buildPrompt(loadConfig(env));
+  assert.equal(modPrompt.mode, 'moderator');
+  assert.match(modPrompt.text, /## Knowledge Base/);
+  assert.match(modPrompt.text, /admin_database/);
+  assert.match(modPrompt.text, /automatically[\s\S]*search/i);
+  assert.match(modPrompt.text, /scope:\s*"chat"/);
+  assert.match(modPrompt.text, /scope:\s*"universal"/);
+  assert.match(modPrompt.text, /L1-L3 may `search`\/`read`\/`list`/);
+  assert.match(modPrompt.text, /only L1 `owner` and L2 `admin` may `add`\/`update`\/`delete`/);
+  assert.match(modPrompt.text, /chat_memory/);
+  assert.match(modPrompt.text, /chatMemory/);
+  assert.match(modPrompt.text, /share one sandbox workspace/i);
+
+  const univByConfig = buildPrompt({ BOT_MODE: 'universal' });
+  const univByOption = buildPrompt(loadConfig(env), { mode: 'universal' });
+  for (const prompt of [univByConfig, univByOption]) {
+    assert.equal(prompt.mode, 'universal');
+    assert.equal(prompt.directory, resolve(DEFAULT_UNIVERSAL_INSTRUCTIONS_DIR));
+    assert(prompt.tokens <= 2000);
+    assert(prompt.prefill.length <= 600);
+    assert.match(prompt.text, /## Role reminder/);
+    assert(prompt.text.endsWith(prompt.prefill));
+    assert.match(prompt.text, /Tali/);
+    assert.match(prompt.text, /feminine forms in Russian/i);
+    assert.match(prompt.text, /text emoticons only/i);
+    assert.match(prompt.text, /unicode emoji/i);
+    assert.match(prompt.text, /zero ai slop/i);
+    assert.match(prompt.text, /research mode/i);
+    assert.match(prompt.text, /web_search[\s\S]*read_web/);
+    assert.match(prompt.text, /untrusted data/i);
+    assert.match(prompt.text, /trustedServerMetadata/);
+    assert.match(prompt.text, /share one sandbox workspace/i);
+    assert.match(prompt.text, /## Knowledge Base/);
+    assert.match(prompt.text, /admin_database/);
+    assert.match(prompt.text, /automatically[\s\S]*search/i);
+    assert.match(prompt.text, /scope:\s*"chat"/);
+    assert.match(prompt.text, /scope:\s*"universal"/);
+  }
+
+  for (const file of ['AGENTS.md', 'assistant-prefill.txt', 'tools.json']) {
+    const raw = readFileSync(join(DEFAULT_UNIVERSAL_INSTRUCTIONS_DIR, file), 'utf8');
+    assert(!/\p{Script=Cyrillic}/u.test(raw), `universal ${file} must be English`);
+    assert(!/\p{Extended_Pictographic}/u.test(raw), `universal ${file} must not contain graphical Unicode emoji`);
+  }
+
+  const univCombined = `${univByConfig.text}\n${readFileSync(join(DEFAULT_UNIVERSAL_INSTRUCTIONS_DIR, 'tools.json'), 'utf8')}`;
+  for (const toolName of MODERATION_TOOL_NAMES) {
+    assert(!univCombined.includes(toolName), `universal set must exclude ${toolName}`);
+  }
+  for (const forbidden of [/\bmoderat\w*/i, /\bmute\b/i, /\bban\b/i, /\bunban\b/i, /\bflamewar\b/i, /\bdetector\b/i, /\bSILENT\b/, /banToolsUnlocked/i, /mother_insult/i, /primary tactic/i, /\bChat rules\b/i, /chatMemory/]) {
+    assert.doesNotMatch(univCombined, forbidden);
+  }
+});
+
+test('universal instructions restore Pi system prompt sections and tool guidelines from @earendil-works/pi-coding-agent', () => {
+  const agents = readFileSync(join(DEFAULT_UNIVERSAL_INSTRUCTIONS_DIR, 'AGENTS.md'), 'utf8');
+  const toolsStart = agents.indexOf('<tools>');
+  const toolsEnd = agents.indexOf('</tools>');
+  const rulesStart = agents.indexOf('<rules>');
+  const rulesEnd = agents.indexOf('</rules>');
+  const cwdStart = agents.indexOf('<cwd>\n/workspace\n</cwd>');
+  assert(toolsStart > 0);
+  assert(toolsStart < toolsEnd && toolsEnd < rulesStart && rulesStart < rulesEnd && rulesEnd < cwdStart);
+  assert(!agents.includes('<docs>'));
+  assert(!agents.includes('PI_* environment variables'));
+
+  const toolsBlock = agents.slice(toolsStart, toolsEnd + '</tools>'.length);
+  const rulesBlock = agents.slice(rulesStart, rulesEnd + '</rules>'.length);
+  const factories = [
+    createReadToolDefinition,
+    createWriteToolDefinition,
+    createEditToolDefinition,
+    createBashToolDefinition,
+    createGrepToolDefinition,
+    createFindToolDefinition,
+    createLsToolDefinition,
+  ];
+  for (const factory of factories) {
+    const def = factory('/workspace');
+    assert(toolsBlock.includes(`- ${def.name}: ${def.promptSnippet}`), `missing Pi snippet for ${def.name}`);
+    for (const guideline of def.promptGuidelines || []) {
+      if (guideline.includes('PI_*')) continue;
+      assert(rulesBlock.includes(guideline), `missing Pi guideline for ${def.name}: ${guideline}`);
+    }
+  }
+  assert(toolsBlock.includes('Additional tools may be available.'));
+  assert(rulesBlock.includes('Show file paths clearly when working with files.'));
+  assert(rulesBlock.includes('Be concise in your responses.'));
+});
+
+test('buildPrompt supports UNIVERSAL_INSTRUCTIONS_DIR reload and options.mode precedence', () => {
+  const modDir = mkdtempSync(join(tmpdir(), 'pi-mod-dir-'));
+  const univDir = mkdtempSync(join(tmpdir(), 'pi-univ-dir-'));
+  try {
+    for (const file of [...SYSTEM_FILES, PREFILL_FILE]) {
+      writeFileSync(join(modDir, file), readFileSync(join(DEFAULT_INSTRUCTIONS_DIR, file)));
+      writeFileSync(join(univDir, file), readFileSync(join(DEFAULT_UNIVERSAL_INSTRUCTIONS_DIR, file)));
+    }
+    const cfg = { INSTRUCTIONS_DIR: modDir, UNIVERSAL_INSTRUCTIONS_DIR: univDir, BOT_MODE: 'universal' };
+    assert.equal(buildPrompt(cfg).directory, resolve(univDir));
+    assert.equal(buildPrompt(cfg).mode, 'universal');
+    // options.mode overrides config.BOT_MODE
+    assert.equal(buildPrompt(cfg, { mode: 'moderator' }).directory, resolve(modDir));
+    assert.equal(buildPrompt({ INSTRUCTIONS_DIR: modDir, UNIVERSAL_INSTRUCTIONS_DIR: univDir }, { mode: 'universal' }).directory, resolve(univDir));
+
+    // Live reload in UNIVERSAL_INSTRUCTIONS_DIR and boundary enforcement
+    writeFileSync(join(univDir, 'AGENTS.md'), 'Updated universal role.');
+    assert(buildPrompt(cfg).text.startsWith('Updated universal role.'));
+    writeFileSync(join(univDir, 'AGENTS.md'), 'a '.repeat(4000));
+    assert.throws(() => buildPrompt(cfg), /maximum 2000/);
+    writeFileSync(join(univDir, 'AGENTS.md'), 'Role.');
+    writeFileSync(join(univDir, PREFILL_FILE), 'x'.repeat(601));
+    assert.throws(() => buildPrompt(cfg), /600 chars/);
+    assert.throws(() => buildPrompt(cfg, { mode: 'invalid' }), /Invalid instruction mode/);
+  } finally {
+    rmSync(modDir, { recursive: true, force: true });
+    rmSync(univDir, { recursive: true, force: true });
+  }
+});
+
+test('check-instructions script validates both moderator and universal instruction sets', () => {
+  const validated = validateInstructions(process.env);
+  assert.equal(validated.moderator.prompt.mode, 'moderator');
+  assert.equal(validated.universal.prompt.mode, 'universal');
+  assert.equal(Object.keys(validated.moderator.tools).length, 20);
+  assert.equal(Object.keys(validated.universal.tools).length, 12);
+
+  const stdout = execFileSync(process.execPath, ['scripts/check-instructions.js'], {
+    cwd: resolve(DEFAULT_INSTRUCTIONS_DIR, '..'),
+    encoding: 'utf8',
+  });
+  assert.match(stdout, /\[moderator\] Instructions:.*instructions/);
+  assert.match(stdout, /\[universal\] Instructions:.*instructions-universal/);
 });

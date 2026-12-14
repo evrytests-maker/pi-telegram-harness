@@ -9,8 +9,10 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.js",
+    "start:universal": "node --env-file-if-exists=.env src/main.js --mode universal",
     "worker": "node src/worker/server.js",
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/*.test.js test/e2e/*.test.js",
+    "test:e2e": "node --test test/e2e/*.test.js",
     "test:ocr": "node scripts/smoke-ocr.js",
     "check:instructions": "node --env-file-if-exists=.env scripts/check-instructions.js",
     "check": "node scripts/check.js"

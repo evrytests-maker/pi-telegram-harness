@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ProviderHealthMonitor, formatProviderHealthShort } from '../src/provider-health.js';
+import { ProviderHealthMonitor, formatProviderHealthShort, parseDiscoveredModels } from '../src/provider-health.js';
 import { PiModelManager } from '../src/model-manager.js';
 import { HarnessAgent } from '../src/agent.js';
 import { ChatContext } from '../src/context.js';
@@ -91,8 +91,10 @@ test('ProviderHealthMonitor probes OpenAI and Anthropic providers, tracks transi
   assert.deepEqual(transitions[1], { pid: 'anth', prevOk: false, nextOk: true });
 
   assert(monitor.formatSummary().includes('oai 🟢'));
-  assert(monitor.formatSummary().includes('bad 🔴 auth 401'));
-  assert.equal(formatProviderHealthShort({ status: 'rate_limited', latencyMs: 42 }), '🟡 429 (42ms)');
+  assert(monitor.formatSummary().includes('bad 🔴 ключ 401'));
+  assert.equal(formatProviderHealthShort({ status: 'rate_limited', latencyMs: 42 }), '🟡 429 (42мс)');
+  assert.equal(formatProviderHealthShort({ status: 'down', error: 'timeout' }), '🔴 таймаут');
+  assert.equal(formatProviderHealthShort({ status: 'down' }), '🔴 недоступен');
 });
 
 test('ProviderHealthMonitor schedules periodic pings, stops cleanly, and integrates with /models UI', async () => {
@@ -149,7 +151,7 @@ test('ProviderHealthMonitor schedules periodic pings, stops cleanly, and integra
   }
 });
 
-test('ProviderHealthMonitor auto-discovers and syncs new models from provider /models endpoint into models.json', async () => {
+test('ProviderHealthMonitor checks health read-only and NEVER auto-adds models into models.json', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-health-sync-'));
   try {
     const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
@@ -169,29 +171,19 @@ test('ProviderHealthMonitor auto-discovers and syncs new models from provider /m
         data: [
           { id: 'gemini-4-neon', display_name: 'gemini-4-neon', active: true, model_type: 'text' },
           { id: 'glm-5.3-flash', display_name: 'GLM 5.3 Flash', active: true, model_type: 'text', context_length: 200000 },
-          { id: 'disabled-llm', active: false, model_type: 'text' },
-          { id: 'flux-image', active: true, model_type: 'image' },
         ],
       }), { status: 200, headers: { 'content-type': 'application/json' } }),
     });
     mgr.setHealthMonitor(monitor);
 
     await monitor.pingAll({ reason: 'startup' });
-    assert.deepEqual(monitor.lastSyncedAdded, [{ provider: 'sekret', id: 'glm-5.3-flash' }]);
-
-    const models = mgr.listModels('sekret');
-    assert.deepEqual(models.map((m) => m.id), ['gemini-4-neon', 'glm-5.3-flash']);
-    // Existing model custom contextWindow is preserved; new model gets remote context_length.
-    assert.equal(models.find((m) => m.id === 'gemini-4-neon').contextWindow, 256000);
-    assert.equal(models.find((m) => m.id === 'glm-5.3-flash').contextWindow, 200000);
-
-    // Models screen displays the newly discovered model immediately.
-    const modelsView = await mgr.renderModels(0);
-    assert(modelsView.reply_markup.inline_keyboard.flat().some((b) => b.text === 'sekret/glm-5.3-flash'));
-
-    // Second ping with no new models does not report duplicates.
-    await monitor.pingAll({ reason: 'scheduled' });
     assert.deepEqual(monitor.lastSyncedAdded, []);
+    assert.equal(monitor.getStatus('sekret').ok, true);
+
+    // models.json remains untouched (no auto-added glm-5.3-flash)
+    const models = mgr.listModels('sekret');
+    assert.deepEqual(models.map((m) => m.id), ['gemini-4-neon']);
+    assert.equal(models.find((m) => m.id === 'gemini-4-neon').contextWindow, 256000);
 
     // anthropic-messages baseUrl auto-strips /v1 so Anthropic SDK doesn't hit /v1/v1/messages,
     // and switching back to openai-completions restores /v1 cleanly.
@@ -239,4 +231,77 @@ test('ProviderHealthMonitor enforces redirect:error, uses runtime.getAuth, and n
     assert.equal(monitor.getStatus(pid).ok, false, `${pid} must not be ok`);
     assert.equal(monitor.getStatus(pid).status, 'error');
   }
+});
+
+test('ProviderHealthMonitor uses auth.headers & auth.baseUrl for OAuth/custom headers and never sends raw $ENV or !cmd literals', async () => {
+  const seen = [];
+  const fetchImpl = async (url, opts) => {
+    seen.push({ url, headers: opts.headers });
+    return { status: 200, body: { cancel: async () => {} } };
+  };
+  const modelManager = {
+    readModelsJson: () => ({
+      providers: {
+        anthOAuth: { api: 'anthropic-messages', baseUrl: 'https://api.anthropic.com', apiKey: '$UNSET_ANTH_VAR' },
+        cmdUnresolved: { api: 'openai-completions', baseUrl: 'https://cmd.example/v1', apiKey: '!echo secret-cmd' },
+        envUnresolved: { api: 'openai-completions', baseUrl: 'https://envref.example/v1', apiKey: '$MISSING_API_KEY' },
+      },
+    }),
+    runtime: {
+      getAuth: async (pid) => {
+        if (pid === 'anthOAuth') {
+          return {
+            auth: {
+              headers: { Authorization: 'Bearer oauth-access-token', 'x-custom-hdr': 'yes' },
+              baseUrl: 'https://oauth-proxy.example',
+            },
+          };
+        }
+        return undefined;
+      },
+    },
+    getActive: () => null,
+  };
+  const monitor = new ProviderHealthMonitor({ modelManager, fetchImpl, timeoutMs: 2000 });
+  await monitor.pingAll({ reason: 'manual' });
+
+  const oauthReq = seen.find((r) => r.url.includes('oauth-proxy.example'));
+  assert(oauthReq, 'Expected auth.baseUrl override to be used');
+  assert.equal(oauthReq.url, 'https://oauth-proxy.example/v1/models');
+  assert.equal(oauthReq.headers.authorization, 'Bearer oauth-access-token');
+  assert.equal(oauthReq.headers['x-custom-hdr'], 'yes');
+  assert.equal(oauthReq.headers['anthropic-version'], '2023-06-01');
+  assert.equal(oauthReq.headers['x-api-key'], undefined);
+
+  const cmdReq = seen.find((r) => r.url.includes('cmd.example'));
+  assert.equal(cmdReq.headers.authorization, undefined, 'Must never send !cmd string as literal Bearer token');
+  const envReq = seen.find((r) => r.url.includes('envref.example'));
+  assert.equal(envReq.headers.authorization, undefined, 'Must never send $ENV_VAR string as literal Bearer token');
+});
+
+test('parseDiscoveredModels defaults reasoning to false, filters non-chat models, and raises maxTokens cap to 262144', () => {
+  const models = parseDiscoveredModels({
+    data: [
+      { id: 'plain-unknown-chat', model_type: 'text', max_tokens: 131072 },
+      { id: 'advertised-reasoner', supports_reasoning: true, max_output_tokens: 200000 },
+      { id: 'k3.1-pro', max_tokens: 131072 },
+      { id: 'text-embedding-3-large' },
+      { id: 'whisper-1' },
+      { id: 'tts-1-hd' },
+      { id: 'dall-e-3' },
+      { id: 'omni-moderation-latest' },
+      { id: 'cohere-rerank-3.5' },
+      { id: 'gpt-4o-audio-preview' },
+      { id: 'image-gen-2' },
+    ],
+  }, { providerId: 'kimi-coding' });
+
+  assert.deepEqual(models.map((m) => m.id), ['plain-unknown-chat', 'advertised-reasoner', 'k3.1-pro']);
+  assert.equal(models[0].reasoning, false);
+  assert.equal(models[0].maxTokens, 131072);
+  assert.equal(models[1].reasoning, true);
+  assert.equal(models[1].maxTokens, 200000);
+  // Built-in catalog match sets reasoning: true and preserves 131072 maxTokens
+  assert.equal(models[2].reasoning, true);
+  assert.equal(models[2].maxTokens, 131072);
 });

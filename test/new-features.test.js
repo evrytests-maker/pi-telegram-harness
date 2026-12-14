@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -8,6 +8,8 @@ import { loadConfig } from '../src/config.js';
 import { SituationDetector } from '../src/triggers/index.js';
 import { Moderation } from '../src/moderation.js';
 import { AdminDatabase } from '../src/database.js';
+import { NotesDatabase } from '../src/notes-db.js';
+import { createAdminDatabaseTool } from '../src/database-tool.js';
 import { BotReportManager } from '../src/reports.js';
 import { PiModelManager } from '../src/model-manager.js';
 import { ChatContext } from '../src/context.js';
@@ -39,7 +41,7 @@ test('scam job ad detector catches recruitment spam (exact user example + varian
   assert.equal(exact.deterministicAction?.action, 'mute');
   assert.equal(exact.deterministicAction?.reason, 'scam_job_spam');
   assert.equal(exact.deterministicAction?.category, 'advertising');
-  assert.equal(exact.deterministicAction?.seconds, 259200);
+  assert.equal(exact.deterministicAction?.seconds, 1800);
   assert.equal(exact.deterministicAction?.deleteMessage, true);
   assert(exact.reasons.includes('scam_job_spam'));
 
@@ -85,7 +87,7 @@ test('Moderation auto-mutes, deletes message, pings admins on scam_job_spam and 
   const deleted = [];
   const sent = [];
   const api = {
-    getChatMember: async (_chatId, uid) => ({ status: uid === 60 ? 'left' : 'member', user: { id: uid, is_bot: false } }),
+    getChatMember: async (_chatId, uid) => ({ status: uid === 60 ? 'left' : (uid === 10 ? 'administrator' : 'member'), user: { id: uid, is_bot: false } }),
     restrictChatMember: async (...args) => { muted.push(args); },
     deleteMessage: async (chatId, msgId) => { deleted.push([chatId, msgId]); },
     sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length }; },
@@ -104,15 +106,16 @@ test('Moderation auto-mutes, deletes message, pings admins on scam_job_spam and 
       isCurrent: () => true,
     };
     const directive = {
-      action: 'mute', seconds: 259200, reason: 'scam_job_spam', category: 'advertising',
+      action: 'mute', seconds: 1800, reason: 'scam_job_spam', category: 'advertising',
       deleteMessage: true, chatId: -1001, userId: 55, evidenceMessageIds: [101],
     };
 
-    // 1. Combat mode: deletes message, mutes for 3 days, pings admins in group, AND sends DM report card to subscribed admin 10
+    // 1. Combat mode: deletes message, mutes for 30 minutes (autonomous cap), pings admins in group, AND sends DM report card to subscribed admin 10
     const res = await moderation.deterministicMute(run, directive);
     assert.equal(res.muted, true);
     assert.equal(res.deleted, true);
-    assert.equal(res.seconds, 259200);
+    assert.equal(res.seconds, 1800);
+    assert.equal(res.maxAutonomousSeconds, 1800);
     assert.deepEqual(deleted, [[-1001, 101]]);
     assert.equal(muted.length, 1);
     assert(sent.some((m) => m.chatId === -1001 && m.text.includes('Администратор')));
@@ -325,7 +328,7 @@ test('PiModelManager delegates reasoning levels to Pi harness and persists suppo
   }
 });
 
-test('Added L2 admins can DM Tali, get full reports via bot_reports tool, and delete messages via tool or fast-path', async () => {
+test('Added L2 admins can DM Tali, get full reports via bot_reports tool, and delete messages via LLM routing', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-dm-reports-'));
   const db = new AdminDatabase(join(dir, 'mod.sqlite'), new Set([20]), new Set([10, 20]));
   let reqCount = 0;
@@ -346,7 +349,13 @@ test('Added L2 admins can DM Tali, get full reports via bot_reports tool, and de
       send({ role: 'assistant', content: 'Вот полный отчёт по действиям за 24 часа :)' });
       send({}, 'stop');
     } else if (reqCount === 3) {
-      send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_del', type: 'function', function: { name: 'delete_message', arguments: '{"messageId":500,"reason":"спам"}' } }] });
+      send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_del_400', type: 'function', function: { name: 'delete_message', arguments: '{"messageId":400,"reason":"спам"}' } }] });
+      send({}, 'tool_calls');
+    } else if (reqCount === 4) {
+      send({ role: 'assistant', content: 'Удалила сообщение :)' });
+      send({}, 'stop');
+    } else if (reqCount === 5) {
+      send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_del_500', type: 'function', function: { name: 'delete_message', arguments: '{"messageId":500,"reason":"спам"}' } }] });
       send({}, 'tool_calls');
     } else {
       send({ role: 'assistant', content: 'Удалила сообщение :)' });
@@ -370,7 +379,7 @@ test('Added L2 admins can DM Tali, get full reports via bot_reports tool, and de
     const api = {
       sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length + 10 }; },
       deleteMessage: async (chatId, msgId) => { deleted.push([chatId, msgId]); },
-      getChatMember: async (_c, uid) => ({ status: 'member', user: { id: uid, is_bot: false } }),
+      getChatMember: async (_c, uid) => ({ status: (uid === 10 || uid === 777) ? 'administrator' : 'member', user: { id: uid, is_bot: false } }),
     };
     const bot = { botInfo: { id: 99, username: 'tali_bot' }, api, on: (f, h) => handlers.push({ filter: f, handler: h }) };
     const reports = new BotReportManager({ config: cfg, database: db, api });
@@ -419,11 +428,12 @@ test('Added L2 admins can DM Tali, get full reports via bot_reports tool, and de
     await drain();
     assert.equal(sent.length, sentBefore);
 
-    // 3. Fast-path delete order by L2 admin in group ("Тали, удали это сообщение")
+    // 3. Natural-language delete order by L2 admin in group ("Тали, удали это сообщение") routes through LLM -> delete_message
     assert.deepEqual(
       parseDirectStaffOrder('Тали, удали это сообщение', { replyToMessageId: 400 }),
       { action: 'delete', messageId: 400, userId: null, seconds: null, reason: 'По решению администратора' },
     );
+    const reqsBeforeGroupDel = requests.length;
     await msgHandler({
       message: {
         chat: { id: -1001, type: 'supergroup' }, from: { id: 55, first_name: 'User' },
@@ -438,6 +448,7 @@ test('Added L2 admins can DM Tali, get full reports via bot_reports tool, and de
       },
     });
     await drain();
+    assert(requests.length > reqsBeforeGroupDel, 'Group delete order must route through LLM instead of regex fast-path');
     assert(deleted.some(([c, m]) => c === -1001 && m === 400));
 
     // 4. LLM delete_message tool works in group for L2 admin and cannot be used by L4 user
@@ -599,21 +610,38 @@ test('Bulk delete: all messages, user messages, lastCount, ID range (chunked 100
       /только администраторам/i,
     );
 
-    // 3. End-to-end TelegramController fast-path ("Тали, удали последние 2 сообщения" & "Тали, удали все сообщения")
+    // 3. End-to-end TelegramController LLM routing ("Тали, удали последние 2 сообщения" & "Тали, удали все сообщения")
     const sent = [];
     const handlers = [];
     const tgDeleted = [];
+    const llmDeleteRuns = [];
     const botApi = {
       sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length + 500 }; },
       deleteMessage: async (chatId, id) => { tgDeleted.push([chatId, id]); return true; },
-      getChatMember: async (_c, uid) => ({ status: 'member', user: { id: uid, is_bot: false } }),
+      getChatMember: async (_c, uid) => ({ status: uid === 10 ? 'administrator' : 'member', user: { id: uid, is_bot: false } }),
     };
     const bot = { botInfo: { id: 99, username: 'tali_bot' }, api: botApi, on: (f, h) => handlers.push({ filter: f, handler: h }) };
     const ctx2 = new ChatContext();
     const mod2 = new Moderation({ config: cfg, api: botApi, database: db, reports });
     const controller = new TelegramController({
       bot, config: cfg, detector: new SituationDetector(), context: ctx2, moderation: mod2, database: db, reports,
-      agent: { run: async () => 'OK' },
+      agent: {
+        run: async (run) => {
+          llmDeleteRuns.push({ text: run.message.text, explicit: run.explicit, isAdmin: run.isAdmin });
+          const runWithContext = {
+            ...run,
+            getMessageById: (id) => ctx2.getMessage(run.message.chatId, id),
+            getChatMessages: () => ctx2.getAll(run.message.chatId, { threadId: run.message.threadId || 0 }),
+            onMessagesDeleted: (ids) => ctx2.removeMessages(run.message.chatId, ids),
+          };
+          if (run.message.text.includes('последние 2')) {
+            const res = await mod2.deleteMessages(runWithContext, { lastCount: 2 });
+            return `Готово, удалила сообщений: ${res.deletedCount} :)`;
+          }
+          const res = await mod2.deleteMessages(runWithContext, { all: true });
+          return `Готово, удалила сообщений: ${res.deletedCount} :)`;
+        },
+      },
       logger: { info() {}, warn() {}, error() {} },
     });
     controller.install();
@@ -629,14 +657,19 @@ test('Bulk delete: all messages, user messages, lastCount, ID range (chunked 100
       message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 10, first_name: 'Admin' }, message_id: 704, date: Math.floor(now / 1000), text: 'Тали, удали последние 2 сообщения' },
     });
     await drain();
+    assert.equal(llmDeleteRuns.length, 1);
+    assert.equal(llmDeleteRuns[0].explicit, true);
+    assert.equal(llmDeleteRuns[0].isAdmin, true);
     assert.deepEqual(tgDeleted, [[-1001, 703], [-1001, 702]]);
     assert(sent.at(-1).text.includes('удалила сообщений: 2'));
 
     tgDeleted.length = 0;
+    controller.cooldown.entries.clear();
     await msgHandler({
       message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 10, first_name: 'Admin' }, message_id: 705, date: Math.floor(now / 1000), text: 'Тали, удали все сообщения' },
     });
     await drain();
+    assert.equal(llmDeleteRuns.length, 2);
     // Should delete remaining observed messages (701 and 704, excluding current command 705)
     assert(tgDeleted.some(([, id]) => id === 701));
     assert(tgDeleted.some(([, id]) => id === 704));
@@ -795,6 +828,373 @@ test('L2 admins can edit database notes (/db + admin_database), and Tali views i
     db.close();
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Reports UX & security: cross-chat /errors isolation, no filesystem paths, private DM doc delivery + 403 notice, deterministic rep:qe cards + dedup, atomic err_save, PII masking, and /cancel', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-rep-ux-'));
+  const db = new AdminDatabase(join(dir, 'mod.sqlite'), new Set([20]), new Set([10, 20]));
+  const sent = [];
+  const docs = [];
+  const handlers = [];
+  let blockDmDoc = false;
+  const api = {
+    sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length + 100 }; },
+    sendDocument: async (chatId, file, opts) => {
+      if (blockDmDoc && chatId > 0) {
+        const err = new Error('Forbidden: bot can\'t initiate conversation with a user');
+        err.error_code = 403;
+        throw err;
+      }
+      docs.push({ chatId, file, opts });
+      return { message_id: 900 + docs.length };
+    },
+    deleteMessage: async () => true,
+  };
+  const bot = { botInfo: { id: 99, username: 'tali_bot' }, api, on: (f, h) => handlers.push({ filter: f, handler: h }) };
+  try {
+    const cfg = loadConfig({
+      ...baseEnv,
+      ALLOWED_CHAT_IDS: '-1001,-1002',
+      DATABASE_PATH: join(dir, 'mod.sqlite'),
+      PI_AGENT_DIR: join(dir, 'pi'),
+    });
+    const reports = new BotReportManager({ config: cfg, database: db, api });
+    const context = new ChatContext();
+    let detectorCalls = 0;
+    const detector = {
+      observe: (m) => { detectorCalls += 1; return { shouldInvoke: false, urgent: false, marks: [] }; },
+      snapshot: () => ({ marks: [{ rule: 'potential_doxxing', evidenceMessageIds: [42] }] }),
+    };
+    const moderation = new Moderation({ config: cfg, api, database: db, reports });
+    const controller = new TelegramController({
+      bot, config: cfg, detector, context, moderation, database: db, reports,
+      agent: { run: async () => 'OK' },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    controller.install();
+    const drain = async () => { while (controller.tasks.size) await Promise.allSettled([...controller.tasks]); };
+    const msgHandler = handlers.find((h) => Array.isArray(h.filter)).handler;
+    const cbHandler = handlers.find((h) => h.filter === 'callback_query:data').handler;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Record an action with threadId in chat -1001 -> DM card uses deterministic rep:qe:<id>, Russian labels, and NO expiry from transient token pool
+    const savedAct = reports.recordAction({
+      chatId: -1001, threadId: 77, messageId: 500, targetUserId: 55, targetName: 'User55',
+      mode: 'executed', source: 'emergency_llm', action: 'emergency_mute', category: 'personal_data',
+      reason: 'Личные данные', seconds: 300, deleted: true, messageText: 'телефон +7 999 000-11-22', notifyDm: false,
+    });
+    assert(Number.isSafeInteger(savedAct.id) && savedAct.id > 0);
+    const dmCard = reports.formatDmActionCard(savedAct);
+    assert(dmCard.text.includes('личные данные'));
+    assert(dmCard.text.includes('экстренная модерация'));
+    assert(dmCard.text.includes('топик #77'));
+    const qeBtn = dmCard.reply_markup.inline_keyboard[0][0];
+    assert.equal(qeBtn.callback_data, `rep:qe:${savedAct.id}`);
+
+    // Clicking rep:qe:<id> in DM saves report (falling back to action audit record since msg #500 is not in ChatContext!) and masks PII
+    reports.tokens.clear(); // Even after full token pool eviction, rep:qe:<id> still works!
+    const qeAns1 = [];
+    await cbHandler({
+      chat: { id: 10, type: 'private' }, from: { id: 10, first_name: 'Admin' },
+      callbackQuery: { data: qeBtn.callback_data, message: { message_id: 200 } },
+      answerCallbackQuery: async (p) => qeAns1.push(p),
+      editMessageText: async () => {},
+    });
+    assert(qeAns1[0].text.includes('Логи сохранены'));
+    const savedMsg = sent.at(-1);
+    assert(!savedMsg.text.includes(reports.reportsDir), 'renderErrorSaved must NEVER expose internal filesystem paths');
+    const firstList = reports.listErrorReports({ chatId: -1001 });
+    assert.equal(firstList.length, 1);
+    const loadedLog = reports.readErrorReport(firstList[0].reportId);
+    assert(loadedLog.content.includes('[личные данные скрыты]'));
+    assert(!loadedLog.content.includes('+7 999 000-11-22'));
+
+    // Second click on same rep:qe:<id> by same admin is deduplicated (no duplicate file!)
+    const qeAns2 = [];
+    await cbHandler({
+      chat: { id: 10, type: 'private' }, from: { id: 10 },
+      callbackQuery: { data: qeBtn.callback_data, message: { message_id: 200 } },
+      answerCallbackQuery: async (p) => qeAns2.push(p),
+      editMessageText: async () => {},
+    });
+    assert(qeAns2[0].text.includes('уже сохранён'));
+    assert.equal(reports.listErrorReports({ chatId: -1001 }).length, 1);
+
+    // 2. Cross-chat /errors isolation: chat -1002 sees ZERO error reports from chat -1001, and no filesystem path!
+    await msgHandler({
+      message: { chat: { id: -1002, type: 'supergroup' }, from: { id: 10 }, message_id: 1, date: nowSec, text: '/errors' },
+    });
+    await drain();
+    const listChat2 = sent.at(-1);
+    assert(listChat2.text.includes('Отчётов пока нет'));
+    assert(!listChat2.text.includes(reports.reportsDir), 'renderErrorList must NEVER expose internal filesystem paths');
+
+    // 3. Staff /err <slur> does NOT feed into SituationDetector; err_save token is consumed atomically on first click
+    const callsBeforeErr = detectorCalls;
+    await msgHandler({
+      message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 10 }, message_id: 2, date: nowSec, text: '/err пропустил тварь' },
+    });
+    await drain();
+    assert.equal(detectorCalls, callsBeforeErr, 'Staff /err command must not be fed to SituationDetector');
+    const errMenu = sent.at(-1);
+    const saveBtn = errMenu.opts.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('Не вышел вовремя'));
+    const saveEdits = [];
+    await cbHandler({
+      chat: { id: -1001, type: 'supergroup' }, from: { id: 10 },
+      callbackQuery: { data: saveBtn.callback_data, message: { message_id: 300 } },
+      answerCallbackQuery: async () => {},
+      editMessageText: async (text, opts) => saveEdits.push({ text, opts }),
+    });
+    assert.equal(saveEdits.length, 1);
+    // Double-clicking the same err_save token is rejected cleanly!
+    const dupSaveAns = [];
+    await cbHandler({
+      chat: { id: -1001, type: 'supergroup' }, from: { id: 10 },
+      callbackQuery: { data: saveBtn.callback_data, message: { message_id: 300 } },
+      answerCallbackQuery: async (p) => dupSaveAns.push(p),
+      editMessageText: async () => {},
+    });
+    assert.equal(dupSaveAns[0].show_alert, true);
+
+    // 4. err_dl in a group sends document privately to fromId (10), and shows Russian DM-start notice on 403!
+    const dlBtn = saveEdits[0].opts.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('Скачать лог'));
+    docs.length = 0;
+    await cbHandler({
+      chat: { id: -1001, type: 'supergroup' }, from: { id: 10 },
+      callbackQuery: { data: dlBtn.callback_data, message: { message_id: 300 } },
+      answerCallbackQuery: async () => {},
+      editMessageText: async () => {},
+    });
+    assert.equal(docs.length, 1);
+    assert.equal(docs[0].chatId, 10, 'Group download must deliver document privately to admin DM');
+
+    blockDmDoc = true;
+    const blockedAns = [];
+    await cbHandler({
+      chat: { id: -1001, type: 'supergroup' }, from: { id: 10 },
+      callbackQuery: { data: dlBtn.callback_data, message: { message_id: 300 } },
+      answerCallbackQuery: async (p) => blockedAns.push(p),
+      editMessageText: async () => {},
+    });
+    assert.equal(blockedAns[0].show_alert, true);
+    assert(blockedAns[0].text.includes('/start в ЛС'));
+
+    // 5. err_ask_comment renders ❌ Отмена button, scopes by threadId, and /cancel clears it
+    const commBtn = saveEdits[0].opts.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('Добавить коммент'));
+    await cbHandler({
+      chat: { id: -1001, type: 'supergroup' }, from: { id: 10 },
+      callbackQuery: { data: commBtn.callback_data, message: { message_id: 300, message_thread_id: 9 } },
+      answerCallbackQuery: async () => {},
+      editMessageText: async () => {},
+    });
+    const askMsg = sent.at(-1);
+    assert(askMsg.opts.reply_markup.inline_keyboard.flat().some((b) => b.text.includes('Отмена')));
+    assert.equal(reports.hasPendingComment(-1001, 10, 9), true);
+    assert.equal(reports.hasPendingComment(-1001, 10, 0), false, 'Pending comment must be scoped to threadId');
+
+    await msgHandler({
+      message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 10 }, message_id: 3, message_thread_id: 9, date: nowSec, text: '/cancel' },
+    });
+    await drain();
+    assert.equal(reports.hasPendingComment(-1001, 10, 9), false);
+
+    await controller.stop();
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BotReportManager persists callback tokens across restarts with 7-day sliding TTL and durable consumeToken', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tali-rep-tokens-'));
+  try {
+    let clock = 1_700_000_000_000;
+    const now = () => clock;
+    const cfg = loadConfig({ ...baseEnv, DATABASE_PATH: join(dir, 'mod.sqlite'), PI_AGENT_DIR: join(dir, 'pi') });
+    const mgr1 = new BotReportManager({ config: cfg, now });
+    const view = mgr1.renderErrorMenu({ chatId: -1001, userId: 10 });
+    const saveBtn = view.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('Не вышел вовремя'));
+    const listBtn = view.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('Сохранённые'));
+    mgr1.flushTokens();
+
+    const tokensFile = join(dir, 'pi', 'report-tokens.json');
+    assert.equal(statSync(tokensFile).mode & 0o777, 0o600);
+
+    // 5 days later across a restart, both tokens still resolve and refresh sliding TTL
+    clock += 5 * 24 * 60 * 60 * 1000;
+    const mgr2 = new BotReportManager({ config: cfg, now });
+    assert.equal(mgr2.resolveToken(listBtn.callback_data, { chatId: -1001, userId: 999 }), null);
+    assert.equal(mgr2.resolveToken(listBtn.callback_data, { chatId: -1001, userId: 10 })?.op, 'err_list');
+    // Consuming saveBtn deletes it durably so a restart cannot replay err_save
+    assert.equal(mgr2.consumeToken(saveBtn.callback_data, { chatId: -1001, userId: 10 })?.op, 'err_save');
+    mgr2.flushTokens();
+
+    clock += 5 * 24 * 60 * 60 * 1000;
+    const mgr3 = new BotReportManager({ config: cfg, now });
+    assert.equal(mgr3.resolveToken(saveBtn.callback_data, { chatId: -1001, userId: 10 }), null);
+    assert.equal(mgr3.resolveToken(listBtn.callback_data, { chatId: -1001, userId: 10 })?.op, 'err_list');
+
+    // Idle past 7 days expires cleanly
+    clock += 7 * 24 * 60 * 60 * 1000 + 1;
+    assert.equal(mgr3.resolveToken(listBtn.callback_data, { chatId: -1001, userId: 10 }), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-chat isolation: Chat A admin & linked channel have zero admin rights/immunity/DM leaks in Chat B, and moderator DB isolates rules per chat', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tali-multichat-iso-'));
+  const db = new AdminDatabase(join(dir, 'mod.sqlite'), new Set([20]), new Set([10, 11, 20, -100777]));
+  const notesDb = new NotesDatabase({
+    chatDbDir: join(dir, 'chats'),
+    universalDbPath: join(dir, 'universal.sqlite'),
+    ownerIds: new Set([20]),
+    staffIds: new Set([10, 11, 20, -100777]),
+  });
+  try {
+    const cfg = loadConfig({
+      ...baseEnv,
+      ADMIN_IDS: '10,11',
+      OWNER_IDS: '20',
+      ADMIN_USERNAMES: 'adminA,adminB',
+      ADMIN_SENDER_CHAT_IDS: '-1001,-100777',
+      ALLOWED_CHAT_IDS: '-1001,-1002',
+      DATABASE_PATH: join(dir, 'mod.sqlite'),
+      PI_AGENT_DIR: join(dir, 'pi'),
+    });
+    const sent = [];
+    const deleted = [];
+    const muted = [];
+    const runs = [];
+    const handlers = [];
+    const api = {
+      sendMessage: async (chatId, text, opts) => { sent.push({ chatId, text, opts }); return { message_id: sent.length + 100 }; },
+      deleteMessage: async (chatId, id) => { deleted.push([chatId, id]); return true; },
+      restrictChatMember: async (chatId, uid, perms, opts) => { muted.push({ chatId, uid, perms, opts }); return true; },
+      getChat: async (chatId) => ({ id: chatId, type: 'supergroup', linked_chat_id: chatId === -1001 ? -100777 : undefined }),
+      getChatMember: async (chatId, uid) => {
+        if (uid === 20) return { status: 'creator', user: { id: uid, is_bot: false } };
+        if (chatId === -1001 && uid === 10) return { status: 'administrator', user: { id: uid, username: 'adminA', is_bot: false } };
+        if (chatId === -1002 && uid === 11) return { status: 'administrator', user: { id: uid, username: 'adminB', is_bot: false } };
+        return { status: 'member', user: { id: uid, is_bot: false } };
+      },
+      getChatAdministrators: async (chatId) => (chatId === -1001
+        ? [{ status: 'administrator', user: { id: 10, username: 'adminA', is_bot: false } }]
+        : [{ status: 'administrator', user: { id: 11, username: 'adminB', is_bot: false } }]),
+    };
+    const bot = { botInfo: { id: 99, username: 'tali_bot' }, api, on: (f, h) => handlers.push({ filter: f, handler: h }) };
+    const reports = new BotReportManager({ config: cfg, database: db, api });
+    reports.registerAdminDmInteraction(10); // Chat A admin subscribed to DM
+    reports.registerAdminDmInteraction(11); // Chat B admin subscribed to DM
+    const moderation = new Moderation({ config: cfg, api, database: db, reports });
+    const context = new ChatContext();
+    const controller = new TelegramController({
+      bot, config: cfg, detector: new SituationDetector(), context, moderation, database: db, notesDb, reports,
+      agent: { run: async (run) => { runs.push(run); return 'OK'; } },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    controller.install();
+    const drain = async () => { while (controller.tasks.size) await Promise.allSettled([...controller.tasks]); };
+    const msgHandler = handlers.find((h) => Array.isArray(h.filter)).handler;
+
+    // 1. Admin A (id=10) is L2 in Chat A (-1001) and strictly L3 in Chat B (-1002)
+    await msgHandler({ message: { chat: { id: -1001, type: 'supergroup' }, from: { id: 10 }, message_id: 1, date: Math.floor(Date.now() / 1000), text: 'тали привет' } });
+    await msgHandler({ message: { chat: { id: -1002, type: 'supergroup' }, from: { id: 10 }, message_id: 2, date: Math.floor(Date.now() / 1000), text: 'тали привет' } });
+    await drain();
+    assert.equal(runs[0].isAdmin, true);
+    assert.equal(runs[1].isAdmin, false);
+
+    // 2. Admin A cannot fast-path delete, run /db, /reports, staffModerate, or confirm proposals in Chat B
+    await msgHandler({ message: { chat: { id: -1002, type: 'supergroup' }, from: { id: 55 }, message_id: 3, date: Math.floor(Date.now() / 1000), text: 'сообщение в чате Б' } });
+    await msgHandler({
+      message: {
+        chat: { id: -1002, type: 'supergroup' }, from: { id: 10 }, message_id: 4, date: Math.floor(Date.now() / 1000),
+        text: 'Тали, удали это сообщение', reply_to_message: { message_id: 3, from: { id: 55 } },
+      },
+    });
+    await msgHandler({ message: { chat: { id: -1002, type: 'supergroup' }, from: { id: 10 }, message_id: 5, date: Math.floor(Date.now() / 1000), text: '/db on' } });
+    await drain();
+    assert.equal(deleted.length, 0);
+    assert.equal(db.enabled(-1002), false);
+
+    await assert.rejects(() => moderation.staffModerate({
+      explicit: true, isAdmin: true, isOwner: false, visibleUserIds: new Set([55]), isCurrent: () => true,
+      message: { chatId: -1002, userId: 10, messageId: 6, anonymous: false },
+    }, { action: 'mute', userId: 55, seconds: 600 }), /этого чата/);
+
+    await moderation.propose({
+      message: { chatId: -1002, userId: 55, messageId: 3, timestamp: Date.now(), text: 'bad' },
+      decision: { evidenceMessageIds: [3] }, visibleUserIds: new Set([55]), isCurrent: () => true,
+    }, { action: 'mute', userId: 55, category: 'spam', seconds: 300 });
+    const propId = [...moderation.pending.keys()][0];
+    await assert.rejects(() => moderation.confirm({ id: propId, accepted: true, actorId: 10, chatId: -1002 }), (e) => e.code === 'UNAUTHORIZED');
+    // Chat B's ping mentions only adminB (11), not adminA (10)
+    const pingB = sent.find((m) => m.chatId === -1002 && m.text.includes('Администратор'));
+    assert(pingB && pingB.text.includes('tg://user?id=11') && !pingB.text.includes('tg://user?id=10') && !pingB.text.includes('@adminA'));
+
+    // 3. Admin A is NOT immune from moderation when rampaging in Chat B!
+    await moderation.assertTarget(-1002, 10);
+    const mutedA = await moderation.staffModerate({
+      explicit: true, isAdmin: true, isOwner: false, visibleUserIds: new Set([10]), isCurrent: () => true,
+      message: { chatId: -1002, userId: 11, messageId: 7, anonymous: false },
+    }, { action: 'mute', userId: 10, seconds: 600, reason: 'бушует в чужом чате' });
+    assert.equal(mutedA.muted, true);
+    assert.equal(muted.some((m) => m.chatId === -1002 && m.uid === 10), true);
+
+    // 4. Chat A's linked channel (-100777) is trusted in Chat A (-1001) and untrusted (L3) in Chat B (-1002)
+    await msgHandler({
+      message: {
+        chat: { id: -1001, type: 'supergroup' }, message_id: 8, date: Math.floor(Date.now() / 1000),
+        from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
+        sender_chat: { id: -100777, type: 'channel', title: 'Chat A Channel' }, text: 'тали тест канала А',
+      },
+    });
+    await msgHandler({
+      message: {
+        chat: { id: -1002, type: 'supergroup' }, message_id: 9, date: Math.floor(Date.now() / 1000),
+        from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
+        sender_chat: { id: -100777, type: 'channel', title: 'Chat A Channel' }, text: 'тали тест канала в Б',
+      },
+    });
+    await drain();
+    assert.equal(runs.at(-2).isAdmin, true);
+    assert.equal(runs.at(-1).isAdmin, false);
+
+    // 5. DM action cards & DM reports are strictly scoped to chats where the L2 admin is actually an admin
+    sent.length = 0;
+    reports.recordAction({ chatId: -1002, messageId: 3, targetUserId: 55, action: 'mute', category: 'spam', reason: 'secret chat B action' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sent.some((m) => m.chatId === 10), false, 'Chat A admin must NOT receive Chat B DM cards');
+    assert.equal(sent.some((m) => m.chatId === 11), true, 'Chat B admin SHOULD receive Chat B DM cards');
+    assert.equal(reports.queryActions({ allowedChatIds: new Set([-1001]) }).length, 0);
+
+    // 6. Moderator admin_database defaults reads to scope='both' (reading universal + own chat), isolates chat notes per chat, and blocks L2 writes to scope='universal'
+    notesDb.add({ scope: 'universal', actorId: 20, text: 'Global owner note' });
+    const modA = createAdminDatabaseTool({
+      notesDb, botMode: 'moderator', chatId: -1001, actorId: 10, isAdmin: true, isOwner: false,
+      run: { explicit: true, isCurrent: () => true },
+    });
+    await assert.rejects(
+      modA.execute('c1', { action: 'add', scope: 'universal', text: 'Chat A rule leaked to all' }),
+      /OWNER_IDS/i,
+    );
+    await modA.execute('c2', { action: 'add', scope: 'chat', text: 'Правило только для чата А' });
+    const modB = createAdminDatabaseTool({
+      notesDb, botMode: 'moderator', chatId: -1002, actorId: 11, isAdmin: true, isOwner: false,
+      run: { explicit: true, isCurrent: () => true },
+    });
+    const listedB = JSON.parse((await modB.execute('c3', { action: 'list' })).content[0].text);
+    assert.equal(listedB.scope, 'both');
+    assert.equal(listedB.chatNotes.length, 0, 'Chat B default moderator DB list must NOT see Chat A notes');
+    assert.equal(listedB.universalNotes.length, 1, 'Chat B default moderator DB list sees universal notes');
+    assert.equal(listedB.universalNotes[0].text, 'Global owner note');
+
+    await controller.stop();
+  } finally {
+    notesDb.close();
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

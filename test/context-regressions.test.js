@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ChatContext } from '../src/context.js';
+import { ChatContext, modelContext } from '../src/context.js';
 import { allowedPiTools, createPiTools } from '../src/pi-tools.js';
 
 test('username resolution is scoped, bounded and refuses ambiguous or superseded identities', () => {
@@ -37,4 +37,21 @@ test('a worker response cannot add capabilities the agent did not request', asyn
     },
   }), /invalid Pi session/);
   assert.equal(closed, true);
+});
+
+test('modelContext preserves forwarded flag and ChatContext monotonic append + throttled prune work accurately', () => {
+  let now = 10000;
+  const ctx = new ChatContext({ retentionMs: 10000, now: () => now });
+  ctx.add({ chatId: -1, messageId: 1, userId: 5, text: 'first', timestamp: now, revision: 1, forwarded: true });
+  ctx.add({ chatId: -1, messageId: 2, userId: 6, text: 'second', timestamp: now + 100, revision: 2, forwarded: false });
+  const modeled = modelContext(ctx.get(-1, { limit: 10 }));
+  assert.equal(modeled.length, 2);
+  assert.equal(modeled[0].forwarded, true);
+  assert.equal('forwarded' in modeled[1], false);
+
+  // Advance past retention of msg 1 (even if within 5s prune throttle, read returns only live rows)
+  now = 20050;
+  assert.deepEqual(ctx.get(-1, { limit: 10 }).map((m) => m.messageId), [2]);
+  now = 21000;
+  assert.deepEqual(ctx.get(-1, { limit: 10 }), []);
 });

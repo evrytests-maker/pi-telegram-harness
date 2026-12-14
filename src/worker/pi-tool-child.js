@@ -16,6 +16,19 @@ guardPiToolGroups();
 
 const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
 
+function bashUlimitPrelude() {
+  // RLIMIT_NPROC (-u) is accounted per Linux UID across all host processes.
+  // In production each session owns a unique UID (20000..60000), so -u 24 caps fork bombs safely;
+  // in explicit non-root shared-UID tests the host user's own test runner threads share the UID.
+  const sharedTest = process.env.PI_SHARED_UID_TEST === '1' && process.env.PI_PRODUCTION !== '1';
+  const parts = [];
+  if (!sharedTest) parts.push('ulimit -u 24 2>/dev/null || true');
+  parts.push('ulimit -f 32768 2>/dev/null || true');
+  parts.push('ulimit -t 15 2>/dev/null || true');
+  parts.push('ulimit -n 64 2>/dev/null || true');
+  return parts.join('; ');
+}
+
 function proxyEnvironment() {
   const env = {};
   for (const key of PROXY_ENV_KEYS) {
@@ -32,20 +45,58 @@ function cleanEnvironment(root) {
   };
 }
 
-function bashOperations({ root, defaultTimeoutMs, maxTimeoutMs }) {
+function sanitizeWorkspacePath(text, root) {
+  if (typeof text !== 'string') return text;
+  const prefix = root.endsWith('/') ? root : `${root}/`;
+  return text
+    .replaceAll(prefix, '')
+    .replace(/\/workspace\/pi-session-[^/\s:'"]+\/work\//g, '');
+}
+
+function sanitizeBashResult(result, root) {
+  if (!result || typeof result !== 'object') return result;
+  const sanitized = { ...result };
+  if (Array.isArray(result.content)) {
+    sanitized.content = result.content.map((item) => (
+      item && item.type === 'text' && typeof item.text === 'string'
+        ? { ...item, text: sanitizeWorkspacePath(item.text, root) }
+        : item
+    ));
+  }
+  if (result.details && typeof result.details === 'object') {
+    sanitized.details = { ...result.details };
+    if (typeof sanitized.details.fullOutputPath === 'string') {
+      sanitized.details.fullOutputPath = sanitizeWorkspacePath(sanitized.details.fullOutputPath, root);
+    }
+  }
+  if (result.structuredContent && typeof result.structuredContent === 'object') {
+    sanitized.structuredContent = { ...result.structuredContent };
+    if (typeof sanitized.structuredContent.full_output_path === 'string') {
+      sanitized.structuredContent.full_output_path = sanitizeWorkspacePath(sanitized.structuredContent.full_output_path, root);
+    }
+  }
+  return sanitized;
+}
+
+function bashOperations({ defaultTimeoutMs, maxTimeoutMs }) {
   return {
-    exec: (command, cwd, { onData, signal, timeout }) => new Promise((resolvePromise, reject) => {
+    exec: (command, cwd, { onData, signal, timeout, env }) => new Promise((resolvePromise, reject) => {
       if (signal?.aborted) return reject(new Error('aborted'));
       const requested = timeout === undefined ? defaultTimeoutMs : Number(timeout) * 1000;
       if (!Number.isFinite(requested) || requested <= 0) return reject(new Error('Invalid bash timeout'));
       const timeoutMs = Math.min(requested, maxTimeoutMs);
-      const child = spawn('/bin/bash', ['-c', command], {
-        cwd, env: cleanEnvironment(cwd), detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      const wrappedCommand = `${bashUlimitPrelude()}\n${command}`;
+      const child = spawn('/bin/bash', ['-c', wrappedCommand], {
+        cwd, env: env ?? cleanEnvironment(cwd), detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       });
       let settled = false;
       let bytes = 0;
       let timer;
-      const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already exited */ } };
+      const kill = () => {
+        if (child.pid) {
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already exited */ }
+        }
+      };
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); };
       const fail = (error) => {
         if (settled) return;
@@ -71,6 +122,28 @@ function bashOperations({ root, defaultTimeoutMs, maxTimeoutMs }) {
   };
 }
 
+function createSanitizedBashTool(root, options) {
+  const base = createBashTool(root, {
+    exposeSessionEnvironment: false,
+    spawnHook: ({ command }) => ({ command, cwd: root, env: cleanEnvironment(root) }),
+    operations: bashOperations(options),
+  });
+  return {
+    ...base,
+    async execute(toolCallId, args, signal, onUpdate) {
+      try {
+        const result = await base.execute(toolCallId, args, signal, onUpdate);
+        return sanitizeBashResult(result, root);
+      } catch (error) {
+        if (error instanceof Error && typeof error.message === 'string') {
+          error.message = sanitizeWorkspacePath(error.message, root);
+        }
+        throw error;
+      }
+    },
+  };
+}
+
 function createTool(name, options) {
   const { root, maxFileBytes } = options;
   const read = (path) => secureReadFile(root, path, maxFileBytes);
@@ -86,11 +159,7 @@ function createTool(name, options) {
     case 'edit': return createEditTool(root, { operations: {
       access: (path) => secureAccess(root, path, constants.R_OK | constants.W_OK), readFile: read, writeFile: write,
     } });
-    case 'bash': return createBashTool(root, {
-      exposeSessionEnvironment: false,
-      spawnHook: ({ command }) => ({ command, cwd: root, env: cleanEnvironment(root) }),
-      operations: bashOperations(options),
-    });
+    case 'bash': return createSanitizedBashTool(root, options);
     case 'grep': return createSecureGrepTool(root, maxFileBytes, options.searchPath);
     case 'find': return createSecureFindTool(root, options.searchPath);
     case 'ls': return createLsTool(root, { operations: {

@@ -1,12 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai';
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
+import { getBuiltinModel, getBuiltinModels, getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
-import { createModelRuntime } from './agent.js';
+import { redactSecrets } from './stream.js';
 
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+const MAX_MODEL_OUTPUT_TOKENS = 262144;
 
 const CANONICAL_CATALOG_PROVIDERS = [
   'openai', 'anthropic', 'google', 'kimi-coding', 'zai', 'deepseek',
@@ -17,7 +19,7 @@ const CANONICAL_CATALOG_PROVIDERS = [
 let _builtinCatalogCache = null;
 function getBuiltinCatalogModels() {
   if (!_builtinCatalogCache) {
-    _builtinCatalogCache = builtinModels().getModels();
+    _builtinCatalogCache = getBuiltinProviders().flatMap((provider) => getBuiltinModels(provider));
   }
   return _builtinCatalogCache;
 }
@@ -27,9 +29,32 @@ function catalogProviderRank(provider) {
   return idx >= 0 ? idx : CANONICAL_CATALOG_PROVIDERS.length;
 }
 
-function modelHasExtendedThinking(map) {
-  if (!map || typeof map !== 'object') return false;
-  return Boolean((typeof map.xhigh === 'string' && map.xhigh) || (typeof map.max === 'string' && map.max));
+function stripJsonc(input) {
+  const noBom = String(input || '').replace(/^\uFEFF/, '');
+  const withoutComments = noBom.replace(
+    /"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    (match) => (match[0] === '"' ? match : ''),
+  );
+  return withoutComments.replace(
+    /"(?:\\.|[^"\\])*"|,(\s*[}\]])/g,
+    (match, tail) => (match[0] === '"' ? match : tail),
+  );
+}
+
+const SECRET_LIKE_NAME_RE = /\b(?:sk-[a-z0-9_-]{12,}|sk-ant-[a-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+\S{8,})\b|\b\d{6,12}:[A-Za-z0-9_-]{20,}\b/i;
+
+function sanitizeModelDisplayName(raw) {
+  const cleaned = String(raw || '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
+function looksLikeSecret(value) {
+  if (!value) return false;
+  if (SECRET_LIKE_NAME_RE.test(value)) return true;
+  return redactSecrets(value) !== value;
 }
 
 /**
@@ -39,8 +64,24 @@ function modelHasExtendedThinking(map) {
  */
 export function resolvePiCatalogThinking(providerId, modelId, api = '') {
   const pid = String(providerId || '').trim().toLowerCase();
-  const mid = String(modelId || '').trim().toLowerCase();
+  const rawMid = String(modelId || '').trim();
+  const mid = rawMid.toLowerCase();
   if (!mid) return null;
+
+  const toResult = (entry) => ({
+    thinkingLevelMap: { ...entry.thinkingLevelMap },
+    forceAdaptiveThinking: Boolean(
+      api === 'anthropic-messages' && entry.compat?.forceAdaptiveThinking === true,
+    ),
+    source: `${entry.provider}/${entry.id}`,
+  });
+
+  // 1. Exact provider + modelId match in Pi catalog (O(1) static lookup first)
+  const direct = pid ? getBuiltinModel(pid, rawMid) : undefined;
+  if (direct?.reasoning && direct.thinkingLevelMap && Object.keys(direct.thinkingLevelMap).length > 0) {
+    return toResult(direct);
+  }
+
   const catalog = getBuiltinCatalogModels();
 
   const pickBest = (candidates) => {
@@ -53,27 +94,12 @@ export function resolvePiCatalogThinking(providerId, modelId, api = '') {
       if (apiDiff !== 0) return apiDiff;
       return b.id.localeCompare(a.id, undefined, { numeric: true });
     });
-    return {
-      thinkingLevelMap: { ...withMap[0].thinkingLevelMap },
-      forceAdaptiveThinking: Boolean(
-        api === 'anthropic-messages'
-        && (withMap[0].compat?.forceAdaptiveThinking === true || modelHasExtendedThinking(withMap[0].thinkingLevelMap)),
-      ),
-      source: `${withMap[0].provider}/${withMap[0].id}`,
-    };
+    return toResult(withMap[0]);
   };
 
-  // 1. Exact provider + modelId match in Pi catalog (e.g. kimi-coding/k3.1-pro)
   const exactProv = catalog.find((m) => m.provider.toLowerCase() === pid && m.id.toLowerCase() === mid);
   if (exactProv?.reasoning && exactProv.thinkingLevelMap) {
-    return {
-      thinkingLevelMap: { ...exactProv.thinkingLevelMap },
-      forceAdaptiveThinking: Boolean(
-        api === 'anthropic-messages'
-        && (exactProv.compat?.forceAdaptiveThinking === true || modelHasExtendedThinking(exactProv.thinkingLevelMap)),
-      ),
-      source: `${exactProv.provider}/${exactProv.id}`,
-    };
+    return toResult(exactProv);
   }
 
   // 2. Exact modelId (or provider-prefixed suffix /<id> or .<id>) across Pi's canonical catalog
@@ -114,7 +140,7 @@ export const DEFAULT_SESSION_SETTINGS = {
 
 const SESSION_SETTING_FIELDS = Object.keys(DEFAULT_SESSION_SETTINGS);
 const SENSITIVE_PENDING_FIELDS = new Set();
-const ALLOWED_ASK_FIELDS = new Set(['m_ctx', 'm_max', 'm_name', 'ctx_tokens', 'ctx_turns', 'ctx_idle', 'add_access']);
+const ALLOWED_ASK_FIELDS = new Set(['ctx_tokens', 'ctx_turns', 'ctx_idle', 'add_access', 'add_wl_group', 'add_wl_dm']);
 const ACCESS_LEVEL_NAMES = {
   1: 'Владелец',
   2: 'Админ',
@@ -127,6 +153,10 @@ const SHORT_API_LABELS = {
 };
 const MODELS_PAGE_SIZE = 6;
 const ACCESS_PAGE_SIZE = 6;
+const WHITELIST_PAGE_SIZE = 6;
+const UI_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const UI_TOKEN_MAX_ENTRIES = 2000;
+const UI_TOKEN_ID_RE = /^[a-f0-9]{8,16}$/;
 
 function parseCompactInt(val) {
   const s = String(val || '').trim();
@@ -160,7 +190,8 @@ function sameBaseEndpoint(a, b) {
  * and active model/thinking selection in settings.json.
  */
 export class PiModelManager {
-  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, accessPath, runtime, settings, fallback, healthMonitor = null }) {
+  constructor({ config, dir, modelsPath, authPath, sessionSettingsPath, accessPath, tokensPath = null, runtime, settings, healthMonitor = null, logger = null, ephemeralDir = null, now = Date.now }) {
+    const tokenFileName = config?.BOT_MODE === 'universal' ? 'ui-tokens-universal.json' : 'ui-tokens.json';
     Object.assign(this, {
       config,
       dir,
@@ -168,21 +199,37 @@ export class PiModelManager {
       authPath,
       sessionSettingsPath: sessionSettingsPath || (dir ? join(dir, 'session-settings.json') : null),
       accessPath: accessPath || (dir ? join(dir, 'access-ids.json') : null),
+      tokensPath: tokensPath || (dir ? join(dir, tokenFileName) : null),
       runtime,
       settings,
-      fallback,
       healthMonitor,
+      logger,
     });
-    this.tokens = new Map();
+    this.now = typeof now === 'function' ? now : Date.now;
+    this._ephemeralDir = ephemeralDir || null;
+    this._closed = false;
+    this._tokensDirty = false;
+    this._tokensFlushQueued = false;
+    this.tokens = this._loadTokensJson();
     this.pendingInputs = new Map();
     this._sessionSettings = null;
     this._accessEntries = null;
+    this._whitelistGroups = null;
+    this._whitelistDm = null;
+    this._accessFileSig = null;
+    const baseAllowedChats = new Set(config?.allowedChats || []);
+    const baseAllowedDmIds = new Set([
+      ...(config?.allowedDmIds || []),
+      ...[...baseAllowedChats].filter((id) => Number.isSafeInteger(id) && id > 0),
+    ]);
     this._baseAccess = {
       ownerIds: new Set(config?.ownerIds || []),
       adminIds: new Set(config?.adminIds || []),
       sandboxIds: new Set(config?.sandboxIds || []),
       adminSenderChatIds: new Set(config?.adminSenderChatIds || []),
       staffIds: new Set(config?.staffIds || []),
+      allowedChats: baseAllowedChats,
+      allowedDmIds: baseAllowedDmIds,
     };
     this._modelsWriteTail = Promise.resolve();
   }
@@ -193,92 +240,259 @@ export class PiModelManager {
     return op;
   }
 
+  _writeFileAtomic(filePath, content) {
+    const targetDir = dirname(filePath);
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const base = filePath.split(/[\\/]/).pop() || 'file.json';
+    const tmpPath = join(targetDir, `.${base}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+    try {
+      writeFileSync(tmpPath, content, { mode: 0o600 });
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, filePath);
+    } catch (err) {
+      try { unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+  }
+
+  _loadTokensJson() {
+    const map = new Map();
+    if (!this.tokensPath || !existsSync(this.tokensPath)) return map;
+    try {
+      const parsed = JSON.parse(readFileSync(this.tokensPath, 'utf8'));
+      const raw = parsed?.tokens && typeof parsed.tokens === 'object' && !Array.isArray(parsed.tokens)
+        ? parsed.tokens
+        : {};
+      const now = this.now();
+      const live = [];
+      for (const [id, entry] of Object.entries(raw)) {
+        if (!UI_TOKEN_ID_RE.test(id) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const ts = Number(entry.ts);
+        if (!Number.isFinite(ts) || now - ts > UI_TOKEN_TTL_MS) continue;
+        live.push([id, { ...entry, ts }]);
+      }
+      live.sort((a, b) => a[1].ts - b[1].ts);
+      for (const [id, entry] of live.slice(-UI_TOKEN_MAX_ENTRIES)) {
+        map.set(id, entry);
+      }
+    } catch (err) {
+      this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 200) }, 'Failed to load persisted UI tokens');
+    }
+    return map;
+  }
+
+  _pruneTokens(now = this.now()) {
+    for (const [id, entry] of this.tokens) {
+      if (!entry || !Number.isFinite(entry.ts) || now - entry.ts > UI_TOKEN_TTL_MS) {
+        this.tokens.delete(id);
+      }
+    }
+    while (this.tokens.size > UI_TOKEN_MAX_ENTRIES) {
+      this.tokens.delete(this.tokens.keys().next().value);
+    }
+  }
+
+  flushTokens() {
+    this._persistTokensNow();
+  }
+
+  _persistTokensNow() {
+    if (!this._tokensDirty || !this.tokensPath || this._closed) return;
+    const targetDir = dirname(this.tokensPath);
+    if (!existsSync(targetDir)) {
+      this._tokensDirty = false;
+      return;
+    }
+    this._tokensDirty = false;
+    try {
+      this._pruneTokens();
+      const tokens = {};
+      for (const [id, entry] of this.tokens) tokens[id] = entry;
+      this._writeFileAtomic(this.tokensPath, `${JSON.stringify({ tokens })}\n`);
+    } catch (err) {
+      this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 200) }, 'Failed to persist UI tokens');
+    }
+  }
+
+  _scheduleTokensPersist() {
+    if (!this.tokensPath || this._closed) return;
+    this._tokensDirty = true;
+    if (this._tokensFlushQueued) return;
+    this._tokensFlushQueued = true;
+    queueMicrotask(() => {
+      this._tokensFlushQueued = false;
+      this._persistTokensNow();
+    });
+  }
+
+  _logRuntimeAndSettingsErrors() {
+    const runtimeErr = this.runtime?.getError?.();
+    if (runtimeErr) {
+      this.logger?.warn?.({ err: redactSecrets(String(runtimeErr)).slice(0, 400) }, 'Pi ModelRuntime reported configuration/availability errors');
+    }
+    const settingsErrors = this.settings?.drainErrors?.() || [];
+    for (const se of settingsErrors) {
+      this.logger?.warn?.(
+        {
+          scope: se?.scope,
+          path: se?.path,
+          err: redactSecrets(se?.error?.message || String(se?.error || 'unknown')).slice(0, 300),
+        },
+        'Pi SettingsManager reported an error',
+      );
+    }
+  }
+
+  async settleCredentialWrites() {
+    await this.runtime?.settleCredentialWrites?.();
+  }
+
+  close() {
+    if (!this._ephemeralDir && this._tokensDirty) {
+      this._persistTokensNow();
+    }
+    this._closed = true;
+    if (this._ephemeralDir) {
+      try { rmSync(this._ephemeralDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      this._ephemeralDir = null;
+    }
+  }
+
   setHealthMonitor(monitor) {
     this.healthMonitor = monitor || null;
   }
 
-  _tok(payload) {
-    const id = randomBytes(4).toString('hex');
-    this.tokens.set(id, { ...payload, ts: Date.now() });
-    while (this.tokens.size > 400) this.tokens.delete(this.tokens.keys().next().value);
+  _tok(payload, scope = null) {
+    const id = randomBytes(8).toString('hex');
+    const bound = {};
+    if (scope && Number.isSafeInteger(scope.chatId)) bound.chatId = scope.chatId;
+    if (scope && Number.isSafeInteger(scope.userId)) bound.userId = scope.userId;
+    const now = this.now();
+    this.tokens.set(id, { ...payload, ...bound, ts: now });
+    this._pruneTokens(now);
+    this._scheduleTokensPersist();
     return `mdl:${id}`;
   }
 
-  _resolveTok(id) {
+  _resolveTok(id, { chatId = null, userId = null } = {}) {
     const entry = this.tokens.get(id);
-    if (!entry || Date.now() - entry.ts > 3600000) return null;
+    if (!entry) return null;
+    const now = this.now();
+    if (!Number.isFinite(entry.ts) || now - entry.ts > UI_TOKEN_TTL_MS) {
+      this.tokens.delete(id);
+      this._scheduleTokensPersist();
+      return null;
+    }
+    if (Number.isSafeInteger(entry.chatId) && Number.isSafeInteger(chatId) && entry.chatId !== chatId) return null;
+    if (Number.isSafeInteger(entry.userId) && Number.isSafeInteger(userId) && entry.userId !== userId) return null;
+    entry.ts = now;
+    this.tokens.delete(id);
+    this.tokens.set(id, entry);
+    this._scheduleTokensPersist();
     return entry;
   }
 
-  getCallbackOp(tokenId) {
-    return this._resolveTok(tokenId)?.op || null;
+  getCallbackOp(tokenId, scope = {}) {
+    return this._resolveTok(tokenId, scope)?.op || null;
   }
 
-  static async create(config) {
-    const dir = resolve(config.PI_AGENT_DIR || join(dirname(config.DATABASE_PATH || './data/moderation.sqlite'), 'pi'));
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const modelsPath = join(dir, 'models.json');
-    const authPath = join(dir, 'auth.json');
-    const runtime = await ModelRuntime.create({ modelsPath, authPath, refreshOnCreate: false });
-    await runtime.refresh({ allowNetwork: false });
-    const settings = SettingsManager.create(dir, dir);
-    const fallback = createModelRuntime(config);
-    const manager = new PiModelManager({ config, dir, modelsPath, authPath, runtime, settings, fallback });
-    manager._loadAndSyncAccess();
-    await manager._registerEnvFallback({ migrateLegacyVision: true });
-    return manager;
+  static async create(config, { logger = null, now = Date.now } = {}) {
+    let ephemeralDir = null;
+    let dir;
+    const configuredPiDir = typeof config?.PI_AGENT_DIR === 'string' ? config.PI_AGENT_DIR.trim() : '';
+    if (configuredPiDir) {
+      dir = resolve(configuredPiDir);
+    } else if (config.DATABASE_PATH === ':memory:') {
+      ephemeralDir = mkdtempSync(join(tmpdir(), 'pi-agent-'));
+      dir = ephemeralDir;
+    } else {
+      dir = resolve(join(dirname(config.DATABASE_PATH || './data/moderation.sqlite'), 'pi'));
+    }
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const modelsPath = join(dir, 'models.json');
+      const authPath = join(dir, 'auth.json');
+      const runtime = await ModelRuntime.create({ modelsPath, authPath, refreshOnCreate: false });
+      await runtime.refresh({ allowNetwork: false });
+      const settings = SettingsManager.create(dir, dir, { projectTrusted: false });
+      const manager = new PiModelManager({ config, dir, modelsPath, authPath, runtime, settings, logger, ephemeralDir, now });
+      manager._loadAndSyncAccess();
+      await manager._registerEnvFallback({ migrateLegacyVision: true });
+      manager._logRuntimeAndSettingsErrors();
+      return manager;
+    } catch (err) {
+      if (ephemeralDir) {
+        try { rmSync(ephemeralDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      throw err;
+    }
   }
 
   async _registerEnvFallback({ migrateLegacyVision = false } = {}) {
+    return this._withModelsLock(() => this._registerEnvFallbackUnlocked({ migrateLegacyVision }));
+  }
+
+  async _registerEnvFallbackUnlocked({ migrateLegacyVision = false } = {}) {
     const c = this.config;
-    const raw = this.readModelsJson();
+    let raw = { providers: {} };
+    let canRepairFile = true;
+    try {
+      raw = this.readModelsJson();
+    } catch (err) {
+      canRepairFile = false;
+      this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 300) }, 'Skipping models.json repair due to parse error');
+    }
     // Auto-heal anthropic-messages providers whose baseUrl still ends with /v1 (Anthropic SDK appends /v1/messages),
     // upgrade legacy custom models with text-only input so multimodal vision works out of the box,
     // and inherit Pi built-in catalog thinkingLevelMap for known catalog models on custom/proxy providers.
     let repaired = false;
-    for (const [pid, prov] of Object.entries(raw.providers || {})) {
-      if (prov?.api === 'anthropic-messages' && typeof prov.baseUrl === 'string') {
-        const normalized = normalizeBaseUrl(prov.baseUrl, 'anthropic-messages');
-        if (normalized && normalized !== prov.baseUrl) {
-          prov.baseUrl = normalized;
-          repaired = true;
-        }
-      }
-      if (migrateLegacyVision && Array.isArray(prov?.models)) {
-        for (const m of prov.models) {
-          if (!m) continue;
-          if (!Array.isArray(m.input) || (m.input.length === 1 && m.input[0] === 'text')) {
-            m.input = ['text', 'image'];
+    if (canRepairFile) {
+      for (const [pid, prov] of Object.entries(raw.providers || {})) {
+        if (prov?.api === 'anthropic-messages' && typeof prov.baseUrl === 'string') {
+          const normalized = normalizeBaseUrl(prov.baseUrl, 'anthropic-messages');
+          if (normalized && normalized !== prov.baseUrl) {
+            prov.baseUrl = normalized;
             repaired = true;
           }
-          const effectiveApi = m.api || prov.api || '';
-          if (m.reasoning && !m.thinkingLevelMap) {
-            const cat = resolvePiCatalogThinking(pid, m.id, effectiveApi);
-            if (cat?.thinkingLevelMap) {
-              m.thinkingLevelMap = cat.thinkingLevelMap;
-              if (cat.forceAdaptiveThinking && m.compat?.forceAdaptiveThinking !== true) {
-                m.compat = { ...(m.compat && typeof m.compat === 'object' ? m.compat : {}), forceAdaptiveThinking: true };
-              }
+        }
+        if (migrateLegacyVision && Array.isArray(prov?.models)) {
+          for (const m of prov.models) {
+            if (!m) continue;
+            if (!Array.isArray(m.input) || (m.input.length === 1 && m.input[0] === 'text')) {
+              m.input = ['text', 'image'];
               repaired = true;
             }
-          } else if (m.reasoning && effectiveApi === 'anthropic-messages' && modelHasExtendedThinking(m.thinkingLevelMap) && m.compat?.forceAdaptiveThinking !== true) {
-            m.compat = { ...(m.compat && typeof m.compat === 'object' ? m.compat : {}), forceAdaptiveThinking: true };
-            repaired = true;
+            const effectiveApi = m.api || prov.api || '';
+            if (m.reasoning && !m.thinkingLevelMap) {
+              const cat = resolvePiCatalogThinking(pid, m.id, effectiveApi);
+              if (cat?.thinkingLevelMap) {
+                m.thinkingLevelMap = cat.thinkingLevelMap;
+                if (cat.forceAdaptiveThinking && m.compat?.forceAdaptiveThinking !== true) {
+                  m.compat = { ...(m.compat && typeof m.compat === 'object' ? m.compat : {}), forceAdaptiveThinking: true };
+                }
+                repaired = true;
+              }
+            } else if (m.reasoning && effectiveApi === 'anthropic-messages' && m.compat?.forceAdaptiveThinking !== true) {
+              const cat = resolvePiCatalogThinking(pid, m.id, effectiveApi);
+              if (cat?.forceAdaptiveThinking) {
+                m.compat = { ...(m.compat && typeof m.compat === 'object' ? m.compat : {}), forceAdaptiveThinking: true };
+                repaired = true;
+              }
+            }
           }
         }
       }
-    }
-    if (repaired) {
-      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-      writeFileSync(this.modelsPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
-      await this.runtime.refresh({ allowNetwork: false });
+      if (repaired) {
+        this._writeFileAtomic(this.modelsPath, `${JSON.stringify(raw, null, 2)}\n`);
+        await this.runtime.refresh({ allowNetwork: false });
+      }
     }
     if (c.LLM_BASE_URL) {
       const envUrl = normalizeBaseUrl(c.LLM_BASE_URL, c.LLM_API);
       let matchedProviderWithModel = false;
       for (const [pid, prov] of Object.entries(raw.providers || {})) {
         if (sameBaseEndpoint(prov?.baseUrl, envUrl)) {
-          if (!prov.apiKey && c.LLM_API_KEY) {
+          if (!this.runtime.hasConfiguredAuth(pid) && c.LLM_API_KEY) {
             await this.runtime.setRuntimeApiKey(pid, c.LLM_API_KEY).catch(() => {});
           }
           if (this.runtime.getModel(pid, c.LLM_MODEL)) matchedProviderWithModel = true;
@@ -299,7 +513,7 @@ export class PiModelManager {
             ...(Object.keys(c.llmCompat || {}).length ? { compat: c.llmCompat } : {}),
           }],
         });
-      } else if (!raw.providers?.custom && matchedProviderWithModel) {
+      } else if (!raw.providers?.custom && matchedProviderWithModel && this.runtime.getRegisteredProviderConfig?.('custom')) {
         this.runtime.unregisterProvider?.('custom');
       }
     } else if (c.LLM_PROVIDER && c.LLM_API_KEY && !this.runtime.hasConfiguredAuth(c.LLM_PROVIDER)) {
@@ -309,18 +523,38 @@ export class PiModelManager {
 
   readModelsJson() {
     if (!existsSync(this.modelsPath)) return { providers: {} };
+    const rawText = readFileSync(this.modelsPath, 'utf8');
+    if (!rawText.replace(/^\uFEFF/, '').trim()) return { providers: {} };
+    let parsed;
     try {
-      const parsed = JSON.parse(readFileSync(this.modelsPath, 'utf8'));
-      return parsed && typeof parsed === 'object' && parsed.providers && typeof parsed.providers === 'object'
-        ? parsed : { providers: {} };
-    } catch { return { providers: {} }; }
+      parsed = JSON.parse(stripJsonc(rawText));
+    } catch (err) {
+      throw new Error(`Failed to parse models.json (${this.modelsPath}): ${err?.message || String(err)}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Invalid models.json (${this.modelsPath}): expected top-level JSON object`);
+    }
+    if (parsed.providers !== undefined && (!parsed.providers || typeof parsed.providers !== 'object' || Array.isArray(parsed.providers))) {
+      throw new Error(`Invalid models.json (${this.modelsPath}): "providers" must be an object`);
+    }
+    if (!parsed.providers) parsed.providers = {};
+    return parsed;
+  }
+
+  _readModelsJsonSafe() {
+    try {
+      return this.readModelsJson();
+    } catch (err) {
+      this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 300) }, 'Failed to read models.json');
+      return { providers: {} };
+    }
   }
 
   async _writeModelsJsonUnlocked(data) {
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    writeFileSync(this.modelsPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+    this._writeFileAtomic(this.modelsPath, `${JSON.stringify(data, null, 2)}\n`);
     await this.runtime.refresh({ allowNetwork: false });
-    await this._registerEnvFallback();
+    await this._registerEnvFallbackUnlocked();
+    this._logRuntimeAndSettingsErrors();
   }
 
   async writeModelsJson(data) {
@@ -335,16 +569,28 @@ export class PiModelManager {
     this._accessEntries = null;
     this._loadAndSyncAccess();
     await this._registerEnvFallback();
+    this._logRuntimeAndSettingsErrors();
   }
 
-  _readAccessJson() {
-    if (!this.accessPath || !existsSync(this.accessPath)) return new Map();
+  _accessStatSig() {
+    if (!this.accessPath) return 'none';
+    try {
+      const st = statSync(this.accessPath);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  _readAccessState() {
+    const empty = { entries: new Map(), whitelistGroups: new Map(), whitelistDm: new Map() };
+    if (!this.accessPath || !existsSync(this.accessPath)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(this.accessPath, 'utf8'));
       const raw = parsed?.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)
         ? parsed.entries
         : {};
-      const map = new Map();
+      const entries = new Map();
       for (const [idStr, item] of Object.entries(raw)) {
         if (!/^-?\d+$/.test(idStr)) continue;
         const id = Number(idStr);
@@ -353,33 +599,81 @@ export class PiModelManager {
         if (![1, 2].includes(level)) continue;
         if (id < 0 && level !== 2) continue;
         const updatedAt = Number.isFinite(item?.updatedAt) ? Number(item.updatedAt) : Date.now();
-        map.set(id, { level, updatedAt });
+        entries.set(id, { level, updatedAt });
       }
-      return map;
+      const parseIdMap = (obj, pattern, validFn) => {
+        const out = new Map();
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+        for (const [idStr, item] of Object.entries(obj)) {
+          if (!pattern.test(idStr)) continue;
+          const id = Number(idStr);
+          if (!Number.isSafeInteger(id) || !validFn(id)) continue;
+          const updatedAt = Number.isFinite(item?.updatedAt) ? Number(item.updatedAt) : Date.now();
+          out.set(id, { updatedAt });
+        }
+        return out;
+      };
+      const whitelistGroups = parseIdMap(parsed?.whitelistGroups, /^-\d+$/, (id) => id < 0);
+      const whitelistDm = parseIdMap(parsed?.whitelistDm, /^\d+$/, (id) => id > 0);
+      return { entries, whitelistGroups, whitelistDm };
     } catch {
-      return new Map();
+      return empty;
     }
   }
 
-  _writeAccessJson(map) {
+  _readAccessJson() {
+    return this._readAccessState().entries;
+  }
+
+  _writeAccessJson(map, wlGroups = this._getWhitelistGroupsMap(), wlDm = this._getWhitelistDmMap()) {
     if (!this.accessPath) return;
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const entries = {};
-    for (const [id, item] of [...map.entries()].sort((a, b) => a[0] - b[0])) {
-      entries[String(id)] = { level: item.level, updatedAt: item.updatedAt };
-    }
-    writeFileSync(this.accessPath, `${JSON.stringify({ entries }, null, 2)}\n`, { mode: 0o600 });
-    chmodSync(this.accessPath, 0o600);
+    const serializeMap = (src, pick) => {
+      const obj = {};
+      for (const [id, item] of [...(src?.entries?.() || [])].sort((a, b) => a[0] - b[0])) {
+        obj[String(id)] = pick(item);
+      }
+      return obj;
+    };
+    const payload = {
+      entries: serializeMap(map, (item) => ({ level: item.level, updatedAt: item.updatedAt })),
+      whitelistGroups: serializeMap(wlGroups, (item) => ({ updatedAt: item.updatedAt })),
+      whitelistDm: serializeMap(wlDm, (item) => ({ updatedAt: item.updatedAt })),
+    };
+    this._writeFileAtomic(this.accessPath, `${JSON.stringify(payload, null, 2)}\n`);
+    this._accessFileSig = this._accessStatSig();
   }
 
   _getAccessMap() {
-    if (!this._accessEntries) this._accessEntries = this._readAccessJson();
+    if (!this._accessEntries) this._accessEntries = this._readAccessState().entries;
     return this._accessEntries;
   }
 
+  _getWhitelistGroupsMap() {
+    if (!this._whitelistGroups) this._whitelistGroups = this._readAccessState().whitelistGroups;
+    return this._whitelistGroups;
+  }
+
+  _getWhitelistDmMap() {
+    if (!this._whitelistDm) this._whitelistDm = this._readAccessState().whitelistDm;
+    return this._whitelistDm;
+  }
+
   _loadAndSyncAccess() {
-    this._accessEntries = this._readAccessJson();
+    const state = this._readAccessState();
+    this._accessEntries = state.entries;
+    this._whitelistGroups = state.whitelistGroups;
+    this._whitelistDm = state.whitelistDm;
+    this._accessFileSig = this._accessStatSig();
     this.syncAccessToConfig();
+  }
+
+  /** Reloads dynamic L1/L2 access levels and whitelists if another process modified access-ids.json. */
+  syncAccessIfChanged() {
+    if (!this.accessPath) return false;
+    const sig = this._accessStatSig();
+    if (sig === this._accessFileSig) return false;
+    this._loadAndSyncAccess();
+    return true;
   }
 
   syncAccessToConfig() {
@@ -394,18 +688,24 @@ export class PiModelManager {
     const sandboxIds = ensureSet('sandboxIds');
     const adminSenderChatIds = ensureSet('adminSenderChatIds');
     const staffIds = ensureSet('staffIds');
+    const allowedChats = ensureSet('allowedChats');
+    const allowedDmIds = ensureSet('allowedDmIds');
 
     ownerIds.clear();
     adminIds.clear();
     sandboxIds.clear();
     adminSenderChatIds.clear();
     staffIds.clear();
+    allowedChats.clear();
+    allowedDmIds.clear();
 
     for (const id of this._baseAccess.ownerIds) ownerIds.add(id);
     for (const id of this._baseAccess.adminIds) adminIds.add(id);
     for (const id of this._baseAccess.sandboxIds) sandboxIds.add(id);
     for (const id of this._baseAccess.adminSenderChatIds) adminSenderChatIds.add(id);
     for (const id of this._baseAccess.staffIds) staffIds.add(id);
+    for (const id of this._baseAccess.allowedChats) allowedChats.add(id);
+    for (const id of this._baseAccess.allowedDmIds) allowedDmIds.add(id);
 
     for (const [id, entry] of this._getAccessMap().entries()) {
       if (entry.level === 1 && id > 0) {
@@ -419,6 +719,8 @@ export class PiModelManager {
         sandboxIds.add(id);
       }
     }
+    for (const id of this._getWhitelistGroupsMap().keys()) allowedChats.add(id);
+    for (const id of this._getWhitelistDmMap().keys()) allowedDmIds.add(id);
   }
 
   _getEnvAccessLevel(id) {
@@ -428,6 +730,7 @@ export class PiModelManager {
   }
 
   getEffectiveAccessLevel(rawId) {
+    this.syncAccessIfChanged();
     const id = Number(rawId);
     const envLevel = this._getEnvAccessLevel(id);
     const dynamic = this._getAccessMap().get(id) || null;
@@ -438,6 +741,7 @@ export class PiModelManager {
   }
 
   listAccessEntries() {
+    this.syncAccessIfChanged();
     const map = this._getAccessMap();
     return [...map.entries()]
       .map(([id, item]) => ({
@@ -450,6 +754,7 @@ export class PiModelManager {
   }
 
   setAccessLevel(rawId, rawLevel) {
+    this.syncAccessIfChanged();
     const id = Number(rawId);
     const level = Number(rawLevel);
     if (!Number.isSafeInteger(id) || id === 0) {
@@ -489,6 +794,96 @@ export class PiModelManager {
     return this.setAccessLevel(rawId, 3);
   }
 
+  _setWhitelistEntry(kind, rawId, present) {
+    this.syncAccessIfChanged();
+    const id = Number(rawId);
+    const isGroup = kind === 'group';
+    if (isGroup) {
+      if (!Number.isSafeInteger(id) || id >= 0) {
+        throw new Error('Для группы укажите отрицательный Telegram Chat ID (например, -1001234567890).');
+      }
+    } else if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new Error('Для ЛС укажите положительный Telegram User ID (> 0).');
+    }
+    const baseSet = isGroup ? this._baseAccess.allowedChats : this._baseAccess.allowedDmIds;
+    const dynMap = isGroup ? this._getWhitelistGroupsMap() : this._getWhitelistDmMap();
+    const envVar = isGroup ? 'ALLOWED_CHAT_IDS' : 'ALLOWED_DM_IDS';
+    const label = isGroup ? 'Группа' : 'Пользователь';
+    if (present) {
+      if (baseSet.has(id)) {
+        return { id, added: false, source: 'env' };
+      }
+      if (dynMap.has(id)) {
+        return { id, added: false, source: 'dynamic' };
+      }
+      dynMap.set(id, { updatedAt: Date.now() });
+      this._writeAccessJson(this._getAccessMap());
+      this.syncAccessToConfig();
+      return { id, added: true, source: 'dynamic' };
+    }
+    const had = dynMap.delete(id);
+    if (!had && baseSet.has(id)) {
+      throw new Error(`${label} ${id} задан в .env (${envVar}) — убрать его можно только в .env.`);
+    }
+    if (had) {
+      this._writeAccessJson(this._getAccessMap());
+      this.syncAccessToConfig();
+    }
+    return { id, removed: had };
+  }
+
+  addWhitelistGroup(rawId) {
+    return this._setWhitelistEntry('group', rawId, true);
+  }
+
+  removeWhitelistGroup(rawId) {
+    return this._setWhitelistEntry('group', rawId, false);
+  }
+
+  addWhitelistDm(rawId) {
+    return this._setWhitelistEntry('dm', rawId, true);
+  }
+
+  removeWhitelistDm(rawId) {
+    return this._setWhitelistEntry('dm', rawId, false);
+  }
+
+  listWhitelist() {
+    this.syncAccessIfChanged();
+    const buildEntries = (baseSet, dynMap, filterFn) => {
+      const seen = new Map();
+      let envCount = 0;
+      let dynamicCount = 0;
+      for (const [id, item] of dynMap.entries()) {
+        if (!filterFn(id)) continue;
+        seen.set(id, { id, source: 'dynamic', updatedAt: item.updatedAt });
+        dynamicCount += 1;
+      }
+      for (const id of baseSet) {
+        if (!filterFn(id)) continue;
+        if (!seen.has(id)) {
+          seen.set(id, { id, source: 'env', updatedAt: null });
+          envCount += 1;
+        }
+      }
+      const list = [...seen.values()].sort((a, b) => {
+        if (a.source !== b.source) return a.source === 'dynamic' ? -1 : 1;
+        return a.id - b.id;
+      });
+      return { list, envCount, dynamicCount };
+    };
+    const groupsRes = buildEntries(this._baseAccess.allowedChats, this._getWhitelistGroupsMap(), (id) => Number.isSafeInteger(id) && id < 0);
+    const dmRes = buildEntries(this._baseAccess.allowedDmIds, this._getWhitelistDmMap(), (id) => Number.isSafeInteger(id) && id > 0);
+    return {
+      groups: groupsRes.list,
+      dmUsers: dmRes.list,
+      envGroupsCount: groupsRes.envCount,
+      envDmCount: dmRes.envCount,
+      dynamicGroupsCount: groupsRes.dynamicCount,
+      dynamicDmCount: dmRes.dynamicCount,
+    };
+  }
+
   getEnvAccessCounts() {
     const l1 = this._baseAccess.ownerIds.size;
     let l2 = this._baseAccess.adminSenderChatIds.size;
@@ -503,6 +898,9 @@ export class PiModelManager {
   }
 
   _requireEditableModel(providerId, modelId) {
+    if (getBuiltinModel(providerId, modelId)) {
+      throw new Error('Редактирование встроенных моделей каталога Pi через models[] отключено.');
+    }
     const raw = this.readModelsJson();
     const prov = raw.providers?.[providerId];
     const model = prov?.models?.find((m) => m.id === modelId);
@@ -643,9 +1041,7 @@ export class PiModelManager {
     const next = { ...this.getSessionSettings(), ...validated };
     if (next.maxTurns > 0) next.compactKeepTurns = Math.min(next.compactKeepTurns, next.maxTurns);
     if (this.sessionSettingsPath) {
-      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-      writeFileSync(this.sessionSettingsPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-      chmodSync(this.sessionSettingsPath, 0o600);
+      this._writeFileAtomic(this.sessionSettingsPath, `${JSON.stringify(next, null, 2)}\n`);
     }
     this._sessionSettings = next;
     return { ...next };
@@ -667,46 +1063,75 @@ export class PiModelManager {
     return perModel || this.settings.getDefaultThinkingLevel() || this.config.LLM_THINKING_LEVEL || 'off';
   }
 
+  modelAllowed(model) {
+    if (!model || !this.config.OPENROUTER_FREE_ONLY) return true;
+    const router = model.provider === 'openrouter' || /^https?:\/\/(?:[\w.-]+\.)?openrouter\.ai(?::\d+)?(?:\/|$)/i.test(model.baseUrl || '');
+    return !router || /^[^,\s/]+\/[^,\s]+:free$/.test(model.id);
+  }
+
+  getFallbacks(primary) {
+    const result = [];
+    for (const key of new Set(this.config.LLM_FALLBACK_MODELS || [])) {
+      if (key === `${primary.provider}/${primary.id}`) continue;
+      const i = key.indexOf('/');
+      const model = this.runtime.getModel(key.slice(0, i), key.slice(i + 1));
+      if (!model || !this.modelAllowed(model) || !this.runtime.hasConfiguredAuth(model.provider)) continue;
+      result.push({ model, models: this.runtime, isPiManaged: true, thinkingLevel: clampThinkingLevel(model, 'off') });
+    }
+    return result;
+  }
+
   getActive() {
     const providerId = this.settings.getDefaultProvider();
     const modelId = this.settings.getDefaultModel();
     const selected = providerId && modelId ? this.runtime.getModel(providerId, modelId) : undefined;
     const thinkingBudgets = this.settings.getThinkingBudgets?.();
     const budgetsPart = thinkingBudgets ? { thinkingBudgets } : {};
-    if (selected) {
+    const makeResult = (model, isPiManaged) => {
+      if (!this.modelAllowed(model)) throw new Error('OpenRouter requires an explicit :free model');
       return {
         models: this.runtime,
-        model: selected,
-        thinkingLevel: clampThinkingLevel(selected, this._resolveRequestedThinkingLevel(selected)),
+        model,
+        thinkingLevel: clampThinkingLevel(model, this._resolveRequestedThinkingLevel(model)),
         ...budgetsPart,
-        isPiManaged: true,
+        isPiManaged,
       };
+    };
+    if (selected && this.modelAllowed(selected) && this.runtime.hasConfiguredAuth(selected.provider)) {
+      return makeResult(selected, true);
     }
     if (this.config.LLM_BASE_URL) {
       const envUrl = normalizeBaseUrl(this.config.LLM_BASE_URL, this.config.LLM_API);
-      const raw = this.readModelsJson();
+      const raw = this._readModelsJsonSafe();
       for (const [pid, prov] of Object.entries(raw.providers || {})) {
         if (sameBaseEndpoint(prov?.baseUrl, envUrl)) {
           const matched = this.runtime.getModel(pid, this.config.LLM_MODEL);
-          if (matched && (prov.apiKey || this.runtime.hasConfiguredAuth(pid))) {
-            return {
-              models: this.runtime,
-              model: matched,
-              thinkingLevel: clampThinkingLevel(matched, this._resolveRequestedThinkingLevel(matched)),
-              ...budgetsPart,
-              isPiManaged: true,
-            };
+          if (matched && this.runtime.hasConfiguredAuth(pid)) {
+            return makeResult(matched, true);
           }
         }
       }
+      const customModel = this.runtime.getModel('custom', this.config.LLM_MODEL);
+      if (customModel && this.runtime.hasConfiguredAuth('custom')) {
+        return makeResult(customModel, false);
+      }
+    } else if (this.config.LLM_PROVIDER && this.config.LLM_MODEL) {
+      const envCatalog = this.runtime.getModel(this.config.LLM_PROVIDER, this.config.LLM_MODEL);
+      if (envCatalog && this.runtime.hasConfiguredAuth(this.config.LLM_PROVIDER)) {
+        return makeResult(envCatalog, false);
+      }
     }
-    return {
-      models: this.fallback.models,
-      model: this.fallback.model,
-      thinkingLevel: clampThinkingLevel(this.fallback.model, this._resolveRequestedThinkingLevel(this.fallback.model)),
-      ...budgetsPart,
-      isPiManaged: false,
-    };
+    const available = this.runtime.getAvailableSnapshot?.() || [];
+    const firstAvailable = available.find((m) => this.runtime.hasConfiguredAuth(m.provider)) || available[0];
+    if (firstAvailable) {
+      return makeResult(firstAvailable, true);
+    }
+    const lastResort = (this.config.LLM_BASE_URL
+      ? this.runtime.getModel('custom', this.config.LLM_MODEL)
+      : this.runtime.getModel(this.config.LLM_PROVIDER, this.config.LLM_MODEL))
+      || selected
+      || this.runtime.getModels?.()?.[0];
+    return makeResult(lastResort, false);
   }
 
   /**
@@ -718,46 +1143,64 @@ export class PiModelManager {
     const prefProvider = String(this.config.EMERGENCY_LLM_PROVIDER || '').trim();
     const prefModel = String(this.config.EMERGENCY_LLM_MODEL || '').trim();
     const prefThinking = this.config.EMERGENCY_LLM_THINKING_LEVEL || 'low';
+    const thinkingBudgets = this.settings.getThinkingBudgets?.();
+    const budgetsPart = thinkingBudgets ? { thinkingBudgets } : {};
     if (prefModel) {
-      const raw = this.readModelsJson();
-      const hasAuth = (pid) => Boolean(raw.providers?.[pid]?.apiKey || this.runtime.hasConfiguredAuth(pid));
+      const hasAuth = (pid) => Boolean(this.runtime.hasConfiguredAuth(pid));
       if (prefProvider) {
         const exact = this.runtime.getModel(prefProvider, prefModel);
-        if (exact && hasAuth(prefProvider)) {
+        if (exact && this.modelAllowed(exact) && hasAuth(prefProvider)) {
           return {
             models: this.runtime,
             model: exact,
             thinkingLevel: clampThinkingLevel(exact, prefThinking),
+            ...budgetsPart,
             isPiManaged: true,
             isEmergencyModel: true,
           };
         }
       }
+      const raw = this._readModelsJsonSafe();
       for (const pid of Object.keys(raw.providers || {})) {
         const matched = this.runtime.getModel(pid, prefModel);
-        if (matched && hasAuth(pid)) {
+        if (matched && this.modelAllowed(matched) && hasAuth(pid)) {
           return {
             models: this.runtime,
             model: matched,
             thinkingLevel: clampThinkingLevel(matched, prefThinking),
+            ...budgetsPart,
             isPiManaged: true,
             isEmergencyModel: true,
           };
         }
+      }
+      const snapMatch = (this.runtime.getAvailableSnapshot?.() || []).find(
+        (m) => m.id === prefModel && hasAuth(m.provider),
+      );
+      if (snapMatch) {
+        return {
+          models: this.runtime,
+          model: snapMatch,
+          thinkingLevel: clampThinkingLevel(snapMatch, prefThinking),
+          ...budgetsPart,
+          isPiManaged: true,
+          isEmergencyModel: true,
+        };
       }
     }
     const active = this.getActive();
     return {
       ...active,
       thinkingLevel: clampThinkingLevel(active.model, prefThinking),
+      ...budgetsPart,
       isEmergencyModel: false,
     };
   }
 
   async listProviders() {
-    const raw = this.readModelsJson();
+    const raw = this._readModelsJsonSafe();
     const customIds = new Set(Object.keys(raw.providers || {}));
-    const available = await this.runtime.getAvailable();
+    const available = this.runtime.getAvailableSnapshot();
     const byProvider = new Map();
     for (const model of available) {
       if (!byProvider.has(model.provider)) byProvider.set(model.provider, []);
@@ -772,15 +1215,15 @@ export class PiModelManager {
       editable: customIds.has(id),
       baseUrl: raw.providers?.[id]?.baseUrl || models[0]?.baseUrl || '',
       api: raw.providers?.[id]?.api || models[0]?.api || 'openai-completions',
-      hasApiKey: Boolean(raw.providers?.[id]?.apiKey || this.runtime.hasConfiguredAuth(id)),
+      hasApiKey: Boolean(this.runtime.hasConfiguredAuth(id)),
     })).sort((a, b) => Number(b.editable) - Number(a.editable) || a.id.localeCompare(b.id));
   }
 
   listModels(providerId) {
-    const raw = this.readModelsJson();
+    const raw = this._readModelsJsonSafe();
     const active = this.getActive().model;
     const customModels = new Set((raw.providers?.[providerId]?.models || []).map((m) => m.id));
-    return this.runtime.getModels(providerId).map((m) => ({
+    return this.runtime.getModels(providerId).filter(m => this.modelAllowed(m)).map((m) => ({
       id: m.id,
       name: m.name || m.id,
       provider: m.provider,
@@ -789,8 +1232,8 @@ export class PiModelManager {
       reasoning: Boolean(m.reasoning),
       contextWindow: m.contextWindow,
       maxTokens: m.maxTokens,
-      editable: customModels.has(m.id),
-      active: active.provider === m.provider && active.id === m.id,
+      editable: customModels.has(m.id) && !getBuiltinModel(providerId, m.id),
+      active: Boolean(active && active.provider === m.provider && active.id === m.id),
     }));
   }
 
@@ -801,10 +1244,15 @@ export class PiModelManager {
 
   async selectModel(providerId, modelId) {
     const model = this.runtime.getModel(providerId, modelId);
+    if (!this.modelAllowed(model)) throw new Error('OpenRouter: разрешены только модели :free');
     if (!model) throw new Error(`Модель ${providerId}/${modelId} не найдена в Pi.`);
+    if (!this.runtime.hasConfiguredAuth(providerId)) {
+      throw new Error(`Для провайдера ${providerId} не настроена авторизация (API key / OAuth).`);
+    }
     this.settings.setDefaultModelAndProvider(providerId, modelId);
     const clamped = clampThinkingLevel(model, this._resolveRequestedThinkingLevel(model));
     await this.settings.flush();
+    this._logRuntimeAndSettingsErrors();
     return { model, thinkingLevel: clamped };
   }
 
@@ -816,6 +1264,7 @@ export class PiModelManager {
     }
     this.settings.setDefaultThinkingLevel(clamped);
     await this.settings.flush();
+    this._logRuntimeAndSettingsErrors();
     return clamped;
   }
 
@@ -858,6 +1307,9 @@ export class PiModelManager {
       const mid = String(modelId || '').trim();
       if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(pid)) throw new Error('Некорректный ID провайдера.');
       if (!mid || mid.length > 128) throw new Error('Некорректный ID модели.');
+      if (getBuiltinModel(pid, mid)) {
+        throw new Error(`Модель ${pid}/${mid} входит во встроенный каталог Pi и не может быть перезаписана в models[].`);
+      }
       const data = this.readModelsJson();
       if (!data.providers[pid]) {
         const api = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : 'openai-completions';
@@ -880,10 +1332,11 @@ export class PiModelManager {
       const idx = provider.models.findIndex((m) => m.id === mid);
       const current = idx >= 0 ? provider.models[idx] : { id: mid, name: mid, reasoning: true, input: ['text', 'image'], contextWindow: 128000, maxTokens: 16384 };
       const nextApi = patch.api && SUPPORTED_APIS.includes(patch.api) ? patch.api : current.api;
+      const cleanName = patch.name !== undefined ? sanitizeModelDisplayName(patch.name) : undefined;
       const updated = {
         ...current,
         id: mid,
-        ...(patch.name !== undefined ? { name: String(patch.name).trim() || mid } : {}),
+        ...(cleanName !== undefined ? { name: cleanName || mid } : {}),
         ...(nextApi ? { api: nextApi } : {}),
         ...(patch.modelBaseUrl !== undefined ? { baseUrl: normalizeBaseUrl(patch.modelBaseUrl, nextApi || provider.api) } : {}),
         ...(patch.reasoning !== undefined ? { reasoning: Boolean(patch.reasoning) } : {}),
@@ -891,12 +1344,13 @@ export class PiModelManager {
         ...(patch.contextWindow !== undefined ? { contextWindow: Number(patch.contextWindow) } : {}),
         ...(patch.maxTokens !== undefined ? { maxTokens: Number(patch.maxTokens) } : {}),
       };
+      const effectiveApi = nextApi || provider.api || '';
       if (patch.thinkingLevelMap === null) {
         delete updated.thinkingLevelMap;
       } else if (patch.thinkingLevelMap && typeof patch.thinkingLevelMap === 'object' && !Array.isArray(patch.thinkingLevelMap)) {
         updated.thinkingLevelMap = { ...patch.thinkingLevelMap };
       } else if (updated.reasoning && !updated.thinkingLevelMap) {
-        const cat = resolvePiCatalogThinking(pid, mid, nextApi || provider.api || '');
+        const cat = resolvePiCatalogThinking(pid, mid, effectiveApi);
         if (cat?.thinkingLevelMap) {
           updated.thinkingLevelMap = cat.thinkingLevelMap;
           if (cat.forceAdaptiveThinking) {
@@ -904,14 +1358,11 @@ export class PiModelManager {
           }
         }
       }
-      if (updated.reasoning && (nextApi || provider.api) === 'anthropic-messages' && modelHasExtendedThinking(updated.thinkingLevelMap)) {
-        updated.compat = { ...(updated.compat && typeof updated.compat === 'object' ? updated.compat : {}), forceAdaptiveThinking: true };
-      }
       if (!Number.isSafeInteger(updated.contextWindow) || updated.contextWindow < 4096 || updated.contextWindow > 2000000) {
         throw new Error('contextWindow: целое число от 4096 до 2000000.');
       }
-      if (!Number.isSafeInteger(updated.maxTokens) || updated.maxTokens < 128 || updated.maxTokens > 65536) {
-        throw new Error('maxTokens: целое число от 128 до 65536.');
+      if (!Number.isSafeInteger(updated.maxTokens) || updated.maxTokens < 128 || updated.maxTokens > MAX_MODEL_OUTPUT_TOKENS) {
+        throw new Error(`maxTokens: целое число от 128 до ${MAX_MODEL_OUTPUT_TOKENS}.`);
       }
       if (updated.contextWindow <= updated.maxTokens + 2512) {
         throw new Error('contextWindow должен быть больше maxTokens + 2512 (резерв инструкций и ответа).');
@@ -936,7 +1387,9 @@ export class PiModelManager {
         const existingById = new Map(provider.models.map((m) => [m.id, m]));
         for (const item of remoteModels) {
           const mid = String(item?.id || '').trim();
-          if (!mid || mid.length > 128) continue;
+          if (!mid || mid.length > 128 || !this.modelAllowed({provider:pid, baseUrl:provider.baseUrl, id:mid})) continue;
+          // Never shadow or overwrite built-in Pi catalog models in models.json models[].
+          if (getBuiltinModel(pid, mid)) continue;
           const discoveredMap = item.thinkingLevelMap && typeof item.thinkingLevelMap === 'object' && !Array.isArray(item.thinkingLevelMap)
             ? { ...item.thinkingLevelMap }
             : undefined;
@@ -944,10 +1397,11 @@ export class PiModelManager {
           if (existing) {
             const effectiveApi = existing.api || provider.api || '';
             if (existing.reasoning && !existing.thinkingLevelMap) {
-              const resolvedMap = discoveredMap || resolvePiCatalogThinking(pid, mid, effectiveApi)?.thinkingLevelMap;
+              const catalogInfo = resolvePiCatalogThinking(pid, mid, effectiveApi);
+              const resolvedMap = discoveredMap || catalogInfo?.thinkingLevelMap;
               if (resolvedMap) {
                 existing.thinkingLevelMap = resolvedMap;
-                if (effectiveApi === 'anthropic-messages' && modelHasExtendedThinking(resolvedMap) && existing.compat?.forceAdaptiveThinking !== true) {
+                if (catalogInfo?.forceAdaptiveThinking && existing.compat?.forceAdaptiveThinking !== true) {
                   existing.compat = { ...(existing.compat && typeof existing.compat === 'object' ? existing.compat : {}), forceAdaptiveThinking: true };
                 }
                 updatedExisting = true;
@@ -959,18 +1413,18 @@ export class PiModelManager {
           const cw = Number.isSafeInteger(item.contextWindow) && item.contextWindow >= 4096 && item.contextWindow <= 2000000
             ? item.contextWindow
             : 128000;
-          const mt = Number.isSafeInteger(item.maxTokens) && item.maxTokens >= 128 && item.maxTokens <= 65536
+          const mt = Number.isSafeInteger(item.maxTokens) && item.maxTokens >= 128 && item.maxTokens <= MAX_MODEL_OUTPUT_TOKENS
             ? item.maxTokens
             : 16384;
           const input = Array.isArray(item.input) && item.input.length ? item.input : ['text', 'image'];
-          const reasoning = item.reasoning !== false;
+          const reasoning = Boolean(item.reasoning);
           const effectiveApi = provider.api || '';
-          const catalogInfo = reasoning && !discoveredMap ? resolvePiCatalogThinking(pid, mid, effectiveApi) : null;
+          const catalogInfo = reasoning ? resolvePiCatalogThinking(pid, mid, effectiveApi) : null;
           const thinkingLevelMap = discoveredMap || catalogInfo?.thinkingLevelMap;
-          const needsAdaptive = Boolean(reasoning && effectiveApi === 'anthropic-messages' && modelHasExtendedThinking(thinkingLevelMap));
+          const needsAdaptive = Boolean(reasoning && catalogInfo?.forceAdaptiveThinking === true);
           const entry = {
             id: mid,
-            name: String(item.name || mid).trim() || mid,
+            name: sanitizeModelDisplayName(item.name || mid) || mid,
             reasoning,
             ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
             ...(needsAdaptive ? { compat: { forceAdaptiveThinking: true } } : {}),
@@ -1014,7 +1468,7 @@ export class PiModelManager {
   }
 
   async _listAllModels() {
-    const raw = this.readModelsJson();
+    const raw = this._readModelsJsonSafe();
     const active = this.getActive().model;
     const seen = new Set();
     const custom = [];
@@ -1030,8 +1484,9 @@ export class PiModelManager {
       }
     }
 
-    const available = await this.runtime.getAvailable();
+    const available = this.runtime.getAvailableSnapshot();
     for (const m of available) {
+      if (!this.modelAllowed(m)) continue;
       const key = `${m.provider}/${m.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1045,7 +1500,7 @@ export class PiModelManager {
         contextWindow: m.contextWindow,
         maxTokens: m.maxTokens,
         editable: false,
-        active: active.provider === m.provider && active.id === m.id,
+        active: Boolean(active && active.provider === m.provider && active.id === m.id),
       });
     }
 
@@ -1053,23 +1508,24 @@ export class PiModelManager {
     return [...custom, ...builtin];
   }
 
-  _effortRow(retView = 'home', retMeta = {}) {
+  _effortRows(retView = 'home', retMeta = {}, scope = null) {
     const { model, thinkingLevel } = this.getActive();
     const levels = this.getSupportedThinkingLevelsForActive();
+    let buttons = [];
     if (model?.reasoning && levels.length > 0) {
-      return levels.map((lvl) => ({
+      buttons = levels.map((lvl) => ({
         text: lvl === thinkingLevel ? `✓ ${lvl}` : lvl,
-        callback_data: this._tok({ op: 'set_think', level: lvl, ret: retView, ...retMeta }),
+        callback_data: this._tok({ op: 'set_think', level: lvl, ret: retView, ...retMeta }, scope),
       }));
     }
-    const editable = this.listModels(model.provider).some((m) => m.id === model.id && m.editable);
-    if (editable) {
-      return [{ text: '⚡ Вкл. effort', callback_data: this._tok({ op: 'enable_effort', p: model.provider, m: model.id, ret: retView, ...retMeta }) }];
+    const rows = [];
+    for (let i = 0; i < buttons.length; i += 4) {
+      rows.push(buttons.slice(i, i + 4));
     }
-    return [];
+    return rows;
   }
 
-  async renderHome() {
+  async renderHome(scope = null) {
     const { model, thinkingLevel } = this.getActive();
     const session = this.getSessionSettings();
     const tokSummary = session.maxContextTokens === 0 ? 'авто' : this._formatTokens(session.maxContextTokens);
@@ -1085,22 +1541,23 @@ export class PiModelManager {
       ...(pingSummary ? [`📡 ${pingSummary}`] : []),
     ];
     const keyboard = [];
-    const effortRow = this._effortRow('home');
-    if (effortRow.length) keyboard.push(effortRow);
+    for (const row of this._effortRows('home', {}, scope)) {
+      keyboard.push(row);
+    }
     keyboard.push([
-      { text: '🤖 Модели', callback_data: this._tok({ op: 'models', page: 0 }) },
-      { text: '🧠 Контекст', callback_data: this._tok({ op: 'ctx_menu' }) },
-      { text: '🛡 Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }) },
+      { text: '🤖 Модели', callback_data: this._tok({ op: 'models', page: 0 }, scope) },
+      { text: '🧠 Контекст', callback_data: this._tok({ op: 'ctx_menu' }, scope) },
+      { text: '🛡 Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }, scope) },
     ]);
     keyboard.push([
-      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all', ret: 'home' }) }] : []),
-      { text: '🔄', callback_data: this._tok({ op: 'refresh' }) },
-      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all', ret: 'home' }, scope) }] : []),
+      { text: '🔄', callback_data: this._tok({ op: 'refresh' }, scope) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
     ]);
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  async renderModels(page = 0) {
+  async renderModels(page = 0, scope = null) {
     const { model: activeModel, thinkingLevel } = this.getActive();
     const models = await this._listAllModels();
     const totalPages = Math.max(1, Math.ceil(models.length / MODELS_PAGE_SIZE));
@@ -1112,63 +1569,27 @@ export class PiModelManager {
     ];
     const keyboard = slice.map((m) => {
       const prefix = m.active ? '✓ ' : '';
-      const row = [{
+      return [{
         text: `${prefix}${m.provider}/${m.id}`.slice(0, 42),
-        callback_data: this._tok({ op: 'use_model', p: m.provider, m: m.id, page: safePage }),
+        callback_data: this._tok({ op: 'use_model', p: m.provider, m: m.id, page: safePage }, scope),
       }];
-      if (m.editable) {
-        row.push({ text: '✏', callback_data: this._tok({ op: 'edit_m', p: m.provider, m: m.id, page: safePage }) });
-      }
-      return row;
     });
     if (totalPages > 1) {
       keyboard.push([
-        { text: '◀', callback_data: this._tok({ op: 'models', page: (safePage - 1 + totalPages) % totalPages }) },
-        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'models', page: safePage }) },
-        { text: '▶', callback_data: this._tok({ op: 'models', page: (safePage + 1) % totalPages }) },
+        { text: '◀', callback_data: this._tok({ op: 'models', page: (safePage - 1 + totalPages) % totalPages }, scope) },
+        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'models', page: safePage }, scope) },
+        { text: '▶', callback_data: this._tok({ op: 'models', page: (safePage + 1) % totalPages }, scope) },
       ]);
     }
     keyboard.push([
-      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all', ret: 'models', page: safePage }) }] : []),
-      { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
-      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+      ...(this.healthMonitor ? [{ text: '📡 Пинг', callback_data: this._tok({ op: 'ping_all', ret: 'models', page: safePage }, scope) }] : []),
+      { text: '← Назад', callback_data: this._tok({ op: 'home' }, scope) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
     ]);
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  renderModelEdit(providerId, modelId, page = 0) {
-    const m = this.listModels(providerId).find((item) => item.id === modelId && item.editable);
-    if (!m) return this.renderModels(page);
-    const safePage = Math.max(0, Number(page) || 0);
-    const lines = [
-      `✏ ${providerId}/${m.id}`,
-      `${m.name} · ${this._shortApi(m.api)}`,
-      `Ctx ${this._formatCompactTokens(m.contextWindow)} · Out ${this._formatCompactTokens(m.maxTokens)} · Effort: ${m.reasoning ? 'вкл' : 'выкл'}`,
-    ];
-    const keyboard = [
-      [
-        { text: m.active ? '✓ Активна' : 'Выбрать', callback_data: this._tok({ op: 'use_edit', p: providerId, m: m.id, page: safePage }) },
-        { text: `Reasoning: ${m.reasoning ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'toggle_r', p: providerId, m: m.id, page: safePage }) },
-      ],
-    ];
-    if (m.active) {
-      const effortRow = this._effortRow('edit_m', { p: providerId, m: m.id, page: safePage });
-      if (effortRow.length > 1) keyboard.push(effortRow);
-    }
-    keyboard.push([
-      { text: `API: ${this._shortApi(m.api)}`, callback_data: this._tok({ op: 'cycle_m_api', p: providerId, m: m.id, page: safePage }) },
-      { text: `Ctx: ${this._formatCompactTokens(m.contextWindow)}`, callback_data: this._tok({ op: 'ask', field: 'm_ctx', p: providerId, m: m.id, page: safePage }) },
-      { text: `Out: ${this._formatCompactTokens(m.maxTokens)}`, callback_data: this._tok({ op: 'ask', field: 'm_max', p: providerId, m: m.id, page: safePage }) },
-    ]);
-    keyboard.push([
-      { text: 'Имя', callback_data: this._tok({ op: 'ask', field: 'm_name', p: providerId, m: m.id, page: safePage }) },
-      { text: '← Модели', callback_data: this._tok({ op: 'models', page: safePage }) },
-      { text: '✖', callback_data: this._tok({ op: 'close' }) },
-    ]);
-    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
-  }
-
-  renderContextMenu(stats = null) {
+  renderContextMenu(stats = null, scope = null) {
     const s = this.getSessionSettings();
     const tokLabel = s.maxContextTokens === 0 ? 'авто' : this._formatTokens(s.maxContextTokens);
     const turnsLabel = s.maxTurns === 0 ? '∞' : String(s.maxTurns);
@@ -1191,83 +1612,175 @@ export class PiModelManager {
     }
     const keyboard = [
       [
-        { text: `Компакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_auto' }) },
-        { text: `Режим: ${modeLabel}`, callback_data: this._tok({ op: 'ctx_toggle_mode' }) },
+        { text: `Компакт: ${s.autoCompactEnabled ? 'вкл' : 'выкл'}`, callback_data: this._tok({ op: 'ctx_toggle_auto' }, scope) },
+        { text: `Режим: ${modeLabel}`, callback_data: this._tok({ op: 'ctx_toggle_mode' }, scope) },
       ],
       [
-        { text: `Лимит: ${tokLabel}`, callback_data: this._tok({ op: 'ctx_cycle_tokens' }) },
-        { text: `Ходы: ${turnsLabel}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }) },
-        { text: `Простой: ${idleLabel}`, callback_data: this._tok({ op: 'ctx_cycle_idle' }) },
+        { text: `Лимит: ${tokLabel}`, callback_data: this._tok({ op: 'ctx_cycle_tokens' }, scope) },
+        { text: `Ходы: ${turnsLabel}`, callback_data: this._tok({ op: 'ctx_cycle_turns' }, scope) },
+        { text: `Простой: ${idleLabel}`, callback_data: this._tok({ op: 'ctx_cycle_idle' }, scope) },
       ],
       [
-        { text: `Порог: ${s.compactThresholdPct}%`, callback_data: this._tok({ op: 'ctx_cycle_thresh' }) },
-        { text: `Ост.: ${s.compactKeepTurns}`, callback_data: this._tok({ op: 'ctx_cycle_keep' }) },
-        { text: '✏ Лимит', callback_data: this._tok({ op: 'ask', field: 'ctx_tokens' }) },
+        { text: `Порог: ${s.compactThresholdPct}%`, callback_data: this._tok({ op: 'ctx_cycle_thresh' }, scope) },
+        { text: `Ост.: ${s.compactKeepTurns}`, callback_data: this._tok({ op: 'ctx_cycle_keep' }, scope) },
+        { text: '✏ Лимит', callback_data: this._tok({ op: 'ask', field: 'ctx_tokens' }, scope) },
       ],
       [
-        { text: 'Сжать', callback_data: this._tok({ op: 'ctx_compact' }) },
-        { text: 'Сбросить', callback_data: this._tok({ op: 'ctx_reset' }) },
+        { text: 'Сжать', callback_data: this._tok({ op: 'ctx_compact' }, scope) },
+        { text: 'Сбросить', callback_data: this._tok({ op: 'ctx_reset_confirm' }, scope) },
       ],
       [
-        { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
-        { text: '✖', callback_data: this._tok({ op: 'close' }) },
+        { text: '← Назад', callback_data: this._tok({ op: 'home' }, scope) },
+        { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
       ],
     ];
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  renderAccessMenu(page = 0) {
+  renderContextResetConfirm(scope = null) {
+    const lines = [
+      '⚠ Сбросить сессию чата?',
+      'Будет очищена память диалога, сводка и рабочая песочница Pi для этого чата.',
+    ];
+    const keyboard = [
+      [
+        { text: 'Да, сбросить', callback_data: this._tok({ op: 'ctx_reset' }, scope) },
+        { text: 'Отмена', callback_data: this._tok({ op: 'ctx_menu' }, scope) },
+      ],
+    ];
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  renderAccessMenu(page = 0, scope = null) {
     const counts = this.getEnvAccessCounts();
     const entries = this.listAccessEntries();
+    const wl = this.listWhitelist();
     const totalPages = Math.max(1, Math.ceil(entries.length / ACCESS_PAGE_SIZE));
     const safePage = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
     const slice = entries.slice(safePage * ACCESS_PAGE_SIZE, (safePage + 1) * ACCESS_PAGE_SIZE);
     const lines = [
       `🛡 Доступ${totalPages > 1 ? ` (${safePage + 1}/${totalPages})` : ''}`,
       `.env: L1:${counts.l1} · L2:${counts.l2} · L3: все`,
-      `Добавлено: ${entries.length}`,
+      `Белый список: групп ${wl.groups.length} · ЛС ${wl.dmUsers.length} (+L1/L2)`,
+      `Добавлено прав L1/L2: ${entries.length}`,
     ];
     const keyboard = [];
     for (let i = 0; i < slice.length; i += 2) {
       keyboard.push(slice.slice(i, i + 2).map((e) => ({
         text: `L${e.level} · ${e.id}`,
-        callback_data: this._tok({ op: 'access_edit', id: e.id, page: safePage }),
+        callback_data: this._tok({ op: 'access_edit', id: e.id, page: safePage }, scope),
       })));
     }
     if (totalPages > 1) {
       keyboard.push([
-        { text: '◀', callback_data: this._tok({ op: 'access_menu', page: (safePage - 1 + totalPages) % totalPages }) },
-        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'access_menu', page: safePage }) },
-        { text: '▶', callback_data: this._tok({ op: 'access_menu', page: (safePage + 1) % totalPages }) },
+        { text: '◀', callback_data: this._tok({ op: 'access_menu', page: (safePage - 1 + totalPages) % totalPages }, scope) },
+        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'access_menu', page: safePage }, scope) },
+        { text: '▶', callback_data: this._tok({ op: 'access_menu', page: (safePage + 1) % totalPages }, scope) },
       ]);
     }
     keyboard.push([
-      { text: '+ ID', callback_data: this._tok({ op: 'access_add_pick' }) },
-      { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
-      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+      { text: '📋 Белый список', callback_data: this._tok({ op: 'wl_menu', page: 0 }, scope) },
+    ]);
+    keyboard.push([
+      { text: '+ ID', callback_data: this._tok({ op: 'access_add_pick' }, scope) },
+      { text: '← Назад', callback_data: this._tok({ op: 'home' }, scope) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
     ]);
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  renderAccessLevelPick() {
+  renderWhitelistMenu(page = 0, scope = null) {
+    const wl = this.listWhitelist();
+    const combined = [
+      ...wl.groups.map((item) => ({ ...item, kind: 'group' })),
+      ...wl.dmUsers.map((item) => ({ ...item, kind: 'dm' })),
+    ];
+    const totalPages = Math.max(1, Math.ceil(combined.length / WHITELIST_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+    const slice = combined.slice(safePage * WHITELIST_PAGE_SIZE, (safePage + 1) * WHITELIST_PAGE_SIZE);
+    const formatEnvSummary = (items) => {
+      const envIds = items.filter((i) => i.source === 'env').map((i) => String(i.id));
+      if (!envIds.length) return 'нет';
+      const joined = envIds.slice(0, 6).join(', ');
+      return envIds.length > 6 ? `${joined} (+${envIds.length - 6})` : joined;
+    };
+    const lines = [
+      `📋 Белый список${totalPages > 1 ? ` (${safePage + 1}/${totalPages})` : ''} · общий для обеих Тали`,
+      `Группы: ${wl.groups.length} (.env: ${wl.envGroupsCount}, доб.: ${wl.dynamicGroupsCount})`,
+      `ЛС: ${wl.dmUsers.length} (.env: ${wl.envDmCount}, доб.: ${wl.dynamicDmCount}) + L1/L2`,
+      `.env группы: ${formatEnvSummary(wl.groups)}`,
+      `.env ЛС: ${formatEnvSummary(wl.dmUsers)}`,
+    ];
+    const keyboard = [];
+    for (let i = 0; i < slice.length; i += 2) {
+      keyboard.push(slice.slice(i, i + 2).map((item) => ({
+        text: `${item.kind === 'group' ? '👥' : '👤'} ${item.id}${item.source === 'env' ? ' (.env)' : ''}`,
+        callback_data: this._tok({ op: 'wl_edit', kind: item.kind, id: item.id, page: safePage }, scope),
+      })));
+    }
+    if (totalPages > 1) {
+      keyboard.push([
+        { text: '◀', callback_data: this._tok({ op: 'wl_menu', page: (safePage - 1 + totalPages) % totalPages }, scope) },
+        { text: `${safePage + 1}/${totalPages}`, callback_data: this._tok({ op: 'wl_menu', page: safePage }, scope) },
+        { text: '▶', callback_data: this._tok({ op: 'wl_menu', page: (safePage + 1) % totalPages }, scope) },
+      ]);
+    }
+    keyboard.push([
+      { text: '+ Группа', callback_data: this._tok({ op: 'ask', field: 'add_wl_group' }, scope) },
+      { text: '+ ЛС (ID)', callback_data: this._tok({ op: 'ask', field: 'add_wl_dm' }, scope) },
+    ]);
+    keyboard.push([
+      { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }, scope) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
+    ]);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
+  }
+
+  renderWhitelistEdit(kind, targetId, page = 0, scope = null) {
+    const id = Number(targetId);
+    const wl = this.listWhitelist();
+    const list = kind === 'group' ? wl.groups : wl.dmUsers;
+    const entry = list.find((item) => item.id === id) || null;
+    const safePage = Math.max(0, Number(page) || 0);
+    const kindLabel = kind === 'group' ? 'Группа' : 'Пользователь (ЛС)';
+    const sourceLabel = !entry
+      ? 'не найден'
+      : entry.source === 'dynamic'
+        ? 'динамически (редактируется через бота)'
+        : `.env (${kind === 'group' ? 'ALLOWED_CHAT_IDS' : 'ALLOWED_DM_IDS'})`;
+    const lines = [
+      `📋 ${kindLabel}: ${id}`,
+      `Источник: ${sourceLabel}`,
+    ];
+    const navRow = [
+      ...(entry?.source === 'dynamic'
+        ? [{ text: '🗑 Убрать', callback_data: this._tok({ op: 'wl_del', kind, id, page: safePage }, scope) }]
+        : []),
+      { text: '← Белый список', callback_data: this._tok({ op: 'wl_menu', page: safePage }, scope) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
+    ];
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [navRow] } };
+  }
+
+  renderAccessLevelPick(scope = null) {
     const lines = [
       '➕ Новый ID · уровень',
       'L1 — Владелец · L2 — Админ (L3 песочница — у всех)',
     ];
     const keyboard = [
       [
-        { text: 'L1 Владелец', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 1 }) },
-        { text: 'L2 Админ', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 2 }) },
+        { text: 'L1 Владелец', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 1 }, scope) },
+        { text: 'L2 Админ', callback_data: this._tok({ op: 'ask', field: 'add_access', level: 2 }, scope) },
       ],
       [
-        { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }) },
-        { text: '✖', callback_data: this._tok({ op: 'close' }) },
+        { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: 0 }, scope) },
+        { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
       ],
     ];
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
   }
 
-  renderAccessEdit(targetId, page = 0) {
+  renderAccessEdit(targetId, page = 0, scope = null) {
     const id = Number(targetId);
     const info = this.getEffectiveAccessLevel(id);
     const safePage = Math.max(0, Number(page) || 0);
@@ -1278,23 +1791,23 @@ export class PiModelManager {
     const levels = id < 0 ? [2] : [1, 2];
     const levelRow = levels.map((lvl) => ({
       text: info.level === lvl ? `✓ L${lvl}` : `L${lvl}`,
-      callback_data: this._tok({ op: 'access_set', id, level: lvl, page: safePage }),
+      callback_data: this._tok({ op: 'access_set', id, level: lvl, page: safePage }, scope),
     }));
     const navRow = [
-      ...(info.dynamicLevel !== null ? [{ text: '🗑 Снять', callback_data: this._tok({ op: 'access_del', id, page: safePage }) }] : []),
-      { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: safePage }) },
-      { text: '✖', callback_data: this._tok({ op: 'close' }) },
+      ...(info.dynamicLevel !== null ? [{ text: '🗑 Снять', callback_data: this._tok({ op: 'access_del', id, page: safePage }, scope) }] : []),
+      { text: '← Доступ', callback_data: this._tok({ op: 'access_menu', page: safePage }, scope) },
+      { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
     ];
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: [levelRow, navRow] } };
   }
 
-  renderThinkingMenu() {
+  renderThinkingMenu(scope = null) {
     const { model, thinkingLevel } = this.getActive();
     const levels = this.getSupportedThinkingLevelsForActive();
     const text = `⚡ Effort · ${model.provider}/${model.id}\nТекущий: ${thinkingLevel}`;
     const levelButtons = levels.map((lvl) => ({
       text: `${lvl === thinkingLevel ? '✓ ' : ''}${lvl}`,
-      callback_data: this._tok({ op: 'set_think', level: lvl, ret: 'home' }),
+      callback_data: this._tok({ op: 'set_think', level: lvl, ret: 'home' }, scope),
     }));
     const levelRows = [];
     for (let i = 0; i < levelButtons.length; i += 4) {
@@ -1303,144 +1816,145 @@ export class PiModelManager {
     const keyboard = [
       ...levelRows,
       [
-        { text: '← Назад', callback_data: this._tok({ op: 'home' }) },
-        { text: '✖', callback_data: this._tok({ op: 'close' }) },
+        { text: '← Назад', callback_data: this._tok({ op: 'home' }, scope) },
+        { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
       ],
     ];
     return { text, reply_markup: { inline_keyboard: keyboard } };
   }
 
-  clearPendingInput(chatId, userId, messageId = null) {
-    const key = `${chatId}:${userId}`;
+  _pendingKey(chatId, userId, threadId = 0) {
+    const tid = Number.isSafeInteger(threadId) && threadId > 0 ? threadId : 0;
+    return `${chatId}:${tid}:${userId}`;
+  }
+
+  setPendingPromptMessage(chatId, userId, threadId = 0, messageId = null) {
+    if (!Number.isSafeInteger(messageId)) return false;
+    const key = this._pendingKey(chatId, userId, threadId);
     const entry = this.pendingInputs.get(key);
     if (!entry) return false;
-    if (messageId !== null && entry.promptMessageId && entry.promptMessageId !== messageId) return false;
-    this.pendingInputs.delete(key);
+    entry.promptMessageId = messageId;
     return true;
   }
 
+  clearPendingInputsForMessage(chatId, messageId) {
+    if (!Number.isSafeInteger(messageId)) return 0;
+    let removed = 0;
+    for (const [key, entry] of [...this.pendingInputs.entries()]) {
+      if (entry.chatId === chatId && entry.promptMessageId === messageId) {
+        this.pendingInputs.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  clearPendingInput(chatId, userId, messageId = null, threadId = null) {
+    if (threadId !== null && threadId !== undefined) {
+      const key = this._pendingKey(chatId, userId, threadId);
+      const entry = this.pendingInputs.get(key);
+      if (!entry) return false;
+      if (messageId !== null && entry.promptMessageId && entry.promptMessageId !== messageId) return false;
+      this.pendingInputs.delete(key);
+      return true;
+    }
+    let removed = false;
+    for (const [key, entry] of [...this.pendingInputs.entries()]) {
+      if (entry.chatId !== chatId || entry.userId !== userId) continue;
+      if (messageId !== null && entry.promptMessageId && entry.promptMessageId !== messageId) continue;
+      this.pendingInputs.delete(key);
+      removed = true;
+    }
+    return removed;
+  }
+
   async handleCallback(tokenId, chatId, userId, hooks = {}) {
-    const action = this._resolveTok(tokenId);
+    const scope = { chatId, userId };
+    const action = this._resolveTok(tokenId, scope);
     if (!action) throw new Error('Кнопка устарела — вызовите /models заново.');
-    const key = `${chatId}:${userId}`;
+    const threadId = Number.isSafeInteger(hooks?.threadId) && hooks.threadId > 0 ? hooks.threadId : 0;
+    const key = this._pendingKey(chatId, userId, threadId);
     const getStats = () => hooks?.getSessionStats?.() ?? null;
 
     if (action.op === 'close') {
       this.pendingInputs.delete(key);
+      if (Number.isSafeInteger(hooks?.promptMessageId)) {
+        this.clearPendingInputsForMessage(chatId, hooks.promptMessageId);
+      }
       return { toast: 'Закрыто', close: true };
     }
-    if (action.op === 'home') return { toast: 'Ок', view: await this.renderHome() };
+    if (action.op === 'home') return { toast: 'Ок', view: await this.renderHome(scope) };
     if (action.op === 'refresh') {
       await this.refresh();
-      let syncNote = '';
       if (this.healthMonitor) {
         await this.healthMonitor.pingAll({ reason: 'manual' });
-        const added = this.healthMonitor.lastSyncedAdded || [];
-        if (added.length) syncNote = ` (+${added.length}: ${added.map((a) => a.id).join(', ')})`;
       }
-      return { toast: `Обновлено${syncNote}`.slice(0, 180), view: await this.renderHome() };
+      return { toast: 'Обновлено с сервера', view: await this.renderHome(scope) };
     }
     if (action.op === 'ping_all') {
       if (this.healthMonitor) await this.healthMonitor.pingAll({ reason: 'manual' });
-      const added = this.healthMonitor?.lastSyncedAdded || [];
       const summary = this.healthMonitor?.formatSummary?.();
-      const addedText = added.length ? `+${added.length} (${added.map((a) => a.id).join(', ')}) | ` : '';
-      const view = action.ret === 'models' ? await this.renderModels(action.page || 0) : await this.renderHome();
-      return { toast: `${addedText}${summary || 'Пинг выполнен'}`.slice(0, 180), view };
+      const view = action.ret === 'models' ? await this.renderModels(action.page || 0, scope) : await this.renderHome(scope);
+      return { toast: `${summary || 'Пинг выполнен'}`.slice(0, 180), view };
     }
     if (action.op === 'models') {
-      return { toast: 'Модели', view: await this.renderModels(action.page || 0) };
+      return { toast: 'Модели', view: await this.renderModels(action.page || 0, scope) };
     }
     if (action.op === 'use_model') {
       const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
-      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderModels(action.page || 0) };
+      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderModels(action.page || 0, scope) };
     }
-    if (action.op === 'use_edit') {
-      const { model, thinkingLevel } = await this.selectModel(action.p, action.m);
-      return { toast: `${model.provider}/${model.id} (${thinkingLevel})`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
-    }
-    if (action.op === 'edit_m') {
-      this._requireEditableModel(action.p, action.m);
-      return { toast: action.m, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
-    }
-    if (action.op === 'think_menu') return { toast: 'Effort', view: this.renderThinkingMenu() };
+    if (action.op === 'think_menu') return { toast: 'Effort', view: this.renderThinkingMenu(scope) };
     if (action.op === 'set_think') {
       const lvl = await this.setThinkingLevel(action.level);
-      const view = action.ret === 'edit_m' && action.p && action.m
-        ? await this.renderModelEdit(action.p, action.m, action.page || 0)
-        : await this.renderHome();
-      return { toast: `Effort: ${lvl}`, view };
+      return { toast: `Effort: ${lvl}`, view: await this.renderHome(scope) };
     }
-    if (action.op === 'enable_effort') {
-      this._requireEditableModel(action.p, action.m);
-      await this.upsertModel(action.p, action.m, { reasoning: true });
-      const view = action.ret === 'edit_m'
-        ? await this.renderModelEdit(action.p, action.m, action.page || 0)
-        : await this.renderHome();
-      return { toast: 'Effort включён', view };
+    if (action.op === 'edit_m' || action.op === 'use_edit' || action.op === 'enable_effort' || action.op === 'toggle_r' || action.op === 'cycle_m_api') {
+      throw new Error('Добавление и редактирование моделей через бота отключено — обновляйте models.json на сервере.');
     }
-    if (action.op === 'toggle_r') {
-      const m = this._requireEditableModel(action.p, action.m);
-      await this.upsertModel(action.p, action.m, { reasoning: !m.reasoning });
-      return { toast: `Reasoning: ${!m.reasoning ? 'вкл' : 'выкл'}`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
-    }
-    if (action.op === 'cycle_m_api') {
-      const m = this._requireEditableModel(action.p, action.m);
-      const prov = this.readModelsJson().providers?.[action.p];
-      const provApi = prov?.api || 'openai-completions';
-      const curApi = m.api || provApi;
-      const next = SUPPORTED_APIS[(SUPPORTED_APIS.indexOf(curApi) + 1) % SUPPORTED_APIS.length];
-      const baseCandidate = m.baseUrl || prov?.baseUrl;
-      const normalizedModelBase = baseCandidate ? normalizeBaseUrl(baseCandidate, next) : undefined;
-      await this.upsertModel(action.p, action.m, {
-        api: next,
-        ...(normalizedModelBase && normalizedModelBase !== prov?.baseUrl ? { modelBaseUrl: normalizedModelBase } : {}),
-      });
-      return { toast: `API: ${this._shortApi(next)}`, view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
-    }
-    if (action.op === 'ctx_menu') return { toast: 'Контекст', view: this.renderContextMenu(getStats()) };
+    if (action.op === 'ctx_menu') return { toast: 'Контекст', view: this.renderContextMenu(getStats(), scope) };
     if (action.op === 'ctx_toggle_auto') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ autoCompactEnabled: !cur.autoCompactEnabled });
-      return { toast: `Компакт: ${next.autoCompactEnabled ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Компакт: ${next.autoCompactEnabled ? 'вкл' : 'выкл'}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_toggle_mode') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ compactMode: cur.compactMode === 'llm' ? 'trim' : 'llm' });
-      return { toast: `Режим: ${next.compactMode === 'llm' ? 'LLM' : 'обрезка'}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Режим: ${next.compactMode === 'llm' ? 'LLM' : 'обрезка'}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_cycle_tokens') {
       const cur = this.getSessionSettings();
       const nextVal = this._cycleValue([16000, 32000, 48000, 64000, 128000, 0], cur.maxContextTokens);
       const next = this.updateSessionSettings({ maxContextTokens: nextVal });
       const lbl = next.maxContextTokens === 0 ? 'авто' : this._formatTokens(next.maxContextTokens);
-      return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_set_tokens') {
       const next = this.updateSessionSettings({ maxContextTokens: action.tokens });
       const lbl = next.maxContextTokens === 0 ? 'авто' : this._formatTokens(next.maxContextTokens);
-      return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Лимит: ${lbl}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_cycle_turns') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ maxTurns: this._cycleValue([12, 20, 24, 36, 50, 0], cur.maxTurns) });
-      return { toast: `Ходы: ${next.maxTurns === 0 ? '∞' : next.maxTurns}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Ходы: ${next.maxTurns === 0 ? '∞' : next.maxTurns}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_cycle_thresh') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ compactThresholdPct: this._cycleValue([70, 80, 85, 90], cur.compactThresholdPct) });
-      return { toast: `Порог: ${next.compactThresholdPct}%`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Порог: ${next.compactThresholdPct}%`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_cycle_keep') {
       const cur = this.getSessionSettings();
       const candidates = cur.maxTurns > 0 ? [4, 6, 8, 12].filter((v) => v <= cur.maxTurns) : [4, 6, 8, 12];
       const next = this.updateSessionSettings({ compactKeepTurns: this._cycleValue(candidates.length ? candidates : [1], cur.compactKeepTurns) });
-      return { toast: `Оставлять: ${next.compactKeepTurns}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Оставлять: ${next.compactKeepTurns}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_cycle_idle') {
       const cur = this.getSessionSettings();
       const next = this.updateSessionSettings({ idleResetMinutes: this._cycleValue([30, 60, 120, 240, 0], cur.idleResetMinutes) });
-      return { toast: `Простой: ${next.idleResetMinutes === 0 ? 'выкл' : `${next.idleResetMinutes}м`}`, view: this.renderContextMenu(getStats()) };
+      return { toast: `Простой: ${next.idleResetMinutes === 0 ? 'выкл' : `${next.idleResetMinutes}м`}`, view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'ctx_compact') {
       const res = await hooks?.compactSession?.();
@@ -1450,79 +1964,93 @@ export class PiModelManager {
           ? `Сжато: ${res.beforeTokens} -> ${res.afterTokens} ток`
           : 'Сжимать пока нечего';
       }
-      return { toast, view: this.renderContextMenu(getStats()) };
+      return { toast, view: this.renderContextMenu(getStats(), scope) };
+    }
+    if (action.op === 'ctx_reset_confirm') {
+      return { toast: 'Подтвердите сброс', view: this.renderContextResetConfirm(scope) };
     }
     if (action.op === 'ctx_reset') {
       await hooks?.resetSession?.();
-      return { toast: 'Сессия сброшена', view: this.renderContextMenu(getStats()) };
+      return { toast: 'Сессия сброшена', view: this.renderContextMenu(getStats(), scope) };
     }
     if (action.op === 'access_menu') {
-      return { toast: 'Доступ', view: this.renderAccessMenu(action.page || 0) };
+      return { toast: 'Доступ', view: this.renderAccessMenu(action.page || 0, scope) };
     }
     if (action.op === 'access_add_pick') {
-      return { toast: 'Выбор уровня', view: this.renderAccessLevelPick() };
+      return { toast: 'Выбор уровня', view: this.renderAccessLevelPick(scope) };
     }
     if (action.op === 'access_edit') {
-      return { toast: `ID ${action.id}`, view: this.renderAccessEdit(action.id, action.page || 0) };
+      return { toast: `ID ${action.id}`, view: this.renderAccessEdit(action.id, action.page || 0, scope) };
     }
     if (action.op === 'access_set') {
       if (Number(action.id) === Number(userId) && Number(action.level) > 1) {
         throw new Error('Нельзя понизить собственный доступ L1.');
       }
       const res = this.setAccessLevel(action.id, action.level);
-      return { toast: `${res.id} → L${res.level}`, view: this.renderAccessEdit(res.id, action.page || 0) };
+      return { toast: `${res.id} → L${res.level}`, view: this.renderAccessEdit(res.id, action.page || 0, scope) };
     }
     if (action.op === 'access_del') {
       if (Number(action.id) === Number(userId)) {
         throw new Error('Нельзя снять собственный доступ L1.');
       }
       this.removeAccessEntry(action.id);
-      return { toast: `Доступ снят (${action.id})`, view: this.renderAccessMenu(action.page || 0) };
+      return { toast: `Доступ снят (${action.id})`, view: this.renderAccessMenu(action.page || 0, scope) };
+    }
+    if (action.op === 'wl_menu') {
+      return { toast: 'Белый список', view: this.renderWhitelistMenu(action.page || 0, scope) };
+    }
+    if (action.op === 'wl_edit') {
+      return { toast: `ID ${action.id}`, view: this.renderWhitelistEdit(action.kind, action.id, action.page || 0, scope) };
+    }
+    if (action.op === 'wl_del') {
+      if (action.kind === 'group') this.removeWhitelistGroup(action.id);
+      else this.removeWhitelistDm(action.id);
+      return { toast: `Убрано (${action.id})`, view: this.renderWhitelistMenu(action.page || 0, scope) };
     }
     if (action.op === 'cancel_input') {
       this.pendingInputs.delete(key);
-      if (action.ret === 'ctx') return { toast: 'Отменено', view: this.renderContextMenu(getStats()) };
-      if (action.ret === 'access') return { toast: 'Отменено', view: this.renderAccessMenu(0) };
-      if (action.ret === 'edit_m' && action.p && action.m) {
-        return { toast: 'Отменено', view: await this.renderModelEdit(action.p, action.m, action.page || 0) };
-      }
-      return { toast: 'Отменено', view: await this.renderHome() };
+      if (action.ret === 'ctx') return { toast: 'Отменено', view: this.renderContextMenu(getStats(), scope) };
+      if (action.ret === 'access') return { toast: 'Отменено', view: this.renderAccessMenu(0, scope) };
+      if (action.ret === 'wl') return { toast: 'Отменено', view: this.renderWhitelistMenu(0, scope) };
+      return { toast: 'Отменено', view: await this.renderHome(scope) };
     }
     if (action.op === 'ask') {
       if (!ALLOWED_ASK_FIELDS.has(action.field)) {
-        throw new Error('Регистрация и правка провайдеров через бота отключена.');
-      }
-      if (action.field === 'm_ctx' || action.field === 'm_max' || action.field === 'm_name') {
-        this._requireEditableModel(action.p, action.m);
+        throw new Error('Добавление и редактирование моделей/провайдеров через бота отключено — обновляйте models.json на сервере.');
       }
       const promptMessageId = Number.isSafeInteger(hooks?.promptMessageId) ? hooks.promptMessageId : null;
-      this.pendingInputs.set(key, { ...action, promptMessageId, expires: Date.now() + 300000 });
+      this.pendingInputs.set(key, {
+        ...action,
+        chatId,
+        userId,
+        threadId,
+        promptMessageId,
+        expires: Date.now() + 300000,
+      });
       const lvlName = ACCESS_LEVEL_NAMES[action.level] || '';
       const prompts = {
-        m_ctx: `✏ Ctx для ${action.p}/${action.m}\nЧисло 4096..2000000 (напр. 128k):`,
-        m_max: `✏ MaxOut для ${action.p}/${action.m}\nЧисло 128..65536 (напр. 16k):`,
-        m_name: `✏ Имя для ${action.p}/${action.m}:`,
         ctx_tokens: '✏ Лимит контекста (2000..500000, напр. 48k или «авто»):',
         ctx_turns: '✏ Макс. ходов (2..100 или 0 / «безлимит»):',
         ctx_idle: '✏ Простой в минутах (0..1440, 0 — выкл):',
         add_access: `➕ Новый ID → L${action.level} (${lvlName})\nОтправьте Telegram ID (можно через запятую${action.level === 2 ? '; каналы/чаты < 0' : ''}):`,
+        add_wl_group: '➕ Новая группа в белый список\nОтправьте отрицательный Chat ID (можно через запятую, например -1001234567890):',
+        add_wl_dm: '➕ Пользователь в белый список ЛС\nОтправьте положительный User ID (можно через запятую):',
       };
       const ret = action.field.startsWith('ctx_')
         ? 'ctx'
         : action.field === 'add_access'
           ? 'access'
-          : action.field.startsWith('m_')
-            ? 'edit_m'
+          : (action.field === 'add_wl_group' || action.field === 'add_wl_dm')
+            ? 'wl'
             : 'home';
-      const cancelMeta = ret === 'edit_m' ? { p: action.p, m: action.m, page: action.page || 0 } : {};
       return {
         toast: 'Жду ввод',
         view: {
           text: prompts[action.field] || 'Отправьте значение:',
           reply_markup: {
             inline_keyboard: [[
-              { text: 'Отмена', callback_data: this._tok({ op: 'cancel_input', ret, ...cancelMeta }) },
-              { text: '✖', callback_data: this._tok({ op: 'close' }) },
+              { text: 'Отмена', callback_data: this._tok({ op: 'cancel_input', ret }, scope) },
+              { text: '✖', callback_data: this._tok({ op: 'close' }, scope) },
             ]],
           },
         },
@@ -1531,16 +2059,16 @@ export class PiModelManager {
     throw new Error('Действие недоступно.');
   }
 
-  hasPendingInput(chatId, userId) {
-    const key = `${chatId}:${userId}`;
+  hasPendingInput(chatId, userId, threadId = 0) {
+    const key = this._pendingKey(chatId, userId, threadId);
     const entry = this.pendingInputs.get(key);
     if (!entry) return false;
     if (entry.expires <= Date.now()) { this.pendingInputs.delete(key); return false; }
     return true;
   }
 
-  isPendingSensitive(chatId, userId) {
-    const key = `${chatId}:${userId}`;
+  isPendingSensitive(chatId, userId, threadId = 0) {
+    const key = this._pendingKey(chatId, userId, threadId);
     const entry = this.pendingInputs.get(key);
     if (!entry) return false;
     if (entry.expires <= Date.now()) { this.pendingInputs.delete(key); return false; }
@@ -1548,10 +2076,12 @@ export class PiModelManager {
   }
 
   async consumePendingInput(chatId, userId, text, hooks = {}) {
-    const key = `${chatId}:${userId}`;
+    const threadId = Number.isSafeInteger(hooks?.threadId) && hooks.threadId > 0 ? hooks.threadId : 0;
+    const key = this._pendingKey(chatId, userId, threadId);
     const entry = this.pendingInputs.get(key);
     if (!entry || entry.expires <= Date.now()) { this.pendingInputs.delete(key); return null; }
     const val = String(text || '').trim();
+    const scope = { chatId, userId };
     const getStats = () => hooks?.getSessionStats?.() ?? null;
     const finish = (result) => {
       if (this.pendingInputs.get(key) === entry) this.pendingInputs.delete(key);
@@ -1559,29 +2089,9 @@ export class PiModelManager {
     };
     if (!ALLOWED_ASK_FIELDS.has(entry.field)) {
       this.pendingInputs.delete(key);
-      throw new Error('Регистрация и правка провайдеров через бота отключена.');
+      throw new Error('Добавление и редактирование моделей/провайдеров через бота отключено — обновляйте models.json на сервере.');
     }
-    if (entry.field === 'm_ctx') {
-      this._requireEditableModel(entry.p, entry.m);
-      const parsed = parseCompactInt(val);
-      await this.upsertModel(entry.p, entry.m, { contextWindow: parsed });
-      return finish({ view: await this.renderModelEdit(entry.p, entry.m, entry.page || 0), summary: `Ctx: ${this._formatCompactTokens(parsed)}` });
-    }
-    if (entry.field === 'm_max') {
-      this._requireEditableModel(entry.p, entry.m);
-      const parsed = parseCompactInt(val);
-      await this.upsertModel(entry.p, entry.m, { maxTokens: parsed });
-      return finish({ view: await this.renderModelEdit(entry.p, entry.m, entry.page || 0), summary: `Out: ${this._formatCompactTokens(parsed)}` });
-    }
-    if (entry.field === 'm_name') {
-      this._requireEditableModel(entry.p, entry.m);
-      if (!val || val.length > 80) throw new Error('Имя модели: от 1 до 80 символов.');
-      await this.upsertModel(entry.p, entry.m, { name: val });
-      return finish({ view: await this.renderModelEdit(entry.p, entry.m, entry.page || 0), summary: `Имя: ${val}` });
-    }
-    if (entry.field === 'add_access') {
-      const level = Number(entry.level);
-      if (![1, 2].includes(level)) throw new Error('Выберите уровень доступа (1 или 2).');
+    if (entry.field === 'add_access' || entry.field === 'add_wl_group' || entry.field === 'add_wl_dm') {
       const rawTokens = [...new Set(val.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean))];
       if (!rawTokens.length || rawTokens.length > 20) {
         throw new Error('Укажите от 1 до 20 числовых Telegram ID.');
@@ -1590,6 +2100,25 @@ export class PiModelManager {
         if (!/^-?\d+$/.test(tok)) throw new Error(`Некорректный ID: ${tok}`);
         const id = Number(tok);
         if (!Number.isSafeInteger(id) || id === 0) throw new Error(`Некорректный ID: ${tok}`);
+        return id;
+      });
+      if (entry.field === 'add_wl_group') {
+        for (const id of parsedIds) this.addWhitelistGroup(id);
+        const summary = parsedIds.length === 1
+          ? `Группа ${parsedIds[0]} → белый список`
+          : `Добавлено групп в белый список: ${parsedIds.length}`;
+        return finish({ view: this.renderWhitelistMenu(0, scope), summary });
+      }
+      if (entry.field === 'add_wl_dm') {
+        for (const id of parsedIds) this.addWhitelistDm(id);
+        const summary = parsedIds.length === 1
+          ? `Пользователь ${parsedIds[0]} → белый список ЛС`
+          : `Добавлено в белый список ЛС: ${parsedIds.length}`;
+        return finish({ view: this.renderWhitelistMenu(0, scope), summary });
+      }
+      const level = Number(entry.level);
+      if (![1, 2].includes(level)) throw new Error('Выберите уровень доступа (1 или 2).');
+      for (const id of parsedIds) {
         if (id < 0 && level !== 2) {
           throw new Error('Уровень 1 — только для User ID (> 0). Отрицательный ID канала/чата доступен для уровня 2.');
         }
@@ -1600,14 +2129,13 @@ export class PiModelManager {
         if (level > envLevel) {
           throw new Error(`ID ${id} уже имеет L${envLevel} в .env — понизить можно только в .env.`);
         }
-        return id;
-      });
+      }
       for (const id of parsedIds) this.setAccessLevel(id, level);
       const lvlName = ACCESS_LEVEL_NAMES[level];
       const summary = parsedIds.length === 1
         ? `ID ${parsedIds[0]} → L${level} (${lvlName})`
         : `Добавлено ID (${parsedIds.length}) → L${level} (${lvlName})`;
-      return finish({ view: this.renderAccessMenu(0), summary });
+      return finish({ view: this.renderAccessMenu(0, scope), summary });
     }
     if (entry.field === 'ctx_tokens') {
       const lower = val.toLowerCase();
@@ -1619,7 +2147,7 @@ export class PiModelManager {
       }
       const updated = this.updateSessionSettings({ maxContextTokens: tokens });
       return finish({
-        view: this.renderContextMenu(getStats()),
+        view: this.renderContextMenu(getStats(), scope),
         summary: `Лимит контекста: ${updated.maxContextTokens === 0 ? 'авто' : this._formatTokens(updated.maxContextTokens)}`,
       });
     }
@@ -1631,7 +2159,7 @@ export class PiModelManager {
       else throw new Error('Макс. ходов (maxTurns): целое число от 2 до 100 (или 0 — безлимит).');
       const updated = this.updateSessionSettings({ maxTurns: turns });
       return finish({
-        view: this.renderContextMenu(getStats()),
+        view: this.renderContextMenu(getStats(), scope),
         summary: `Макс. ходов: ${updated.maxTurns === 0 ? 'безлимит' : updated.maxTurns}`,
       });
     }
@@ -1643,7 +2171,7 @@ export class PiModelManager {
       else throw new Error('Сброс при простое (idleResetMinutes): целое число от 0 до 1440 минут (0 — выкл).');
       const updated = this.updateSessionSettings({ idleResetMinutes: minutes });
       return finish({
-        view: this.renderContextMenu(getStats()),
+        view: this.renderContextMenu(getStats(), scope),
         summary: `Простой: ${updated.idleResetMinutes === 0 ? 'выкл' : `${updated.idleResetMinutes}м`}`,
       });
     }

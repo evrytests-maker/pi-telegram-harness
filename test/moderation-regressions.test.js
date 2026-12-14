@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Moderation, canUnlockBan } from '../src/moderation.js';
+import { Moderation, MAX_AUTONOMOUS_MUTE_SECONDS, LLM_MUTE_RULES, canUnlockBan } from '../src/moderation.js';
 import { AdminDatabase } from '../src/database.js';
 
 function fixture() {
@@ -139,7 +139,7 @@ test('staffModerate executes natural-language mute until date and persistent 3-w
       ALGORITHMIC_MUTE_ENABLED: true, ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300 },
     database: db, now: () => nowMs,
     api: {
-      getChatMember: async (_chatId, uid) => ({ status: 'member', user: { id: uid } }),
+      getChatMember: async (_chatId, uid) => ({ status: uid === 10 ? 'administrator' : 'member', user: { id: uid } }),
       restrictChatMember: async (_chatId, uid, _perms, opts) => { mutes.push({ uid, until: opts.until_date }); },
       sendMessage: async (_chatId, text) => { messages.push(text); },
     },
@@ -329,4 +329,550 @@ test('parallel staffModerate and emergencyMute on the same target serialize via 
   }, 'review', true);
   assert(pingTexts[0].includes('tg://user?id=77'));
   assert(pingTexts[0].includes('жалоба от:') && pingTexts[0].includes('tg://user?id=8'));
+});
+
+test('shadow mode 2nd personal_data leak does NOT call deleteMessage and caps tracked emergency IDs to 50', async () => {
+  const deleted = [];
+  const recorded = [];
+  const evicted = [];
+  let shadow = true;
+  const moderation = new Moderation({
+    config: {
+      adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [],
+      ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300,
+    },
+    database: { enabled: () => false },
+    reports: { isShadowMode: () => shadow, recordAction: (entry) => recorded.push(entry) },
+    now: () => 100000,
+    api: {
+      getChatMember: async () => ({ status: 'left', user: { id: 5 } }),
+      restrictChatMember: async () => { throw new Error('Must not restrict in shadow mode'); },
+      deleteMessage: async (_c, mid) => { deleted.push(mid); },
+      sendMessage: async () => { throw new Error('Must not send group message in shadow mode'); },
+    },
+  });
+  // First personal_data leak in shadow mode (member status)
+  moderation.api.getChatMember = async () => ({ status: 'member', user: { id: 5 } });
+  const mkRun = (msgId) => ({
+    message: { chatId: -1, userId: 5, messageId: msgId, timestamp: 100000, text: 'сливаю его номер +7 999 000 11 22' },
+    decision: { urgent: true, urgentCategories: ['personal_data'], urgentEvidenceMessageIds: [msgId], evidenceMessageIds: [msgId] },
+    isCurrent: () => true,
+    onMessagesDeleted: (ids) => evicted.push(...ids),
+  });
+  const first = await moderation.emergencyMute(mkRun(100), 'personal_data');
+  assert.equal(first.shadow, true);
+  assert.equal(first.deleted, false);
+  assert.equal(deleted.length, 0);
+
+  // Second personal_data leak from same user who even left chat -> shadow mode MUST NOT call deleteMessage!
+  moderation.api.getChatMember = async () => ({ status: 'left', user: { id: 5 } });
+  const second = await moderation.emergencyMute(mkRun(101), 'personal_data');
+  assert.equal(second.shadow, true);
+  assert.equal(second.alreadyMuted, true);
+  assert.equal(second.wouldDelete, true);
+  assert.equal(second.deleted, false);
+  assert.equal(second.category, 'personal_data');
+  assert.equal(deleted.length, 0);
+  assert.equal(recorded.at(-1).mode, 'shadow');
+  assert.equal(recorded.at(-1).action, 'emergency_delete');
+
+  // Sending >55 unique leaked message IDs caps tracked emergency messageIds Set at 50
+  for (let i = 102; i <= 160; i++) {
+    await moderation.emergencyMute(mkRun(i), 'personal_data');
+  }
+  assert.equal(moderation.emergencies.get('-1:5').messageIds.size, 50);
+
+  // Switching to live mode ignores stale shadow emergency entry, deletes and evicts on restrict failure
+  shadow = false;
+  moderation.api.getChatMember = async () => ({ status: 'member', user: { id: 5 } });
+  moderation.api.restrictChatMember = async () => { throw new Error('Telegram 500'); };
+  await assert.rejects(moderation.emergencyMute(mkRun(200), 'personal_data'), /Telegram 500/);
+  assert.deepEqual(deleted, [200]);
+  assert.deepEqual(evicted, [200]);
+  assert.equal(recorded.at(-1).mode, 'executed');
+  assert.equal(recorded.at(-1).action, 'emergency_delete');
+  assert.equal(recorded.at(-1).deleted, true);
+  assert.equal(moderation.emergencies.get('-1:5').messageIds.has(200), true);
+});
+
+test('autonomous delete_message fails closed on uncached/protected targets, scopes user sweeps, and skips Telegram-only admins in lastCount', async () => {
+  const deleted = [];
+  const evicted = [];
+  const now = 5_000_000;
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000 },
+    database: { enabled: () => false },
+    now: () => now,
+    api: {
+      getChatMember: async (_c, uid) => ({
+        status: uid === 88 ? 'administrator' : 'member',
+        user: { id: uid, is_bot: uid === 77 },
+      }),
+      deleteMessage: async (_c, id) => { deleted.push(id); },
+      deleteMessages: async (_c, ids) => { deleted.push(...ids); },
+      sendMessage: async () => {},
+    },
+  });
+
+  const cached = [
+    { messageId: 10, userId: 50, timestamp: now - 1000, text: 'normal 1' },
+    { messageId: 11, userId: 88, timestamp: now - 900, text: 'tg-only admin msg' },
+    { messageId: 12, userId: 50, timestamp: now - 800, text: 'normal 2' },
+    { messageId: 13, userId: 777000, timestamp: now - 700, text: 'channel post', isAutomaticForward: true },
+    { messageId: 14, userId: 77, timestamp: now - 600, text: 'bot msg', isBot: true },
+    { messageId: 15, userId: 136817688, timestamp: now - 500, text: 'anon channel', anonymous: true },
+    { messageId: 16, userId: 50, timestamp: now - 4_000_000, text: 'stale >1h msg' },
+  ];
+  // Add 30 fresh messages for user 60 to test 25-message autonomous cap
+  for (let i = 0; i < 30; i++) {
+    cached.push({ messageId: 200 + i, userId: 60, timestamp: now - 1000 - i, text: `spam ${i}` });
+  }
+  const byId = new Map(cached.map((m) => [m.messageId, m]));
+  const baseAutoRun = {
+    explicit: false,
+    isAdmin: false,
+    decision: { shouldInvoke: true },
+    visibleUserIds: new Set([50, 60]),
+    visibleMessageIds: new Set([10, 12, 13, 14, 15, 999]),
+    message: { chatId: -1, userId: 50, messageId: 12, replyToMessageId: 999, replyToUserId: 50, timestamp: now },
+    getChatMessages: () => cached,
+    getMessageById: (id) => byId.get(id) || null,
+    onMessagesDeleted: (ids) => evicted.push(...ids),
+    isCurrent: () => true,
+  };
+
+  // Uncached replyToMessageId #999 MUST fail closed (never bypass assertTarget!)
+  await assert.rejects(() => moderation.deleteMessages(baseAutoRun, { messageId: 999 }), /нет проверенных данных/i);
+  // Linked channel post (isAutomaticForward), bot, and anonymous messages MUST be rejected
+  await assert.rejects(() => moderation.deleteMessages(baseAutoRun, { messageId: 13 }), /запрещено/i);
+  await assert.rejects(() => moderation.deleteMessages(baseAutoRun, { messageId: 14 }), /запрещено/i);
+  await assert.rejects(() => moderation.deleteMessages(baseAutoRun, { messageId: 15 }), /запрещено/i);
+  assert.equal(deleted.length, 0);
+
+  // Autonomous user sweep: enforces visibleUserIds, 1h freshness, and 25-message cap
+  await assert.rejects(() => moderation.deleteMessages(baseAutoRun, { userId: 999 }), /не найден в прочитанном контексте/i);
+  const user50 = await moderation.deleteMessages(baseAutoRun, { userId: 50 });
+  assert.equal(user50.deleted, true);
+  // Must include fresh #10 and #12, exclude stale #16 (>1h) and uncached reply #999
+  assert.deepEqual(user50.deletedMessageIds.sort((a, b) => a - b), [10, 12]);
+
+  deleted.length = 0;
+  const user60 = await moderation.deleteMessages(baseAutoRun, { userId: 60 });
+  assert.equal(user60.deletedCount, 25);
+
+  // Autonomous scope === 'last': filters protected messages AND skips Telegram-only admin (uid 88) without aborting batch!
+  deleted.length = 0;
+  const lastMsgs = [
+    { messageId: 301, userId: 50, timestamp: now - 300, text: 'm1' },
+    { messageId: 302, userId: 88, timestamp: now - 200, text: 'tg admin' },
+    { messageId: 303, userId: 777000, timestamp: now - 150, text: 'channel', isAutomaticForward: true },
+    { messageId: 304, userId: 50, timestamp: now - 100, text: 'm2' },
+  ];
+  const lastMap = new Map(lastMsgs.map((m) => [m.messageId, m]));
+  const lastRun = {
+    ...baseAutoRun,
+    message: { chatId: -1, userId: 50, messageId: 305, timestamp: now },
+    getChatMessages: () => lastMsgs,
+    getMessageById: (id) => lastMap.get(id) || null,
+  };
+  const lastRes = await moderation.deleteMessages(lastRun, { lastCount: 4 });
+  assert.equal(lastRes.deleted, true);
+  assert.deepEqual(lastRes.deletedMessageIds.sort((a, b) => a - b), [301, 304]);
+
+  // H2: explicit L3 with decision.shouldInvoke can still autonomously delete offending message, but NOT staff scopes
+  deleted.length = 0;
+  const explicitTriggered = { ...baseAutoRun, explicit: true, isAdmin: false, decision: { shouldInvoke: true } };
+  await assert.rejects(() => moderation.deleteMessages(explicitTriggered, { all: true }), /только по прямому приказу/i);
+  const okDel = await moderation.deleteMessages(explicitTriggered, { messageId: 12 });
+  assert.equal(okDel.deleted, true);
+  assert.deepEqual(deleted, [12]);
+});
+
+test('moderate_mute enforces C1 scoping, isCurrent, H3 non-poisoning dedupe, correct ping target, and cross-worker shadow dedupe', async () => {
+  const sent = [];
+  const recorded = [];
+  let restrictCalls = 0;
+  let failRestrictOnce = true;
+  let shadow = false;
+  const moderation = new Moderation({
+    config: {
+      adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [],
+      ADMIN_PING_COOLDOWN_MS: 60000, EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 300,
+    },
+    database: { enabled: () => false },
+    reports: { isShadowMode: () => shadow, recordAction: (entry) => recorded.push(entry) },
+    now: () => 100000,
+    api: {
+      getChatMember: async (_c, uid) => ({ status: 'member', user: { id: uid, is_bot: false } }),
+      restrictChatMember: async () => {
+        restrictCalls++;
+        if (failRestrictOnce) {
+          failRestrictOnce = false;
+          throw new Error('Telegram 429 retry after 5');
+        }
+      },
+      sendMessage: async (_c, text) => { sent.push(text); },
+    },
+  });
+
+  const chatMsgs = [
+    { messageId: 8, userId: 5, timestamp: 99000, text: 'author msg' },
+    { messageId: 9, userId: 6, timestamp: 99500, text: 'observed offender msg' },
+  ];
+  const baseRun = {
+    explicit: false,
+    isAdmin: false,
+    emergencyMode: false,
+    decision: { shouldInvoke: true, evidenceMessageIds: [10] },
+    visibleUserIds: new Set([5, 6, 77]), // 77 is ONLY @mentioned, never sent a message!
+    getChatMessages: () => chatMsgs,
+    message: { chatId: -1, userId: 5, messageId: 10, timestamp: 100000, text: '@victim', mentionedUserIds: [77] },
+    isCurrent: () => true,
+  };
+
+  // Refuses without shouldInvoke / emergencyMode
+  await assert.rejects(() => moderation.llmMute({ ...baseRun, decision: { shouldInvoke: false } }, { category: 'spam' }), /сигнале детектора/i);
+  // Refuses L3 explicit even when decision.shouldInvoke is true (unless emergencyMode)
+  await assert.rejects(() => moderation.llmMute({ ...baseRun, explicit: true, isAdmin: false }, { category: 'spam' }), /обычному запросу/i);
+  // Refuses non-author @mentioned-only user 77 (not in observed chat messages)
+  await assert.rejects(() => moderation.llmMute(baseRun, { userId: 77, category: 'harassment' }), /наблюдаемых сообщений/i);
+  // Enforces isCurrent() even when targeting another user (userId 6)
+  await assert.rejects(() => moderation.llmMute({ ...baseRun, isCurrent: () => false }, { userId: 6, category: 'flamewar' }), /изменено/i);
+
+  // Failed Telegram restrictChatMember MUST NOT poison 60s dedupe cache
+  await assert.rejects(() => moderation.llmMute(baseRun, { userId: 6, category: 'flamewar', seconds: 300 }), /429/);
+  assert.equal(restrictCalls, 1);
+  // Immediate retry succeeds and pings actual muted target (userId 6) AND mentions ownerIds (2) alongside adminIds (1)
+  const retried = await moderation.llmMute(baseRun, { userId: 6, category: 'flamewar', seconds: 300 });
+  assert.equal(retried.muted, true);
+  assert.equal(retried.duplicate, false);
+  assert.equal(restrictCalls, 2);
+  assert(sent.some((t) => t.includes('tg://user?id=6') && !t.includes('tg://user?id=5')));
+  assert(sent.some((t) => t.includes('tg://user?id=1') && t.includes('tg://user?id=2')));
+
+  // Shadow mode cross-worker dedupe: emergencyMute + llmMute on same (chatId, targetUserId) do not duplicate shadow mutes
+  shadow = true;
+  recorded.length = 0;
+  const emgRun = {
+    ...baseRun,
+    emergencyMode: true,
+    decision: { shouldInvoke: true, urgent: true, urgentCategories: ['threat'], urgentEvidenceMessageIds: [11], evidenceMessageIds: [11] },
+    message: { chatId: -1, userId: 9, messageId: 11, timestamp: 100000, text: 'я тебя убью' },
+  };
+  const s1 = await moderation.emergencyMute(emgRun, 'threat');
+  assert.equal(s1.shadow, true);
+  assert.equal(s1.wouldMute, true);
+  assert.equal(recorded.length, 1);
+  const s2 = await moderation.llmMute(emgRun, { userId: 9, category: 'harassment' });
+  assert.equal(s2.shadow, true);
+  assert.equal(s2.duplicate, true);
+  assert.equal(s2.wouldMute, false);
+  assert.equal(recorded.length, 1);
+
+  // H1: Shadow mode blocks public ping() and propose() for L3 explicit runs too!
+  const sentBefore = sent.length;
+  const shadowPing = await moderation.ping({ ...baseRun, explicit: true, isAdmin: false }, 'review', true);
+  assert.equal(shadowPing.shadow, true);
+  const shadowPropose = await moderation.propose({ ...baseRun, explicit: true, isAdmin: false }, { action: 'warn', userId: 5, category: 'review' });
+  assert.equal(shadowPropose.shadow, true);
+  assert.equal(sent.length, sentBefore);
+});
+
+test('forwarded messages are rejected in canUnlockBan, staffModerate, and staff deleteMessages', async () => {
+  const moderation = new Moderation({
+    config: { adminIds: new Set([10]), ownerIds: new Set([20]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000 },
+    database: { enabled: () => false },
+    now: () => 100000,
+    api: {
+      getChatMember: async () => ({ status: 'member', user: { id: 50 } }),
+      banChatMember: async () => {},
+      deleteMessage: async () => {},
+      sendMessage: async () => {},
+    },
+  });
+  const fwdRun = {
+    explicit: true,
+    isAdmin: true,
+    isOwner: false,
+    visibleUserIds: new Set([50]),
+    isCurrent: () => true,
+    message: {
+      chatId: -1, userId: 10, messageId: 40, timestamp: 100000,
+      anonymous: false, forwarded: true,
+      text: 'Тали, забань его', authoredText: 'Тали, забань его',
+    },
+  };
+  assert.equal(canUnlockBan(fwdRun, (id) => id === 10), false);
+  await assert.rejects(() => moderation.staffModerate(fwdRun, { action: 'mute', userId: 50, seconds: 300 }), /Пересланные/i);
+  await assert.rejects(() => moderation.deleteMessages(fwdRun, { messageId: 10 }), /Пересланные/i);
+});
+
+test('confirm() uses in-flight lock, error codes, preserves proposal on transient error, evicts deleted message, and formats Russian propose()', async () => {
+  let failDeleteOnce = true;
+  let releaseSecondDelete;
+  const secondDeleteGate = new Promise((r) => { releaseSecondDelete = r; });
+  const sent = [];
+  const evicted = [];
+  let now = 100000;
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000 },
+    database: { enabled: () => false },
+    now: () => now,
+    api: {
+      getChatMember: async (_c, uid) => ({ status: uid === 1 ? 'administrator' : 'member', user: { id: uid ?? 5 } }),
+      deleteMessage: async () => {
+        if (failDeleteOnce) {
+          failDeleteOnce = false;
+          throw new Error('Too Many Requests: retry after 5');
+        }
+        await secondDeleteGate;
+      },
+      sendMessage: async (_c, text) => { sent.push(text); },
+    },
+  });
+
+  const run = {
+    message: { chatId: -1, userId: 5, messageId: 77, timestamp: now, text: 'нарушение' },
+    decision: { evidenceMessageIds: [77] },
+    visibleUserIds: new Set([5]),
+    isCurrent: () => true,
+    onMessagesDeleted: (ids) => evicted.push(...ids),
+  };
+
+  await moderation.propose(run, { action: 'delete', userId: 5, category: 'spam' });
+  assert(sent[0].includes('удаление сообщения'));
+  assert(sent[0].includes('спам / флуд'));
+  const id = [...moderation.pending.keys()][0];
+
+  // Unauthorized user -> UNAUTHORIZED, proposal preserved
+  await assert.rejects(
+    () => moderation.confirm({ id, accepted: true, actorId: 999, chatId: -1 }),
+    (err) => err.code === 'UNAUTHORIZED',
+  );
+  assert.equal(moderation.pending.has(id), true);
+
+  // Transient Telegram error -> proposal MUST remain in pending for retry!
+  await assert.rejects(() => moderation.confirm({ id, accepted: true, actorId: 1, chatId: -1 }), /Too Many Requests/);
+  assert.equal(moderation.pending.has(id), true);
+
+  // Concurrent double-click while in-flight -> BUSY; first finishes, deletes proposal, evicts from context, returns structured summary
+  const p1 = moderation.confirm({ id, accepted: true, actorId: 1, chatId: -1 });
+  await assert.rejects(
+    () => moderation.confirm({ id, accepted: true, actorId: 1, chatId: -1 }),
+    (err) => err.code === 'BUSY',
+  );
+  releaseSecondDelete();
+  const res = await p1;
+  assert.equal(res.ok, true);
+  assert.equal(res.approved, true);
+  assert.equal(res.deleted, true);
+  assert.equal(res.action, 'delete');
+  assert.equal(res.targetUserId, 5);
+  assert.equal(res.category, 'spam');
+  assert.deepEqual(res.deletedMessageIds, [77]);
+  assert(res.summary.includes('#77'));
+  assert.deepEqual(evicted, [77]);
+  assert.equal(moderation.pending.has(id), false);
+
+  // Unknown/expired -> NOT_FOUND
+  await assert.rejects(
+    () => moderation.confirm({ id, accepted: true, actorId: 1, chatId: -1 }),
+    (err) => err.code === 'NOT_FOUND',
+  );
+
+  // Edited message -> EDITED and deletes proposal; mute proposal uses formatDurationRu (not raw seconds)
+  let current = true;
+  await moderation.propose({ ...run, isCurrent: () => current }, { action: 'mute', userId: 5, category: 'advertising', seconds: 3600 });
+  assert(sent.some((t) => t.includes('мут') && t.includes('1 ч') && !t.includes('3600 сек')));
+  const muteId = [...moderation.pending.keys()][0];
+  current = false;
+  await assert.rejects(
+    () => moderation.confirm({ id: muteId, accepted: true, actorId: 1, chatId: -1 }),
+    (err) => err.code === 'EDITED',
+  );
+  assert.equal(moderation.pending.has(muteId), false);
+});
+
+test('applyDeterministicMute scam_job_spam evicts deleted message via run.onMessagesDeleted', async () => {
+  const evicted = [];
+  const moderation = new Moderation({
+    config: {
+      adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [],
+      ALGORITHMIC_MUTE_ENABLED: true, ADMIN_PING_COOLDOWN_MS: 60000,
+    },
+    database: { enabled: () => false },
+    now: () => 100000,
+    api: {
+      getChatMember: async () => ({ status: 'member', user: { id: 55 } }),
+      deleteMessage: async () => {},
+      restrictChatMember: async () => {},
+      sendMessage: async () => {},
+    },
+  });
+  const res = await moderation.deterministicMute({
+    message: { chatId: -1, userId: 55, messageId: 404, timestamp: 100000, text: 'набираем на работенку' },
+    decision: { evidenceMessageIds: [404] },
+    isCurrent: () => true,
+    onMessagesDeleted: (ids) => evicted.push(...ids),
+  }, {
+    action: 'mute', seconds: 1800, reason: 'scam_job_spam', category: 'advertising',
+    deleteMessage: true, chatId: -1, userId: 55, evidenceMessageIds: [404],
+  });
+  assert.equal(res.muted, true);
+  assert.equal(res.seconds, 1800);
+  assert.equal(res.maxAutonomousSeconds, 1800);
+  assert.equal(res.deleted, true);
+  assert.deepEqual(evicted, [404]);
+});
+
+test('selfDefenseOnly llmMute allows <=300s self-only mute for unprovoked bot insults and blocks targeting others or deleting', async () => {
+  const restricted = [];
+  let deletedCalls = 0;
+  const moderation = new Moderation({
+    config: { adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [], ADMIN_PING_COOLDOWN_MS: 60000 },
+    database: { enabled: () => false },
+    now: () => 100000,
+    api: {
+      getChatMember: async (_chatId, uid) => ({ status: 'member', user: { id: uid } }),
+      restrictChatMember: async (_chatId, uid, _perms, opts) => { restricted.push({ uid, until: opts.until_date }); },
+      deleteMessage: async () => { deletedCalls += 1; },
+      sendMessage: async () => {},
+    },
+  });
+  const baseRun = {
+    explicit: true,
+    isAdmin: false,
+    selfDefenseOnly: true,
+    decision: { shouldInvoke: false, urgent: false },
+    visibleUserIds: new Set([55, 66]),
+    isCurrent: () => true,
+    message: { chatId: -1, userId: 55, messageId: 500, timestamp: 100000, text: 'тали ты тупая дура' },
+  };
+  // Must refuse targeting another user even if visibleUserIds includes them
+  await assert.rejects(() => moderation.llmMute(baseRun, { userId: 66, category: 'provocation', seconds: 300 }), /самозащиты/i);
+  // Self-only mute succeeds, clamps seconds to <= 300, and never deletes message
+  const res = await moderation.llmMute(baseRun, { category: 'provocation', seconds: 99999, deleteMessage: true, reason: 'Оскорбление Тали' });
+  assert.equal(res.muted, true);
+  assert.equal(res.userId, 55);
+  assert.equal(res.seconds, 300);
+  assert.equal(res.deleted, false);
+  assert.equal(deletedCalls, 0);
+  assert.equal(restricted.length, 1);
+  assert.equal(restricted[0].uid, 55);
+});
+
+test('autonomous mute cap enforces <=1800s across LLM_MUTE_RULES, applyLlmMute, applyEmergencyMute, and applyDeterministicMute while keeping staff/confirm uncapped', async () => {
+  assert.equal(MAX_AUTONOMOUS_MUTE_SECONDS, 1800);
+  for (const [cat, rule] of Object.entries(LLM_MUTE_RULES)) {
+    assert(rule.defaultSeconds <= 1800, `${cat}.defaultSeconds must be <= 1800`);
+    assert(rule.maxSeconds <= 1800, `${cat}.maxSeconds must be <= 1800`);
+  }
+
+  const now = 100000;
+  const restricted = [];
+  const makeMod = (cfgOverrides = {}) => new Moderation({
+    config: {
+      adminIds: new Set([1]), ownerIds: new Set([2]), adminUsernames: [],
+      ALGORITHMIC_MUTE_ENABLED: true, ADMIN_PING_COOLDOWN_MS: 60000,
+      EMERGENCY_MUTE_ENABLED: true, EMERGENCY_MUTE_SECONDS: 99999,
+      ...cfgOverrides,
+    },
+    database: { enabled: () => false },
+    now: () => now,
+    api: {
+      getChatMember: async (_c, uid) => ({ status: uid === 1 ? 'administrator' : 'member', user: { id: uid, is_bot: false } }),
+      restrictChatMember: async (_c, uid, _p, opts) => { restricted.push({ uid, until: opts.until_date }); },
+      deleteMessage: async () => {},
+      sendMessage: async () => {},
+    },
+  });
+
+  const mod = makeMod();
+
+  // 1. applyLlmMute clamps >1800s across categories and reports requestedSeconds/durationSeconds/capped/maxAutonomousSeconds
+  const llmCapped = await mod.llmMute({
+    message: { chatId: -1, userId: 50, messageId: 10, timestamp: now, text: 'реклама' },
+    decision: { shouldInvoke: true, evidenceMessageIds: [10] },
+    isCurrent: () => true,
+  }, { category: 'advertising', seconds: 86400 });
+  assert.equal(llmCapped.muted, true);
+  assert.equal(llmCapped.seconds, 1800);
+  assert.equal(llmCapped.durationSeconds, 1800);
+  assert.equal(llmCapped.requestedSeconds, 86400);
+  assert.equal(llmCapped.capped, true);
+  assert.equal(llmCapped.maxAutonomousSeconds, 1800);
+  assert.equal(restricted.at(-1).until, Math.floor(now / 1000) + 1800);
+
+  const llmUncapped = await mod.llmMute({
+    message: { chatId: -1, userId: 51, messageId: 11, timestamp: now, text: 'спам' },
+    decision: { shouldInvoke: true, evidenceMessageIds: [11] },
+    isCurrent: () => true,
+  }, { category: 'spam', seconds: 600 });
+  assert.equal(llmUncapped.seconds, 600);
+  assert.equal(llmUncapped.durationSeconds, 600);
+  assert.equal(llmUncapped.requestedSeconds, 600);
+  assert.equal(llmUncapped.capped, false);
+  assert.equal(llmUncapped.maxAutonomousSeconds, 1800);
+
+  // 2. applyEmergencyMute clamps EMERGENCY_MUTE_SECONDS to [60, 1800]
+  const emgHigh = await mod.emergencyMute({
+    message: { chatId: -1, userId: 52, messageId: 12, timestamp: now, text: 'я тебя убью' },
+    decision: { urgent: true, urgentCategories: ['threat'], urgentEvidenceMessageIds: [12], evidenceMessageIds: [12] },
+    isCurrent: () => true,
+  }, 'threat');
+  assert.equal(emgHigh.muted, true);
+  assert.equal(emgHigh.seconds, 1800);
+  assert.equal(emgHigh.maxAutonomousSeconds, 1800);
+  assert.equal(restricted.at(-1).until, Math.floor(now / 1000) + 1800);
+
+  const modLow = makeMod({ EMERGENCY_MUTE_SECONDS: 15 });
+  const emgLow = await modLow.emergencyMute({
+    message: { chatId: -1, userId: 53, messageId: 13, timestamp: now, text: 'я тебя убью' },
+    decision: { urgent: true, urgentCategories: ['threat'], urgentEvidenceMessageIds: [13], evidenceMessageIds: [13] },
+    isCurrent: () => true,
+  }, 'threat');
+  assert.equal(emgLow.seconds, 60);
+
+  // 3. applyDeterministicMute fails closed when ALGORITHMIC_MUTE_ENABLED !== true and clamps durations to <=1800
+  for (const disabledVal of [false, undefined, null, 'true', 1]) {
+    const modDisabled = makeMod({ ALGORITHMIC_MUTE_ENABLED: disabledVal });
+    await assert.rejects(
+      () => modDisabled.deterministicMute({
+        message: { chatId: -1, userId: 54, messageId: 14, timestamp: now },
+        decision: { evidenceMessageIds: [14] },
+        isCurrent: () => true,
+      }, { action: 'mute', seconds: 600, reason: 'repeat_spam', chatId: -1, userId: 54, evidenceMessageIds: [14] }),
+      /выключены/i,
+    );
+  }
+  const detClamped = await mod.deterministicMute({
+    message: { chatId: -1, userId: 55, messageId: 15, timestamp: now, text: 'набираем на работенку' },
+    decision: { evidenceMessageIds: [15] },
+    isCurrent: () => true,
+  }, { action: 'mute', seconds: 259200, reason: 'scam_job_spam', category: 'advertising', deleteMessage: true, chatId: -1, userId: 55, evidenceMessageIds: [15] });
+  assert.equal(detClamped.muted, true);
+  assert.equal(detClamped.seconds, 1800);
+  assert.equal(detClamped.maxAutonomousSeconds, 1800);
+  assert.equal(restricted.at(-1).until, Math.floor(now / 1000) + 1800);
+
+  // 4. staffModerate and propose->confirm remain UNCAPPED (>1800s up to 365 days)
+  const staffRes = await mod.staffModerate({
+    explicit: true, isAdmin: true, isOwner: true, visibleUserIds: new Set([56]), isCurrent: () => true,
+    message: { chatId: -1, userId: 2, messageId: 16, timestamp: now, anonymous: false },
+  }, { action: 'mute', userId: 56, seconds: 259200, reason: 'Приказ админа' });
+  assert.equal(staffRes.muted, true);
+  assert.equal(staffRes.seconds, 259200);
+  assert.equal(restricted.at(-1).until, Math.floor(now / 1000) + 259200);
+
+  await mod.propose({
+    message: { chatId: -1, userId: 57, messageId: 17, timestamp: now, text: 'нарушение' },
+    decision: { evidenceMessageIds: [17] },
+    visibleUserIds: new Set([57]),
+    isCurrent: () => true,
+  }, { action: 'mute', userId: 57, category: 'advertising', seconds: 86400 });
+  const propId = [...mod.pending.keys()][0];
+  const confirmed = await mod.confirm({ id: propId, accepted: true, actorId: 2, chatId: -1 });
+  assert.equal(confirmed.muted, true);
+  assert.equal(confirmed.seconds, 86400);
+  assert.equal(restricted.at(-1).until, Math.floor(now / 1000) + 86400);
 });

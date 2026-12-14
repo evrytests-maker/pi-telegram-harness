@@ -17,9 +17,9 @@ function validIdentity(uid, gid) {
 
 export class PiSession {
   constructor({ id, root, containerRoot, allowed, uid, gid, defaultTimeoutMs, maxTimeoutMs, maxFileBytes,
-    sharedUidForTests, toolRunner, processCleaner }) {
+    privileged = false, sharedUidForTests, toolRunner, processCleaner }) {
     Object.assign(this, { id, root, containerRoot, uid, gid, defaultTimeoutMs, maxTimeoutMs, maxFileBytes,
-      sharedUidForTests, toolRunner, processCleaner });
+      privileged: Boolean(privileged), sharedUidForTests, toolRunner, processCleaner });
     this.allowed = new Set(allowed);
     this.closed = false;
     this.tainted = false;
@@ -30,6 +30,7 @@ export class PiSession {
 
   static async create({ root = '/workspace', allowed, uid, gid,
     defaultTimeoutMs = 8000, maxTimeoutMs = 15000, maxFileBytes = 1024 * 1024,
+    privileged = false,
     allowSharedUidForTests = false, toolRunner = runPiTool, processCleaner = killJobProcesses } = {}) {
     if (!Array.isArray(allowed) || allowed.length === 0 || allowed.length > PI_TOOL_NAMES.length
       || new Set(allowed).size !== allowed.length || allowed.some((name) => !PI_TOOL_NAMES.includes(name))) {
@@ -63,7 +64,8 @@ export class PiSession {
       await mkdir(directory, { mode: 0o700 });
       if (!sharedUidForTests) await chown(directory, uid, gid);
       return new PiSession({ id: randomUUID(), root: directory, containerRoot, allowed, uid, gid,
-        defaultTimeoutMs, maxTimeoutMs, maxFileBytes, sharedUidForTests, toolRunner, processCleaner });
+        defaultTimeoutMs, maxTimeoutMs, maxFileBytes, privileged: Boolean(privileged),
+        sharedUidForTests, toolRunner, processCleaner });
     } catch (error) {
       if (containerRoot) await rm(containerRoot, { recursive: true, force: true }).catch(() => {});
       if (!sharedUidForTests) reservedUids.delete(uid);
@@ -176,28 +178,49 @@ export class PiSessionManager {
     throw new Error('No unique Pi session UID is available');
   }
 
-  async create(allowed, sessionId) {
+  async create(allowed, sessionIdOrOptions, maybeOptions) {
     await this.prune();
     if (!Array.isArray(allowed)) throw new Error('Invalid Pi tool allowlist');
+    let sessionId = null;
+    let privileged = false;
+    if (typeof sessionIdOrOptions === 'string') {
+      sessionId = sessionIdOrOptions;
+      privileged = Boolean(maybeOptions?.privileged);
+    } else if (sessionIdOrOptions && typeof sessionIdOrOptions === 'object') {
+      sessionId = typeof sessionIdOrOptions.sessionId === 'string' ? sessionIdOrOptions.sessionId : null;
+      privileged = Boolean(sessionIdOrOptions.privileged);
+    }
+
     const selected = [...new Set(allowed)].filter((name) => this.serverAllowed.has(name));
-    if (typeof sessionId === 'string' && sessionId) {
+    if (sessionId) {
       const existing = this.sessions.get(sessionId);
-      if (existing && !existing.closed && !existing.tainted && selected.every((name) => existing.allowed.has(name))) {
+      if (existing && !existing.closed && !existing.tainted
+        && existing.allowed.size === selected.length
+        && selected.every((name) => existing.allowed.has(name))) {
+        if (privileged) existing.privileged = true;
         existing.lastUsed = Date.now();
         return { id: existing.id, tools: [...existing.allowed], reused: true };
       }
     }
     if (this.sessions.size >= this.maxSessions) {
-      const oldestIdle = [...this.sessions.values()]
-        .filter((s) => !s.active)
-        .sort((a, b) => a.lastUsed - b.lastUsed)[0];
-      if (oldestIdle) await this.close(oldestIdle.id);
+      const idle = [...this.sessions.values()].filter((s) => !s.active);
+      const oldestNonPrivileged = idle.filter((s) => !s.privileged).sort((a, b) => a.lastUsed - b.lastUsed)[0];
+      const oldestPrivileged = privileged
+        ? idle.filter((s) => s.privileged).sort((a, b) => a.lastUsed - b.lastUsed)[0]
+        : null;
+      const victim = oldestNonPrivileged || oldestPrivileged;
+      if (victim) await this.close(victim.id);
     }
-    if (this.sessions.size >= this.maxSessions) throw new Error('Pi session limit reached');
+    if (this.sessions.size >= this.maxSessions) {
+      const error = new Error('Pi session limit reached');
+      error.status = 429;
+      error.code = 'PI_SESSION_BUSY';
+      throw error;
+    }
     const shared = this.options.allowSharedUidForTests === true;
     const uid = shared ? process.getuid() : this.allocateUid();
     const gid = shared ? process.getgid() : uid;
-    const session = await PiSession.create({ ...this.options, allowed: selected, uid, gid });
+    const session = await PiSession.create({ ...this.options, allowed: selected, uid, gid, privileged });
     this.sessions.set(session.id, session);
     return { id: session.id, tools: [...session.allowed], reused: false };
   }

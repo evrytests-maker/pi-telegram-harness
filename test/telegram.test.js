@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TelegramController, parseDirectStaffOrder } from '../src/telegram.js';
+import { TelegramController, parseDirectStaffOrder, effectiveReply, normalizeMessage, isExplicit, commandOf, detectImageMime, prepareVisionImage } from '../src/telegram.js';
 import { ChatContext } from '../src/context.js';
 import { loadConfig } from '../src/config.js';
 import { PiModelManager } from '../src/model-manager.js';
@@ -231,51 +231,51 @@ test('3-tier command access grants sandbox to all participants (L3), allows /db 
 test('trusted ADMIN_SENDER_CHAT_IDS grant Level 2 (admin + sandbox) to anonymous group & channel senders, never to untrusted or auto-forwarded posts', async () => {
   const f = fixture({
     settings: {
-      allowedChats: new Set([-1002725067700]),
+      allowedChats: new Set([-1001234567700]),
       adminIds: new Set([10]),
       ownerIds: new Set([20]),
-      adminSenderChatIds: new Set([-1002725067700, -1002783916744]),
+      adminSenderChatIds: new Set([-1001234567700, -1001234567800]),
     },
   });
-  // Trusted anonymous group admin (-1002725067700) -> Level 2
+  // Trusted anonymous group admin (-1001234567700) -> Level 2
   await f.update('тали проверь чат', {
-    chat: { id: -1002725067700, type: 'supergroup' },
+    chat: { id: -1001234567700, type: 'supergroup' },
     message_id: 501,
     from: { id: 1087968824, is_bot: true, username: 'GroupAnonymousBot' },
-    sender_chat: { id: -1002725067700, type: 'supergroup', title: 'Main Chat' },
+    sender_chat: { id: -1001234567700, type: 'supergroup', title: 'Main Chat' },
   });
   assert.equal(f.runs.at(-1).isAdmin, true);
   assert.equal(f.runs.at(-1).hasSandbox, true);
   assert.equal(f.runs.at(-1).isOwner, false);
   assert.equal(f.runs.at(-1).message.isTrustedAdminChat, true);
 
-  // Trusted channel sender (-1002783916744 via @Channel_Bot) -> Level 2
+  // Trusted channel sender (-1001234567800 via @Channel_Bot) -> Level 2
   await f.update('тали запусти скрипт', {
-    chat: { id: -1002725067700, type: 'supergroup' },
+    chat: { id: -1001234567700, type: 'supergroup' },
     message_id: 502,
     from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
-    sender_chat: { id: -1002783916744, type: 'channel', title: 'Owner Channel' },
+    sender_chat: { id: -1001234567800, type: 'channel', title: 'Owner Channel' },
   });
   assert.equal(f.runs.at(-1).isAdmin, true);
   assert.equal(f.runs.at(-1).hasSandbox, true);
   assert.equal(f.runs.at(-1).isOwner, false);
-  assert.equal(f.runs.at(-1).message.senderChatId, -1002783916744);
+  assert.equal(f.runs.at(-1).message.senderChatId, -1001234567800);
 
   // Trusted channel sender cannot access Level 1 /models
   await f.update('/models', {
-    chat: { id: -1002725067700, type: 'supergroup' },
+    chat: { id: -1001234567700, type: 'supergroup' },
     message_id: 503,
     from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
-    sender_chat: { id: -1002783916744, type: 'channel', title: 'Owner Channel' },
+    sender_chat: { id: -1001234567800, type: 'channel', title: 'Owner Channel' },
   });
   assert(f.sent.at(-1)[1].includes('OWNER_IDS'));
 
   // Auto-forwarded channel post from trusted channel -> NO admin/sandbox privileges
   await f.update('тали автопост', {
-    chat: { id: -1002725067700, type: 'supergroup' },
+    chat: { id: -1001234567700, type: 'supergroup' },
     message_id: 504,
     from: { id: 777000, is_bot: false, first_name: 'Telegram' },
-    sender_chat: { id: -1002783916744, type: 'channel', title: 'Owner Channel' },
+    sender_chat: { id: -1001234567800, type: 'channel', title: 'Owner Channel' },
     is_automatic_forward: true,
   });
   assert.equal(f.runs.at(-1).isAdmin, false);
@@ -283,7 +283,7 @@ test('trusted ADMIN_SENDER_CHAT_IDS grant Level 2 (admin + sandbox) to anonymous
 
   // Random user's personal channel (-1009999999999) -> Level 3 (sandbox, NO admin/owner privileges)
   await f.update('тали привет от чужого канала', {
-    chat: { id: -1002725067700, type: 'supergroup' },
+    chat: { id: -1001234567700, type: 'supergroup' },
     message_id: 505,
     from: { id: 136817688, is_bot: true, username: 'Channel_Bot' },
     sender_chat: { id: -1009999999999, type: 'channel', title: 'Random Channel' },
@@ -792,7 +792,7 @@ test('explicit urgent threat bypasses conversational cooldown, edit after OCR do
   releaseCompact();
   await fCb.drain();
   assert.equal(cbRes.edits.length, 1);
-  assert.equal(cbRes.edits[0][0], 'Сжатый вид');
+  assert.equal(cbRes.edits[0][0], 'ℹ Сжато\n\nСжатый вид');
 
   // 4. toolUse empty fallback, /db on with whitespace, /report author vs reporter, and sticker/video media normalization
   const toolUseF = fixture({
@@ -929,18 +929,495 @@ test('editing UI auto-deletes after UI_AUTO_DELETE_MS, refreshes on interaction,
     });
     assert(deleted.some(([, id]) => id === user99MenuId), 'Close button must delete UI immediately');
 
-    // 4. Pending input is automatically cleared when prompt message expires
+    // 4. Pending input prompt uses 5-min minimum TTL (stays alive past 55ms while normal menu auto-deletes) and clears on cancel/close
     const l2Btn = cbPick.edits[0][1].reply_markup.inline_keyboard.flat().find((b) => b.text === 'L2 Админ');
     await f.callback(l2Btn.callback_data, {
-      from: { id: 99 },
-      callbackQuery: { data: l2Btn.callback_data, message: { message_id: 1600 } },
+      from: { id: 20 },
+      callbackQuery: { data: l2Btn.callback_data, message: { message_id: 1600, message_thread_id: 0 } },
     });
-    assert.equal(mgr.hasPendingInput(-1, 99), true);
+    assert.equal(mgr.hasPendingInput(-1, 20), true);
+    assert.equal(f.controller.ephemeralUiMessages.get('-1:1600')?.delayMs, 300000);
     await new Promise((r) => setTimeout(r, 80));
-    assert(deleted.some(([, id]) => id === 1600), 'Expired prompt message must auto-delete');
-    assert(deleted.some(([, id]) => id === resultMsgId), 'Result menu message must auto-delete');
-    assert.equal(mgr.hasPendingInput(-1, 99), false, 'Expired prompt must clear pending input');
+    assert(!deleted.some(([, id]) => id === 1600), 'Pending input prompt must honor 5-min TTL instead of dying in 55ms');
+    assert(deleted.some(([, id]) => id === resultMsgId), 'Result menu message must auto-delete after UI_AUTO_DELETE_MS');
+    assert.equal(mgr.hasPendingInput(-1, 20), true);
+    await f.controller._deleteUiMessageNow(-1, 1600, 20);
+    assert(deleted.some(([, id]) => id === 1600));
+    assert.equal(mgr.hasPendingInput(-1, 20), false, 'Closing prompt must clear pending input');
 
+    await f.controller.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('forum topic root is never treated as a user reply for normalizeMessage, isExplicit, /status, /report, or direct staff orders', async () => {
+  const bot = { id: 99, username: 'test_bot' };
+  const topicRootReply = {
+    message_id: 77,
+    from: { id: 99, first_name: 'tali', is_bot: true },
+    forum_topic_created: { name: 'General' },
+  };
+  const msgInTopic = {
+    chat: { id: -1, type: 'supergroup' },
+    from: { id: 5, first_name: 'Alice' },
+    message_id: 120,
+    message_thread_id: 77,
+    is_topic_message: true,
+    date: Math.floor(Date.now() / 1000),
+    text: 'обычное сообщение в топике',
+    reply_to_message: topicRootReply,
+  };
+  assert.equal(effectiveReply(msgInTopic), null);
+  const norm = normalizeMessage(msgInTopic);
+  assert.equal(norm.replyToUserId, undefined);
+  assert.equal(norm.replyToMessageId, undefined);
+  assert.equal(isExplicit(msgInTopic, bot), false, 'Topic created by bot must not make every message explicit');
+
+  // Replied channel/sender_chat message must not set replyToUserId to proxy bot ID 136817688
+  const channelReplyNorm = normalizeMessage({
+    chat: { id: -1, type: 'supergroup' },
+    from: { id: 5, first_name: 'Alice' },
+    message_id: 121,
+    date: Math.floor(Date.now() / 1000),
+    text: 'ответ каналу',
+    reply_to_message: {
+      message_id: 100,
+      from: { id: 136817688, is_bot: true },
+      sender_chat: { id: -100999, type: 'channel', title: 'News' },
+      text: 'post',
+    },
+  });
+  assert.equal(channelReplyNorm.replyToUserId, undefined);
+  assert.equal(channelReplyNorm.replyToMessageId, 100);
+
+  let directStaffCalled = false;
+  const f = fixture({ settings: { adminIds: new Set([10]), ownerIds: new Set([20]) } });
+  f.controller.moderation.staffModerate = async () => { directStaffCalled = true; return { muted: true, seconds: 600, untilFormatted: '' }; };
+
+  const creatorTopicReply = {
+    message_id: 50,
+    from: { id: 555, first_name: 'TopicCreator' },
+    forum_topic_created: { name: 'Topic 50' },
+  };
+  // /status in a forum topic shows the caller's own profile, NOT TopicCreator (555)
+  await f.update('/status', {
+    from: { id: 10, first_name: 'Admin' },
+    message_id: 201,
+    message_thread_id: 50,
+    is_topic_message: true,
+    reply_to_message: creatorTopicReply,
+  });
+  assert(f.sent.at(-1)[1].includes('ID: 10'));
+  assert(!f.sent.at(-1)[1].includes('ID: 555'));
+
+  // /report in a forum topic cites message 202 itself, NOT topic root 50 / creator 555
+  await f.update('/report', {
+    from: { id: 5, first_name: 'User' },
+    message_id: 202,
+    message_thread_id: 50,
+    is_topic_message: true,
+    reply_to_message: creatorTopicReply,
+  });
+  assert.deepEqual(f.alerts.at(-1)[0].decision.evidenceMessageIds, [202]);
+  assert.equal(f.alerts.at(-1)[0].decision.reportedUserId, undefined);
+
+  // Direct staff mute order inside a topic without a real reply must NOT mute TopicCreator (555)!
+  await f.update('Тали, замуть его на 2 часа', {
+    from: { id: 10, first_name: 'Admin' },
+    message_id: 203,
+    message_thread_id: 50,
+    is_topic_message: true,
+    reply_to_message: creatorTopicReply,
+  });
+  assert.equal(directStaffCalled, false);
+
+  // Even with a real reply target, admin mute/ban orders route through the AI model (not regex fast-path)
+  const runsBefore = f.runs.length;
+  await f.update('Тали, замуть его на 2 часа', {
+    from: { id: 20, first_name: 'Owner' },
+    message_id: 204,
+    reply_to_message: { message_id: 200, from: { id: 5, first_name: 'User' }, text: 'спам' },
+  });
+  assert.equal(directStaffCalled, false);
+  assert.equal(f.runs.length, runsBefore + 1);
+});
+
+test('forwarded messages are rejected for commands, isExplicit, direct staff orders, pending inputs, and staff DMs', async () => {
+  const bot = { id: 99, username: 'test_bot' };
+  const fwd = { forward_origin: { type: 'user', date: 100, sender_user: { id: 777 } } };
+
+  assert.equal(commandOf({ text: '/shadow on', ...fwd }, bot), null);
+  assert.equal(isExplicit({ text: '/ai run', ...fwd }, bot), false);
+  assert.equal(isExplicit({ text: 'Тали привет', ...fwd }, bot), false);
+  assert.equal(isExplicit({ text: '@test_bot привет', entities: [{ type: 'mention', offset: 0, length: 9 }], ...fwd }, bot), false);
+  assert.equal(isExplicit({ text: 'привет', reply_to_message: { from: { id: 99 } }, ...fwd }, bot), false);
+
+  let shadowSet = false;
+  let staffModCalled = false;
+  let pendingConsumed = false;
+  let deleteCalled = false;
+  const f = fixture({
+    settings: { adminIds: new Set([10]), ownerIds: new Set([20]) },
+    modelManager: {
+      hasPendingInput: () => true,
+      consumePendingInput: async () => { pendingConsumed = true; return null; },
+    },
+  });
+  f.controller.reports = {
+    isShadowMode: () => shadowSet,
+    setShadowMode: (v) => { shadowSet = v; return v; },
+    registerAdminDmInteraction: () => false,
+    hasPendingComment: () => false,
+  };
+  f.controller.moderation.staffModerate = async () => { staffModCalled = true; return {}; };
+  f.controller.moderation.deleteMessages = async () => { deleteCalled = true; return { deleted: true }; };
+
+  // Forwarded /shadow on from owner in group -> rejected!
+  await f.update('/shadow on', { from: { id: 20 }, message_id: 301, ...fwd });
+  assert.equal(shadowSet, false);
+
+  // Forwarded pending input from owner -> NOT consumed!
+  await f.update('12345', { from: { id: 20 }, message_id: 302, ...fwd });
+  assert.equal(pendingConsumed, false);
+
+  // Forwarded direct staff order in group -> NOT executed!
+  await f.update('Тали, замуть его на 2 часа', {
+    from: { id: 20 }, message_id: 303, reply_to_message: { message_id: 1, from: { id: 5 } }, ...fwd,
+  });
+  assert.equal(staffModCalled, false);
+  assert.equal(f.runs.length, 0);
+
+  // Forwarded message in staff DM -> NOT executed as DM run or delete order!
+  await f.update('Тали, удали все сообщения', {
+    chat: { id: 20, type: 'private' }, from: { id: 20 }, message_id: 304, ...fwd,
+  });
+  assert.equal(deleteCalled, false);
+  assert.equal(f.runs.length, 0);
+});
+
+test('allowedChats blocks rep:/mdl: callbacks in unauthorized groups; UI_AUTO_DELETE_MS=0 and DM skip auto-delete; deleteMessage fallback clears keyboard', async () => {
+  const deleted = [];
+  const markupCleared = [];
+  const f = fixture({
+    settings: { allowedChats: new Set([-1]), adminIds: new Set([10]), ownerIds: new Set([20]), UI_AUTO_DELETE_MS: 0 },
+    modelManager: {
+      renderHome: async () => ({ text: 'Home', reply_markup: { inline_keyboard: [[{ text: 'X', callback_data: 'mdl:deadbeef' }]] } }),
+      handleCallback: async () => ({ toast: 'ok', view: null }),
+    },
+  });
+  f.controller.reports = {
+    resolveToken: () => ({ op: 'err_list' }),
+    renderErrorList: () => ({ text: 'list', reply_markup: { inline_keyboard: [] } }),
+  };
+  f.controller.bot.api.sendMessage = async (...args) => { f.sent.push(args); return { message_id: 500 + f.sent.length }; };
+  f.controller.bot.api.deleteMessage = async (chatId, msgId) => { deleted.push([chatId, msgId]); throw new Error('message can\'t be deleted'); };
+  f.controller.bot.api.editMessageReplyMarkup = async (chatId, msgId, opts) => { markupCleared.push([chatId, msgId, opts]); };
+
+  // Unauthorized group chat -999 rejected for BOTH rep: and mdl:
+  const repDenied = await f.callback('rep:deadbeef', { chat: { id: -999, type: 'supergroup' }, from: { id: 20 } });
+  assert.equal(repDenied.answers[0].text, 'Чат не разрешён');
+  const mdlDenied = await f.callback('mdl:deadbeef', { chat: { id: -999, type: 'supergroup' }, from: { id: 20 } });
+  assert.equal(mdlDenied.answers[0].text, 'Чат не разрешён');
+
+  // UI_AUTO_DELETE_MS = 0 skips scheduling auto-delete in group
+  await f.update('/models', { from: { id: 20 }, message_id: 401 });
+  assert.equal(f.controller.ephemeralUiMessages.size, 0);
+
+  // Even when UI_AUTO_DELETE_MS > 0, private DM skips auto-delete
+  f.controller.config.UI_AUTO_DELETE_MS = 50;
+  await f.update('/models', { chat: { id: 20, type: 'private' }, from: { id: 20 }, message_id: 402 });
+  assert.equal(f.controller.ephemeralUiMessages.size, 0);
+
+  // _deleteUiMessageNow falls back to clearing reply_markup when deleteMessage fails (>48h)
+  await f.controller._deleteUiMessageNow(-1, 501, 20);
+  assert.equal(markupCleared.length, 1);
+  assert.deepEqual(markupCleared[0][2], { reply_markup: { inline_keyboard: [] } });
+});
+
+test('busyOps rejects duplicate async clicks, uiVersions aborts stale edits, mod:yes/no edits status & inspects err.code, and finalize errors stay isolated', async () => {
+  let releasePing;
+  const pingGate = new Promise((r) => { releasePing = r; });
+  const slowMgr = {
+    getCallbackOp: (tok) => (tok === 'aaaaaaaa' ? 'ping_all' : 'home'),
+    handleCallback: async (tok) => {
+      if (tok === 'aaaaaaaa') {
+        await pingGate;
+        return { toast: 'Пинг ок', view: { text: 'После пинга', reply_markup: { inline_keyboard: [] } } };
+      }
+      return { toast: 'Домой', view: { text: 'Главное меню', reply_markup: { inline_keyboard: [] } } };
+    },
+  };
+  const f = fixture({ settings: { ownerIds: new Set([20]), adminIds: new Set([10]) }, modelManager: slowMgr });
+
+  // First click starts ping_all
+  const cb1 = await f.callback('mdl:aaaaaaaa', { from: { id: 20 }, callbackQuery: { data: 'mdl:aaaaaaaa', message: { message_id: 700, message_thread_id: 0 } } });
+  assert.equal(cb1.answers[0].text, 'Пингую...');
+
+  // Duplicate click while running -> rejected with 'Уже выполняется...'
+  const cbDup = await f.callback('mdl:aaaaaaaa', { from: { id: 20 }, callbackQuery: { data: 'mdl:aaaaaaaa', message: { message_id: 700, message_thread_id: 0 } } });
+  assert.equal(cbDup.answers[0].text, 'Уже выполняется...');
+
+  // User navigates to home before ping finishes -> bumps uiVersion, so stale ping edit MUST abort!
+  const cbHome = await f.callback('mdl:bbbbbbbb', { from: { id: 20 }, callbackQuery: { data: 'mdl:bbbbbbbb', message: { message_id: 700, message_thread_id: 0 } } });
+  assert.equal(cbHome.edits[0][0], 'Главное меню');
+
+  releasePing();
+  await f.drain();
+  assert.equal(cb1.edits.length, 0, 'Stale background callback must not overwrite newer UI view');
+
+  // mod:yes edits message text with actor confirmation; err.code UNAUTHORIZED keeps keyboard, NOT_FOUND strips keyboard
+  let clearedMarkups = 0;
+  f.controller.moderation.confirm = async ({ id, accepted }) => {
+    if (id.startsWith('1')) return { declined: !accepted };
+    if (id.startsWith('2')) throw Object.assign(new Error('Только админы'), { code: 'UNAUTHORIZED' });
+    throw Object.assign(new Error('Запрос истёк'), { code: 'NOT_FOUND' });
+  };
+  const okMod = await f.callback(`mod:yes:${'1'.repeat(24)}`, {
+    from: { id: 10, username: 'adm' },
+    callbackQuery: { data: `mod:yes:${'1'.repeat(24)}`, message: { message_id: 701, text: 'Запрос: мут' } },
+    editMessageReplyMarkup: async () => { clearedMarkups += 1; },
+  });
+  assert(okMod.edits[0][0].includes('✅ Подтверждено (@adm)'));
+
+  const unauthMod = await f.callback(`mod:yes:${'2'.repeat(24)}`, {
+    from: { id: 999 },
+    callbackQuery: { data: `mod:yes:${'2'.repeat(24)}`, message: { message_id: 702, text: 'Запрос' } },
+    editMessageReplyMarkup: async () => { clearedMarkups += 1; },
+  });
+  assert.equal(unauthMod.answers[0].show_alert, true);
+  assert.equal(clearedMarkups, 0, 'UNAUTHORIZED must keep inline buttons');
+
+  const expiredMod = await f.callback(`mod:yes:${'3'.repeat(24)}`, {
+    from: { id: 10 },
+    callbackQuery: { data: `mod:yes:${'3'.repeat(24)}`, message: { message_id: 703, text: 'Запрос' } },
+    editMessageReplyMarkup: async () => { clearedMarkups += 1; },
+  });
+  assert.equal(expiredMod.answers[0].show_alert, true);
+  assert.equal(clearedMarkups, 1, 'NOT_FOUND must strip inline buttons');
+
+  // Delivery failure in stream.finalize() must NOT send misleading "Модель сейчас недоступна"
+  const fDelivery = fixture();
+  const attemptedTexts = [];
+  fDelivery.controller.bot.api.sendMessage = async (_c, text) => {
+    attemptedTexts.push(text);
+    if (text === 'MODEL_OUTPUT') throw new Error('Telegram network timeout');
+    return { message_id: 900 };
+  };
+  await fDelivery.update('тали привет', { message_id: 801 });
+  assert(!attemptedTexts.some((t) => t.includes('Модель сейчас недоступна')), 'Telegram delivery failure must not falsely blame LLM');
+});
+
+test('L3 explicit+triggered is isolated as explicit:false, /status prioritizes explicit arg & shows shadow mode, /report reports cooldown, and detectImageMime fails closed on SVG/unknown', async () => {
+  // 1. L3 explicit message that triggers decision.shouldInvoke runs isolated with explicit: false
+  const fIso = fixture({
+    decision: (m) => (m.text.includes('мразь') ? { shouldInvoke: true, urgent: false, reasons: ['harassment'] } : { shouldInvoke: false, urgent: false }),
+  });
+  await fIso.update('тали ты мразь', { from: { id: 5 }, message_id: 901 });
+  assert.equal(fIso.runs.length, 1);
+  assert.equal(fIso.runs[0].explicit, false);
+  assert.equal(fIso.sent.length, 0);
+
+  // 2. /status prioritizes explicit arg over reply, validates ID, shows shadow mode & Russian temp level; /report gives cooldown feedback; /shadow warns if 0 DM subscribers
+  const fCmd = fixture({ settings: { adminIds: new Set([10]), ownerIds: new Set([20]) } });
+  let shadowOn = true;
+  fCmd.controller.reports = {
+    isShadowMode: () => shadowOn,
+    setShadowMode: (v) => { shadowOn = v; return v; },
+    getActiveDmRecipients: () => [],
+  };
+  fCmd.controller.detector = {
+    observe: () => ({ shouldInvoke: false, urgent: false }),
+    getChatTemperature: () => ({ score: 55, level: 'hot', hotUsers: [5] }),
+    getUserTemperature: () => ({ score: 30, level: 'warm', outgoingScore: 20, incomingScore: 10, attackers: 0 }),
+  };
+
+  await fCmd.update('/status 777', {
+    from: { id: 10 },
+    message_id: 910,
+    reply_to_message: { message_id: 1, from: { id: 5, first_name: 'Other' } },
+  });
+  assert(fCmd.sent.at(-1)[1].includes('ID: 777'), 'Explicit numeric arg must override reply target');
+  assert(fCmd.sent.at(-1)[1].includes('оживлённо'));
+
+  fCmd.controller.cooldown.entries.delete('command:-1:10');
+  await fCmd.update('/status', { from: { id: 10 }, message_id: 911 });
+  assert(fCmd.sent.at(-1)[1].includes('дэшка (тест)'));
+  assert(fCmd.sent.at(-1)[1].includes('напряжённо'));
+
+  await fCmd.update('/shadow on', { from: { id: 20 }, message_id: 912 });
+  assert(fCmd.sent.at(-1)[1].includes('ни один администратор пока не подписан'));
+
+  await fCmd.update('/report', { from: { id: 5 }, message_id: 913 });
+  assert.equal(fCmd.alerts.length, 1);
+  // Advance past command cooldown (1500ms) while report cooldown (60s) is still active
+  fCmd.controller.cooldown.entries.delete('command:-1:5');
+  await fCmd.update('/report', { from: { id: 5 }, message_id: 914 });
+  assert.equal(fCmd.alerts.length, 1);
+  assert(fCmd.sent.at(-1)[1].includes('подождите минуту'));
+
+  // 3. detectImageMime fails closed and prepareVisionImage rejects SVG / unknown garbage
+  assert.equal(detectImageMime(Buffer.from('not an image at all!!')), null);
+  assert.equal(await prepareVisionImage(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), 'image/svg+xml'), null);
+  assert.equal(await prepareVisionImage(Buffer.from('not-an-image-short')), null);
+});
+
+test('DM and group natural-language delete orders route through LLM invoke (no regex fast-path bypass) while preserving UI commands & mod callbacks', async () => {
+  let deleteMessagesCalls = 0;
+  let confirmCalls = 0;
+  const f = fixture({
+    settings: {
+      adminIds: new Set([10]),
+      ownerIds: new Set([20]),
+      EXPLICIT_COOLDOWN_MS: 0,
+    },
+  });
+  f.controller.moderation.deleteMessages = async () => {
+    deleteMessagesCalls += 1;
+    return { deleted: true, deletedCount: 1 };
+  };
+  f.controller.moderation.confirm = async ({ accepted }) => {
+    confirmCalls += 1;
+    return { declined: !accepted };
+  };
+
+  // 1. DM natural-language delete order from admin -> routes through agent.run (LLM), never calls deleteMessages directly
+  await f.update('удали последние 5 сообщений', {
+    chat: { id: 10, type: 'private' },
+    from: { id: 10, first_name: 'Admin' },
+    message_id: 1001,
+  });
+  assert.equal(deleteMessagesCalls, 0);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].explicit, true);
+  assert.equal(f.runs[0].isAdmin, true);
+
+  // 2. Group natural-language delete orders from L2 admin & L1 owner -> route through agent.run (LLM), never bypass via fast-path
+  await f.update('Тали, удали это сообщение', {
+    from: { id: 10, first_name: 'Admin' },
+    message_id: 1002,
+    reply_to_message: { message_id: 100, from: { id: 5, first_name: 'User' }, text: 'спам' },
+  });
+  await f.update('Тали, удали последние 10 сообщений', {
+    from: { id: 10, first_name: 'Admin' },
+    message_id: 1003,
+  });
+  await f.update('Тали, очисти чат', {
+    from: { id: 20, first_name: 'Owner' },
+    message_id: 1004,
+  });
+  assert.equal(deleteMessagesCalls, 0);
+  assert.equal(f.runs.length, 4);
+  assert(f.runs.slice(1).every((r) => r.explicit === true && r.isAdmin === true));
+
+  // 3. Explicit UI commands (/help, /status) and inline confirmation callbacks (mod:yes/no) remain handled directly
+  const runsBeforeCmd = f.runs.length;
+  await f.update('/help', { from: { id: 10 }, message_id: 1005 });
+  f.controller.cooldown.entries.delete('command:-1:10');
+  await f.update('/status', { from: { id: 10 }, message_id: 1006 });
+  assert.equal(f.runs.length, runsBeforeCmd);
+  assert(f.sent.at(-1)[1].includes('ID: 10'));
+
+  const cb = await f.callback(`mod:yes:${'a'.repeat(24)}`, {
+    from: { id: 10, username: 'adm' },
+    callbackQuery: { data: `mod:yes:${'a'.repeat(24)}`, message: { message_id: 1007, text: 'Запрос' } },
+  });
+  assert.equal(confirmCalls, 1);
+  assert(cb.edits[0][0].includes('✅ Подтверждено'));
+});
+
+test('DM & group whitelists block unlisted DM users, allow whitelisted L3 DM direct chat without staff privileges, and gate /whitelist to L1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-tg-wl-'));
+  try {
+    const cfg = loadConfig({
+      TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvwxyz',
+      ADMIN_IDS: '10',
+      OWNER_IDS: '20',
+      ALLOWED_CHAT_IDS: '-1',
+      ALLOWED_DM_IDS: '777',
+      LLM_API_KEY: 'test-key',
+      WORKER_TOKEN: 'x'.repeat(64),
+      PI_AGENT_DIR: dir,
+      UI_AUTO_DELETE_MS: '0',
+    });
+    const mgr = await PiModelManager.create(cfg);
+    const f = fixture({
+      settings: {
+        allowedChats: cfg.allowedChats,
+        allowedDmIds: cfg.allowedDmIds,
+        adminIds: cfg.adminIds,
+        ownerIds: cfg.ownerIds,
+        staffIds: cfg.staffIds,
+        EXPLICIT_COOLDOWN_MS: 0,
+      },
+      modelManager: mgr,
+    });
+    const dmReportsSub = [];
+    const activityCalls = [];
+    f.controller.reports = {
+      registerAdminDmInteraction: (uid) => { dmReportsSub.push(uid); return true; },
+      hasPendingComment: () => false,
+    };
+    f.controller.database = {
+      recordUserActivity: (chatId, u) => activityCalls.push([chatId, u.userId]),
+    };
+
+    // 1. Unlisted user 888 in DM -> ignored on text, /start, and rejected on callback
+    await f.update('привет', { chat: { id: 888, type: 'private' }, from: { id: 888, first_name: 'Stranger' }, message_id: 1 });
+    await f.update('/start', { chat: { id: 888, type: 'private' }, from: { id: 888, first_name: 'Stranger' }, message_id: 2 });
+    assert.equal(f.runs.length, 0);
+    assert.equal(f.sent.length, 0);
+    const unauthCb = await f.callback('mdl:deadbeef', { chat: { id: 888, type: 'private' }, from: { id: 888 } });
+    assert.match(unauthCb.answers[0].text, /белым списком/i);
+
+    // 2. Whitelisted L3 user 777 in DM -> talks directly without "Тали", explicit=true, isAdmin=false, hasSandbox=true, NO admin DM subscription or group stats
+    await f.update('помоги посчитать 2+2', { chat: { id: 777, type: 'private' }, from: { id: 777, first_name: 'Friend' }, message_id: 3 });
+    assert.equal(f.runs.length, 1);
+    assert.equal(f.runs[0].explicit, true);
+    assert.equal(f.runs[0].isAdmin, false);
+    assert.equal(f.runs[0].isOwner, false);
+    assert.equal(f.runs[0].hasSandbox, true);
+    assert.deepEqual(dmReportsSub, []);
+    assert.equal(activityCalls.some(([cid]) => cid === 777), false);
+
+    // L3 DM user cannot use L1/L2 staff commands (/reports, /whitelist, /models)
+    await f.update('/whitelist add 888', { chat: { id: 777, type: 'private' }, from: { id: 777 }, message_id: 4 });
+    assert.match(f.sent.at(-1)[1], /уровне 1/i);
+    assert.equal(cfg.allowedDmIds.has(888), false);
+
+    // 3. L1 owner manages group & DM whitelists via /whitelist (including reply-based /whitelist add dm) and L2 admin is denied
+    await f.update('/whitelist add 888', { chat: { id: 10, type: 'private' }, from: { id: 10 }, message_id: 5 });
+    assert.match(f.sent.at(-1)[1], /уровне 1/i);
+    assert.equal(cfg.allowedDmIds.has(888), false);
+
+    f.controller.bot.api.sendMessage = async (...args) => { f.sent.push(args); return { message_id: 900 + f.sent.length }; };
+    await f.update('/whitelist', { chat: { id: 20, type: 'private' }, from: { id: 20 }, message_id: 6 });
+    assert.match(f.sent.at(-1)[1], /📋 Белый список/);
+    assert(f.sent.at(-1)[2]?.reply_markup?.inline_keyboard);
+
+    f.controller.cooldown.entries.clear();
+    await f.update('/whitelist add -100999', { chat: { id: 20, type: 'private' }, from: { id: 20 }, message_id: 7 });
+    assert.equal(cfg.allowedChats.has(-100999), true);
+    await f.update('/whitelist add dm', {
+      chat: { id: -1, type: 'supergroup' },
+      from: { id: 20 },
+      message_id: 8,
+      reply_to_message: { message_id: 50, from: { id: 888, first_name: 'Stranger' } },
+    });
+    assert.equal(cfg.allowedDmIds.has(888), true);
+
+    // Now 888 CAN message in DM
+    await f.update('теперь пустит?', { chat: { id: 888, type: 'private' }, from: { id: 888 }, message_id: 9 });
+    assert.equal(f.runs.length, 2);
+
+    // Remove 888 -> blocked again immediately
+    f.controller.cooldown.entries.clear();
+    await f.update('/whitelist del 888', { chat: { id: 20, type: 'private' }, from: { id: 20 }, message_id: 10 });
+    assert.equal(cfg.allowedDmIds.has(888), false);
+    await f.update('ещё раз', { chat: { id: 888, type: 'private' }, from: { id: 888 }, message_id: 11 });
+    assert.equal(f.runs.length, 2);
+
+    mgr.close();
     await f.controller.stop();
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -97,9 +97,11 @@ test('PiModelManager never injects thinkingLevelMap into models.json or .env cus
     assert.equal(clamped, 'high');
     assert.equal(mgr.getActive().thinkingLevel, 'high');
 
-    // Home UI buttons match Pi's exact supported levels
+    // Home UI buttons match Pi's exact supported levels and split into rows of max 4 buttons
     const home = await mgr.renderHome();
-    const effortLabels = home.reply_markup.inline_keyboard[0].map((b) => b.text.replace(/^✓ /, ''));
+    const effortRows = home.reply_markup.inline_keyboard.slice(0, -2);
+    assert(effortRows.every((row) => row.length <= 4), 'Effort rows must have at most 4 buttons');
+    const effortLabels = effortRows.flat().map((b) => b.text.replace(/^✓ /, ''));
     assert.deepEqual(effortLabels, expectedStd);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -111,6 +113,9 @@ test('PiModelManager exposes Pi catalog thinking levels exactly across non-reaso
   try {
     const cfg = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
     const mgr = await PiModelManager.create(cfg);
+    for (const pid of ['openai', 'google', 'anthropic', 'opencode-go']) {
+      await mgr.runtime.setRuntimeApiKey(pid, 'sk-catalog-test');
+    }
 
     const catalogCases = [
       ['openai', 'gpt-4.1-mini', ['off']],
@@ -139,7 +144,9 @@ test('PiModelManager exposes Pi catalog thinking levels exactly across non-reaso
 
       const home = await mgr.renderHome();
       if (model.reasoning) {
-        const homeEffort = home.reply_markup.inline_keyboard[0].map((b) => b.text.replace(/^✓ /, ''));
+        const homeEffortRows = home.reply_markup.inline_keyboard.slice(0, -2);
+        assert(homeEffortRows.every((row) => row.length <= 4), 'Effort rows must never exceed 4 buttons');
+        const homeEffort = homeEffortRows.flat().map((b) => b.text.replace(/^✓ /, ''));
         assert.deepEqual(homeEffort, expectedLevels);
       } else {
         // Non-editable non-reasoning catalog model renders no effort row
@@ -204,7 +211,7 @@ test('PiModelManager preserves custom models.json thinkingLevelMap, SettingsMana
 
     // 2. Click 'xhigh' via /models Home callback -> persists via Pi SettingsManager
     const home = await mgr.renderHome();
-    const xhighBtn = home.reply_markup.inline_keyboard[0].find((b) => b.text === 'xhigh');
+    const xhighBtn = home.reply_markup.inline_keyboard.slice(0, -2).flat().find((b) => b.text === 'xhigh');
     assert(xhighBtn, 'Expected xhigh button from custom thinkingLevelMap');
     await mgr.handleCallback(xhighBtn.callback_data.slice(4), -100, 20);
     assert.equal(mgr.getActive().thinkingLevel, 'xhigh');
@@ -222,7 +229,7 @@ test('PiModelManager preserves custom models.json thinkingLevelMap, SettingsMana
 
     // 4. Click 'max' -> persists and survives fresh reload without mutating models.json
     const home2 = await mgr.renderHome();
-    const maxBtn = home2.reply_markup.inline_keyboard[0].find((b) => b.text === 'max');
+    const maxBtn = home2.reply_markup.inline_keyboard.slice(0, -2).flat().find((b) => b.text === 'max');
     assert(maxBtn, 'Expected max button from custom thinkingLevelMap');
     await mgr.handleCallback(maxBtn.callback_data.slice(4), -100, 20);
     assert.equal(mgr.getActive().thinkingLevel, 'max');
@@ -268,6 +275,7 @@ test('PiModelManager inherits Pi catalog thinkingLevelMap for proxy/custom model
           apiKey: 'sk-test',
           models: [
             { id: 'gpt-6-luna', name: 'GPT-6 Luna', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
+            { id: 'claude-opus-4-7', name: 'Claude Opus 4.7', reasoning: true, input: ['text'], contextWindow: 200000, maxTokens: 16384 },
             { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
             { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
             { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384 },
@@ -288,9 +296,13 @@ test('PiModelManager inherits Pi catalog thinkingLevelMap for proxy/custom model
     const cfg = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
     const mgr = await PiModelManager.create(cfg);
 
-    // 1. sekret/gpt-6-luna inherits Pi openai/gpt-6-luna levels (incl. xhigh & max) + forceAdaptiveThinking for anthropic-messages
+    // 1. sekret/gpt-6-luna inherits Pi openai/gpt-6-luna levels (incl. xhigh & max) WITHOUT spurious forceAdaptiveThinking (C10);
+    //    sekret/claude-opus-4-7 DOES inherit forceAdaptiveThinking because anthropic/claude-opus-4-7 sets it in Pi catalog!
     await mgr.selectModel('sekret', 'gpt-6-luna');
     assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['off', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.notEqual(mgr.getActive().model.compat?.forceAdaptiveThinking, true);
+
+    await mgr.selectModel('sekret', 'claude-opus-4-7');
     assert.equal(mgr.getActive().model.compat?.forceAdaptiveThinking, true);
 
     // 2. sekret/gpt-6.2-sol inherits Pi openai/gpt-6.1-sol sibling levels

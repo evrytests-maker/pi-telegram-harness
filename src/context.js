@@ -2,21 +2,36 @@ export class ChatContext {
   constructor({ maxChats = 100, maxMessages = 300, maxTotalMessages = 3000, retentionMs = 86400000, now = Date.now } = {}) {
     Object.assign(this, { maxChats, maxMessages, maxTotalMessages, retentionMs, now });
     this.chats = new Map();
+    this._lastPruneAt = null;
+  }
+
+  _maybePrune() {
+    const now = this.now();
+    const interval = Math.min(5000, Math.max(0, this.retentionMs));
+    if (this._lastPruneAt !== null && now >= this._lastPruneAt && now - this._lastPruneAt < interval) return;
+    this.prune();
   }
 
   add(message) {
-    this.prune();
+    this._maybePrune();
     const rows = this.chats.get(message.chatId) || [];
-    const index = rows.findIndex((m) => m.messageId === message.messageId);
-    if (index >= 0 && (rows[index].revision || 0) > (message.revision || 0)) return;
     const row = structuredClone(message);
     row.text = row.text.slice(0, 12000);
     if (row.media?.ocrText) row.media.ocrText = row.media.ocrText.slice(0, 12000);
-    if (index >= 0) rows[index] = row;
-    else rows.push(row);
-    rows.sort((a, b) => a.messageId - b.messageId);
+    if (rows.length === 0 || rows[rows.length - 1].messageId < row.messageId) {
+      rows.push(row);
+    } else {
+      const index = rows.findIndex((m) => m.messageId === row.messageId);
+      if (index >= 0 && (rows[index].revision || 0) > (row.revision || 0)) return;
+      if (index >= 0) {
+        rows[index] = row;
+      } else {
+        rows.push(row);
+        rows.sort((a, b) => a.messageId - b.messageId);
+      }
+    }
     this.chats.delete(message.chatId);
-    this.chats.set(message.chatId, rows.slice(-this.maxMessages));
+    this.chats.set(message.chatId, rows.length > this.maxMessages ? rows.slice(-this.maxMessages) : rows);
     while (this.chats.size > this.maxChats) this.chats.delete(this.chats.keys().next().value);
     let total = [...this.chats.values()].reduce((n, messages) => n + messages.length, 0);
     while (total > this.maxTotalMessages) {
@@ -27,15 +42,17 @@ export class ChatContext {
   }
 
   get(chatId, { limit = 10, before, through = Infinity, threadId = 0 } = {}) {
-    this.prune();
+    this._maybePrune();
+    const cutoff = this.now() - this.retentionMs;
     return structuredClone((this.chats.get(chatId) || []).filter((m) =>
-      (m.threadId || 0) === threadId && m.messageId <= through && (before === undefined || m.messageId < before),
+      m.timestamp >= cutoff && (m.threadId || 0) === threadId && m.messageId <= through && (before === undefined || m.messageId < before),
     ).slice(-Math.max(1, Math.min(limit, this.maxMessages))));
   }
 
   getAll(chatId, { threadId = 0, includeAllThreads = false } = {}) {
-    this.prune();
-    const rows = this.chats.get(chatId) || [];
+    this._maybePrune();
+    const cutoff = this.now() - this.retentionMs;
+    const rows = (this.chats.get(chatId) || []).filter((m) => m.timestamp >= cutoff);
     return structuredClone(includeAllThreads ? rows : rows.filter((m) => (m.threadId || 0) === threadId));
   }
 
@@ -52,15 +69,18 @@ export class ChatContext {
   }
 
   getAround(chatId, messageId, { before = 10, after = 10, threadId = 0 } = {}) {
-    this.prune();
-    const rows = (this.chats.get(chatId) || []).filter((message) => (message.threadId || 0) === threadId);
+    this._maybePrune();
+    const cutoff = this.now() - this.retentionMs;
+    const rows = (this.chats.get(chatId) || []).filter((message) => message.timestamp >= cutoff && (message.threadId || 0) === threadId);
     const index = rows.findIndex((message) => message.messageId === messageId);
     if (index < 0) return [];
     return structuredClone(rows.slice(Math.max(0, index - before), Math.min(rows.length, index + after + 1)));
   }
 
   prune() {
-    const cutoff = this.now() - this.retentionMs;
+    const now = this.now();
+    this._lastPruneAt = now;
+    const cutoff = now - this.retentionMs;
     for (const [key, rows] of this.chats) {
       const fresh = rows.filter((r) => r.timestamp >= cutoff);
       if (fresh.length) this.chats.set(key, fresh);
@@ -71,16 +91,19 @@ export class ChatContext {
   clear(chatId) { this.chats.delete(chatId); }
 
   getMessage(chatId, messageId) {
-    this.prune();
-    const row = this.chats.get(chatId)?.find((message) => message.messageId === messageId);
+    this._maybePrune();
+    const cutoff = this.now() - this.retentionMs;
+    const row = this.chats.get(chatId)?.find((message) => message.messageId === messageId && message.timestamp >= cutoff);
     return row ? structuredClone(row) : undefined;
   }
 
   resolveUsername(chatId, username) {
-    this.prune();
+    this._maybePrune();
     if (typeof username !== 'string') return null;
+    const cutoff = this.now() - this.retentionMs;
     const latest = new Map();
     for (const row of this.chats.get(chatId) || []) {
+      if (row.timestamp < cutoff) continue;
       if (row.anonymous || row.isBot || !Number.isSafeInteger(row.userId) || row.userId <= 0) continue;
       const previous = latest.get(row.userId);
       if (!previous || (row.revision || row.messageId) > (previous.revision || previous.messageId)) latest.set(row.userId, row);
@@ -105,6 +128,7 @@ export function modelContext(messages) {
     username: m.username, replyToUserId: m.replyToUserId,
     ...(Number.isSafeInteger(m.replyToMessageId) ? { replyToMessageId: m.replyToMessageId } : {}),
     ...(m.replyToText ? { replyToText: m.replyToText } : {}),
+    ...(m.forwarded ? { forwarded: true } : {}),
     ...(m.isBot ? { isBot: true } : {}),
     mentionedUserIds: m.mentionedUserIds, text: m.text,
     media: m.media, timestamp: new Date(m.timestamp).toISOString(),

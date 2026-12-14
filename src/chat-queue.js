@@ -34,7 +34,8 @@ export class ChatRunQueue {
       while (insertAt < queue.length && queue[insertAt].urgent) insertAt++;
       let evicted;
       if (queue.length >= this.maxPerChat) {
-        const evictIdx = queue.findIndex((entry) => !entry.urgent);
+        let evictIdx = queue.findIndex((entry) => !entry.urgent && !entry.payload?.decision?.shouldInvoke);
+        if (evictIdx === -1) evictIdx = queue.findIndex((entry) => !entry.urgent);
         if (evictIdx === -1) {
           return { status: 'rejected', reason: 'full' };
         }
@@ -45,10 +46,14 @@ export class ChatRunQueue {
       return { status: 'queued', position: insertAt + 1, ...(evicted ? { evicted } : {}) };
     }
 
-    // Per-user flood protection: non-urgent explicit requests replace the user's queued slot in-place.
+    // Per-user flood protection: non-urgent explicit requests replace the user's queued slot in-place,
+    // but never replace a queued item that also triggered moderation review (decision.shouldInvoke).
     if (item.explicit && !item.urgent && item.userId !== undefined && item.userId !== null) {
       const existingIdx = queue.findIndex(
-        (entry) => entry.explicit && !entry.urgent && entry.userId === item.userId,
+        (entry) => entry.explicit
+          && !entry.urgent
+          && entry.userId === item.userId
+          && !entry.payload?.decision?.shouldInvoke,
       );
       if (existingIdx !== -1) {
         const replaced = queue[existingIdx];
@@ -70,7 +75,24 @@ export class ChatRunQueue {
     if (userId === undefined || userId === null) return false;
     const queue = this.queues.get(chatKey);
     if (!queue || !queue.length) return false;
-    return queue.some((entry) => entry.explicit && !entry.urgent && entry.userId === userId);
+    return queue.some(
+      (entry) => entry.explicit
+        && !entry.urgent
+        && entry.userId === userId
+        && !entry.payload?.decision?.shouldInvoke,
+    );
+  }
+
+  cancelByMessageId(chatId, threadId, messageId) {
+    if (messageId === undefined || messageId === null) return null;
+    const chatKey = `${chatId}:${threadId || 0}`;
+    const queue = this.queues.get(chatKey);
+    if (!queue || !queue.length) return null;
+    const idx = queue.findIndex((entry) => entry.messageId === messageId);
+    if (idx === -1) return null;
+    const [removed] = queue.splice(idx, 1);
+    if (!queue.length) this.queues.delete(chatKey);
+    return removed;
   }
 
   _popNext(chatKey) {

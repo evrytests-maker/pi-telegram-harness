@@ -208,3 +208,43 @@ test('complete() schedules fairly across waiting chats instead of starving other
   assert.equal(next2[0].chatKey, '-1:0');
   assert.equal(next2[0].item.payload, 'A2');
 });
+
+test('per-user flood dedup NEVER replaces a queued item whose decision.shouldInvoke is true, and cancelByMessageId removes queued entries', () => {
+  const q = new ChatRunQueue({ maxPerChat: 5, maxConcurrent: 2 });
+  q.enqueue('-100:0', { userId: 1, messageId: 1, urgent: false, explicit: true, payload: { decision: { shouldInvoke: false } } });
+
+  const triggered = {
+    userId: 2,
+    messageId: 2,
+    urgent: false,
+    explicit: true,
+    payload: { decision: { shouldInvoke: true, reasons: ['harassment'] } },
+  };
+  const followupCasual = {
+    userId: 2,
+    messageId: 3,
+    urgent: false,
+    explicit: true,
+    payload: { decision: { shouldInvoke: false } },
+  };
+
+  assert.deepEqual(q.enqueue('-100:0', triggered), { status: 'queued', position: 1 });
+  assert.equal(q.hasQueuedExplicit('-100:0', 2), false);
+
+  // Follow-up casual explicit message must queue separately instead of replacing triggered moderation item!
+  const second = q.enqueue('-100:0', followupCasual);
+  assert.equal(second.status, 'queued');
+  assert.equal(second.position, 2);
+  assert.equal(q.queueDepth('-100:0'), 2);
+
+  // cancelByMessageId removes specific queued entry cleanly and returns it
+  const removed = q.cancelByMessageId(-100, 0, 2);
+  assert.equal(removed, triggered);
+  assert.equal(q.queueDepth('-100:0'), 1);
+  assert.equal(q.cancelByMessageId(-100, 0, 999), null);
+
+  // Remaining item executes cleanly
+  const next = q.complete('-100:0');
+  assert.equal(next.length, 1);
+  assert.equal(next[0].item, followupCasual);
+});

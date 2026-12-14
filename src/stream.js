@@ -1,4 +1,13 @@
-import { extractRetryAfterSec, formatDurationRu, sendText, sliceUtf16Safe, splitUtf16Safe } from './util.js';
+import {
+  clampTelegramText,
+  extractRetryAfterSec,
+  formatActionRu,
+  formatCategoryRu,
+  formatDurationRu,
+  sendText,
+  sliceUtf16Safe,
+  splitUtf16Safe,
+} from './util.js';
 
 export const TOOL_LABELS = {
   read_context: 'читаю контекст чата...',
@@ -12,6 +21,7 @@ export const TOOL_LABELS = {
   delete_message: 'удаляю сообщение...',
   bot_reports: 'собираю отчёт по действиям...',
   admin_database: 'работаю с базой...',
+  chat_memory: 'работаю с памятью...',
   bash: 'выполняю команду в песочнице...',
   read: 'читаю файл...',
   write: 'записываю файл...',
@@ -31,8 +41,41 @@ const MODERATION_ACTION_LABELS = {
   clearwarns: 'снятие варнов',
 };
 
+const DB_ACTION_LABELS_RU = {
+  search: 'поиск',
+  read: 'чтение записи',
+  list: 'чтение заметок',
+  add: 'добавление заметки',
+  update: 'обновление заметки',
+  delete: 'удаление заметки',
+  remember: 'сохранение факта',
+  forget: 'удаление факта',
+};
+
 const THINKING_PHRASES = ['думаю', 'обдумываю', 'прикидываю'];
 const SYNTHESIS_PHRASES = ['формулирую ответ', 'собираю ответ'];
+
+const registeredSecrets = new Set();
+let sortedRegisteredSecrets = [];
+
+/**
+ * Registers literal secret strings (>= 8 chars) for exact-match scrubbing in redactSecrets().
+ */
+export function registerRedactedSecrets(values) {
+  const items = Array.isArray(values) ? values : [values];
+  let changed = false;
+  for (const val of items) {
+    if (typeof val !== 'string') continue;
+    const trimmed = val.trim();
+    if (trimmed.length >= 8 && !registeredSecrets.has(trimmed)) {
+      registeredSecrets.add(trimmed);
+      changed = true;
+    }
+  }
+  if (changed) {
+    sortedRegisteredSecrets = [...registeredSecrets].sort((a, b) => b.length - a.length);
+  }
+}
 
 /**
  * Redacts API keys, tokens, credentials, and control whitespace from text
@@ -42,11 +85,17 @@ export function redactSecrets(text) {
   if (text == null) return '';
   let out = String(text).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!out) return '';
+  // Exact-match scrubbing for registered runtime secrets.
+  for (const secret of sortedRegisteredSecrets) {
+    if (out.includes(secret)) out = out.replaceAll(secret, '***');
+  }
   // Strip URL userinfo credentials before parameter matching so passwords with '=' are masked.
   out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]*@)/gi, '$1***@');
   out = out.replace(/(^|[\s"'(\[])([^\s/:@]+:[^\s/@]+@)(?=[A-Za-z0-9.-]+)/g, '$1***@');
   // Bearer tokens.
   out = out.replace(/\bBearer\s+[^\s'"]+/gi, 'Bearer ***');
+  // JWTs (eyJ...).
+  out = out.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '***');
   // Telegram bot tokens (e.g. 123456789:AAH... or bot123456789:AAH...).
   out = out.replace(/\d{6,}:[\w-]{20,}/g, '***');
   // Common provider API keys.
@@ -54,8 +103,10 @@ export function redactSecrets(text) {
   out = out.replace(/\bAIza[0-9A-Za-z_-]{10,}/g, '***');
   out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{10,}/g, '***');
   out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}/g, '***');
-  // Query parameters, headers, and env-style key/value secrets.
-  out = out.replace(/\b(x-api-key|auth-key|api-key)(\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s&;,'"}\])]+)/gi, '$1$2***');
+  // JSON string fields for secrets ("api_key", "apiKey", "secret", "token", "password", etc.).
+  out = out.replace(/("(?:[a-z0-9_]*_)?(?:api_?key|secret|token|password|access_?token|refresh_?token|private_?key|authorization)"\s*:\s*)"[^"]*"/gi, '$1"***"');
+  // Query parameters, headers, object-style, and env-style key/value secrets.
+  out = out.replace(/\b(x-api-key|auth-key|api-key|(?:[a-z0-9_]*_)?(?:api_?key|secret|password|access_?token|refresh_?token|private_?key))(\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s&;,'"}\])]+)/gi, '$1$2***');
   out = out.replace(/\b(authorization)(\s*:\s*)(?:Bearer|Token|Basic)\s+[^\s'"]+/gi, '$1$2***');
   out = out.replace(
     /\b((?:[a-z0-9_]*_)?(?:api_?key|token|key|password|secret|auth))(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s&;,'"}\])]+)/gi,
@@ -133,19 +184,19 @@ export function formatToolStatus(name, args) {
     }
     case 'ping_admin': {
       const category = cleanField(args.category, 40);
-      return category ? `зову админов (${category})` : fallback;
+      return category ? `зову админов (${formatCategoryRu(category)})` : fallback;
     }
     case 'request_moderation': {
       const action = cleanField(args.action, 40);
-      return action ? `готовлю запрос админам: ${action}` : fallback;
+      return action ? `готовлю запрос админам: ${formatActionRu(action)}` : fallback;
     }
     case 'emergency_mute': {
       const category = cleanField(args.category, 40);
-      return category ? `экстренный мут (${category})` : fallback;
+      return category ? `экстренный мут (${formatCategoryRu(category)})` : fallback;
     }
     case 'moderate_mute': {
       const category = cleanField(args.category, 40);
-      return category ? `мут по правилам (${category})` : fallback;
+      return category ? `мут по правилам (${formatCategoryRu(category)})` : fallback;
     }
     case 'delete_message': {
       if (args.all === true) return 'удаляю все сообщения...';
@@ -163,9 +214,12 @@ export function formatToolStatus(name, args) {
           ? 'читаю отчёты об ошибках...'
           : fallback;
     }
-    case 'admin_database': {
+    case 'admin_database':
+    case 'chat_memory': {
       const action = cleanField(args.action, 30);
-      return action ? `база данных: ${action}` : fallback;
+      const label = DB_ACTION_LABELS_RU[action.toLowerCase()] || action;
+      const prefix = name === 'chat_memory' ? 'память' : 'база данных';
+      return label ? `${prefix}: ${label}` : fallback;
     }
     case 'bash': {
       const cmd = cleanField(args.command ?? args.cmd, 50);
@@ -312,8 +366,16 @@ export class TelegramLiveStream {
     if (typeof this.api?.sendChatAction === 'function') {
       const sendTyping = () => {
         if (this.stopped || !this.isCurrent()) return;
+        if (Date.now() < this._getRetryUntil()) return;
         this.api.sendChatAction(this.chatId, 'typing', this._threadOpts())
-          .catch((e) => this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendChatAction failed'));
+          .catch((e) => {
+            if (!this._recordRateLimit(e, 'sendChatAction')) {
+              this.logger?.warn?.({
+                chatId: this.chatId,
+                err: redactSecrets(e?.description || e?.message || String(e)).slice(0, 200),
+              }, 'sendChatAction failed');
+            }
+          });
       };
       sendTyping();
       this.typingTimer = setInterval(sendTyping, this.typingIntervalMs);
@@ -439,7 +501,8 @@ export class TelegramLiveStream {
       let hasRunning = false;
       for (const step of this.steps) {
         if (step.done) {
-          lines.push(`${step.error ? '×' : '✓'} ${step.label}`);
+          const base = step.label.replace(/\.+$/, '');
+          lines.push(`${step.error ? '×' : '✓'} ${base}`);
         } else {
           hasRunning = true;
           const base = step.label.replace(/\.+$/, '');
@@ -537,8 +600,10 @@ export class TelegramLiveStream {
     const until = Math.max(this._getRetryUntil(), Date.now() + Math.ceil((retrySec + 0.5) * 1000));
     this.retryUntil = until;
     this.rateLimits?.set?.(this.chatId, until);
-    this.pendingFlush = true;
-    this.pendingImmediate = false;
+    if (method !== 'sendChatAction') {
+      this.pendingFlush = true;
+      this.pendingImmediate = false;
+    }
     this.logger?.warn?.({ chatId: this.chatId, retryAfter: retrySec, method }, 'Telegram preview rate-limited; backing off');
     return true;
   }
@@ -559,9 +624,14 @@ export class TelegramLiveStream {
         return;
       } catch (e) {
         if (this._recordRateLimit(e, 'sendMessageDraft')) return;
-        this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'sendMessageDraft failed; falling back to message edits');
+        this.logger?.warn?.({
+          chatId: this.chatId,
+          err: redactSecrets(e?.description || e?.message || String(e)).slice(0, 200),
+        }, 'sendMessageDraft failed; falling back to message edits');
         this.useDraft = false;
         this.useGroupEdit = typeof this.api?.editMessageText === 'function';
+        this.animEnabled = false;
+        this._stopAnimTimer();
         if (!this.useGroupEdit || !this.isCurrent() || this.stopped) return;
       }
     }
@@ -579,7 +649,10 @@ export class TelegramLiveStream {
         this.lastFlushAt = Date.now();
       } catch (e) {
         if (!this._recordRateLimit(e, 'sendMessage')) {
-          this.logger?.warn?.({ chatId: this.chatId, err: e?.description || e?.message }, 'Preview sendMessage failed');
+          this.logger?.warn?.({
+            chatId: this.chatId,
+            err: redactSecrets(e?.description || e?.message || String(e)).slice(0, 200),
+          }, 'Preview sendMessage failed');
         }
       }
       return;
@@ -594,8 +667,22 @@ export class TelegramLiveStream {
       } catch (e) {
         if (this._recordRateLimit(e, 'editMessageText')) return;
         const msg = String(e?.description || e?.message || '');
+        if (/message to edit not found|message_id_invalid/i.test(msg)) {
+          this.previewMessageId = null;
+          this.useGroupEdit = false;
+          this._stopAnimTimer();
+          this.logger?.warn?.({
+            chatId: this.chatId,
+            err: redactSecrets(msg).slice(0, 200),
+          }, 'Preview message missing; disabling further edits');
+          return;
+        }
         if (!/message is not modified/i.test(msg)) {
-          this.logger?.warn?.({ chatId: this.chatId, messageId: this.previewMessageId, err: msg }, 'Preview editMessageText failed');
+          this.logger?.warn?.({
+            chatId: this.chatId,
+            messageId: this.previewMessageId,
+            err: redactSecrets(msg).slice(0, 200),
+          }, 'Preview editMessageText failed');
         }
       }
     }
@@ -624,7 +711,18 @@ export class TelegramLiveStream {
       await this._deletePreview();
       return false;
     }
-    const input = sliceUtf16Safe(finalText, 12000);
+    const remainingBackoff = Math.min(15000, Math.max(0, this._getRetryUntil() - Date.now()));
+    if (remainingBackoff > 0) {
+      await new Promise((r) => {
+        const timer = setTimeout(r, remainingBackoff);
+        timer.unref?.();
+      });
+      if (!this.isCurrent()) {
+        await this._deletePreview();
+        return false;
+      }
+    }
+    const input = clampTelegramText(finalText, 12000);
     if (this.previewMessageId) {
       const chunks = splitUtf16Safe(input, 3500);
       let editedOk = true;
@@ -637,7 +735,14 @@ export class TelegramLiveStream {
           const retrySec = extractRetryAfterSec(err);
           if (retrySec > 0 && retrySec <= 35) {
             this.logger?.warn?.({ chatId: this.chatId, retryAfter: retrySec, method: 'finalize.editMessageText' }, 'Final edit rate-limited; retrying');
-            await new Promise((r) => setTimeout(r, Math.ceil((retrySec + 0.5) * 1000)));
+            await new Promise((r) => {
+              const timer = setTimeout(r, Math.ceil((retrySec + 0.5) * 1000));
+              timer.unref?.();
+            });
+            if (!this.isCurrent()) {
+              await this._deletePreview();
+              return false;
+            }
             try {
               await this.api.editMessageText(this.chatId, this.previewMessageId, chunks[0], {
                 link_preview_options: { is_disabled: true },
@@ -654,6 +759,7 @@ export class TelegramLiveStream {
       }
       if (!editedOk) {
         await this._deletePreview();
+        if (!this.isCurrent()) return false;
         const sent = await sendText(this.api, this.chatId, input, { threadId: this.threadId, replyTo: this.replyTo });
         this.publishedMessageId = sent?.[0]?.message_id || null;
         return true;
@@ -661,7 +767,7 @@ export class TelegramLiveStream {
       this.publishedMessageId = this.previewMessageId;
       this.previewMessageId = null;
       if (chunks.length > 1) {
-        await sendText(this.api, this.chatId, chunks.slice(1).join(''), { threadId: this.threadId, replyTo: this.replyTo });
+        await sendText(this.api, this.chatId, chunks.slice(1).join(''), { threadId: this.threadId });
       }
       return true;
     }

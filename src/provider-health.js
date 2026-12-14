@@ -1,9 +1,34 @@
 import { MODEL_THINKING_LEVELS } from '@earendil-works/pi-ai/providers/model-schema';
+import { getBuiltinModel, getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
 import { normalizeBaseUrl } from './model-manager.js';
 import { redactSecrets } from './stream.js';
 
 const MAX_MODELS_RESPONSE_BYTES = 512 * 1024;
 const KNOWN_EFFORTS = new Set(MODEL_THINKING_LEVELS);
+const ALLOWED_CHAT_MODEL_TYPES = new Set(['text', 'chat', 'multimodal', 'llm']);
+const NON_CHAT_MODEL_ID_RE = /(?:^|[/._:-])(?:embed(?:ding)?s?|text-embedding|whisper|tts|dall-e|moderation|omni-moderation|rerank(?:er)?|audio(?:-preview)?|image-gen|gpt-image|imagen|flux|stable-diffusion|midjourney|sora|transcribe|speech|realtime)(?:$|[/._:-])/i;
+const ENV_REF_RE = /(?:^|[^$])\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/;
+
+function isUnresolvedConfigRef(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return trimmed.startsWith('!') || ENV_REF_RE.test(trimmed);
+}
+
+function findBuiltinCatalogModel(providerId, modelId) {
+  if (!modelId) return undefined;
+  const pid = String(providerId || '').trim().toLowerCase();
+  if (pid) {
+    const exact = getBuiltinModel(pid, modelId);
+    if (exact) return exact;
+  }
+  for (const prov of getBuiltinProviders()) {
+    const match = getBuiltinModel(prov, modelId);
+    if (match) return match;
+  }
+  return undefined;
+}
 
 export function buildThinkingMapFromDiscovery(item) {
   const rawValid = Array.isArray(item?.think_efforts?.valid_efforts)
@@ -34,7 +59,7 @@ export function buildThinkingMapFromDiscovery(item) {
   return hasMapped ? map : undefined;
 }
 
-export function parseDiscoveredModels(payload) {
+export function parseDiscoveredModels(payload, { providerId = '' } = {}) {
   const list = Array.isArray(payload?.data)
     ? payload.data
     : (Array.isArray(payload?.models) ? payload.models : []);
@@ -43,15 +68,18 @@ export function parseDiscoveredModels(payload) {
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     if (item.active === false) continue;
-    const mtype = typeof item.model_type === 'string' ? item.model_type.toLowerCase() : '';
-    if (mtype && !['text', 'chat', 'multimodal', 'llm'].includes(mtype)) continue;
+    const mtype = typeof item.model_type === 'string' ? item.model_type.trim().toLowerCase() : '';
+    if (mtype && !ALLOWED_CHAT_MODEL_TYPES.has(mtype)) continue;
+    const rawType = typeof item.type === 'string' ? item.type.trim().toLowerCase() : '';
+    if (rawType && rawType !== 'model' && !ALLOWED_CHAT_MODEL_TYPES.has(rawType)) continue;
     const id = String(item.id || item.model_id || '').trim();
     if (!id || id.length > 128 || seen.has(id)) continue;
+    if (NON_CHAT_MODEL_ID_RE.test(id)) continue;
     seen.add(id);
     const rawCtx = item.context_length ?? item.context_window ?? item.contextWindow ?? item.limit?.context;
     const contextWindow = Number.isSafeInteger(rawCtx) && rawCtx >= 4096 && rawCtx <= 2000000 ? rawCtx : 128000;
     const rawMax = item.max_tokens ?? item.max_output_tokens ?? item.maxTokens ?? item.limit?.output;
-    const maxTokens = Number.isSafeInteger(rawMax) && rawMax >= 128 && rawMax <= 65536 ? rawMax : 16384;
+    const maxTokens = Number.isSafeInteger(rawMax) && rawMax >= 128 && rawMax <= 262144 ? rawMax : 16384;
     const hasVision = Boolean(
       item.supports_image_in
       || item.model_options?.supports_vision
@@ -64,10 +92,21 @@ export function parseDiscoveredModels(payload) {
       || item.model_options?.supports_reasoning === false
       || item.reasoning === false;
     const thinkingLevelMap = explicitNoReasoning ? undefined : buildThinkingMapFromDiscovery(item);
+    const explicitReasoning = item.supports_reasoning === true
+      || item.model_options?.supports_reasoning === true
+      || item.reasoning === true
+      || Boolean(item.reasoning && typeof item.reasoning === 'object' && item.reasoning.supported !== false)
+      || item.think_efforts?.support === true
+      || item.supports_thinking_type === 'only'
+      || Boolean(thinkingLevelMap);
+    const catalogModel = (!explicitNoReasoning && !explicitReasoning)
+      ? findBuiltinCatalogModel(providerId, id)
+      : undefined;
+    const reasoning = !explicitNoReasoning && Boolean(explicitReasoning || catalogModel?.reasoning === true);
     out.push({
       id,
       name: String(item.display_name || item.name || id).trim() || id,
-      reasoning: !explicitNoReasoning,
+      reasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: (hasVision || !explicitNoVision) ? ['text', 'image'] : ['text'],
       contextWindow,
@@ -123,11 +162,12 @@ function statusEmoji(status) {
 export function formatProviderHealthShort(entry) {
   if (!entry) return '';
   const icon = statusEmoji(entry.status);
-  if (entry.status === 'ok') return `${icon} ${entry.latencyMs}ms`;
-  if (entry.status === 'rate_limited') return `${icon} 429 (${entry.latencyMs}ms)`;
-  if (entry.status === 'auth_error') return `${icon} auth ${entry.httpStatus || ''}`.trim();
+  if (entry.status === 'ok') return `${icon} ${entry.latencyMs}мс`;
+  if (entry.status === 'rate_limited') return `${icon} 429 (${entry.latencyMs}мс)`;
+  if (entry.status === 'auth_error') return `${icon} ключ ${entry.httpStatus || ''}`.trim();
   if (entry.httpStatus) return `${icon} HTTP ${entry.httpStatus}`;
-  return `${icon} ${entry.error || 'down'}`;
+  if (entry.error === 'timeout') return `${icon} таймаут`;
+  return `${icon} ${entry.error || 'недоступен'}`;
 }
 
 /**
@@ -165,42 +205,79 @@ export class ProviderHealthMonitor {
     this.controllers = new Set();
   }
 
-  async _resolveApiKey(providerId, fallbackKey = '') {
+  async _resolveAuth(providerId, fallbackKey = '') {
+    const safeFallback = !isUnresolvedConfigRef(fallbackKey) ? String(fallbackKey || '').trim() : '';
     if (typeof this.modelManager?.runtime?.getAuth === 'function') {
       try {
         const res = await this.modelManager.runtime.getAuth(providerId);
-        const key = res?.auth?.apiKey || res?.auth?.token || res?.apiKey || '';
-        if (typeof key === 'string' && key.trim()) return key.trim();
-      } catch { /* fall back to models.json / env */ }
+        const auth = res?.auth;
+        if (auth && typeof auth === 'object') {
+          const apiKey = typeof auth.apiKey === 'string' && auth.apiKey.trim()
+            ? auth.apiKey.trim()
+            : (typeof auth.token === 'string' && auth.token.trim() ? auth.token.trim() : '');
+          const headers = auth.headers && typeof auth.headers === 'object' ? { ...auth.headers } : null;
+          const baseUrl = typeof auth.baseUrl === 'string' && auth.baseUrl.trim() ? auth.baseUrl.trim() : '';
+          return { apiKey, headers, baseUrl };
+        }
+        // When ModelRuntime is present and returned undefined, do NOT send raw "$ENV_VAR" or "!cmd" literals;
+        // only fall back to an explicit non-ref fallback (e.g. matching .env key or standalone mock).
+        return { apiKey: safeFallback, headers: null, baseUrl: '' };
+      } catch {
+        return { apiKey: safeFallback, headers: null, baseUrl: '' };
+      }
     }
-    return fallbackKey;
+    return { apiKey: safeFallback, headers: null, baseUrl: '' };
   }
 
   async _collectTargets() {
     const targets = new Map();
-    const raw = this.modelManager?.readModelsJson?.() || { providers: {} };
+    let raw = { providers: {} };
+    try {
+      raw = this.modelManager?.readModelsJson?.() || { providers: {} };
+    } catch (err) {
+      this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 200) }, 'Failed to read models.json during health check');
+    }
+    const hasRuntimeGetAuth = typeof this.modelManager?.runtime?.getAuth === 'function';
     for (const [id, prov] of Object.entries(raw.providers || {})) {
       const api = prov?.api || 'openai-completions';
-      const baseUrl = normalizeBaseUrl(prov?.baseUrl || prov?.models?.[0]?.baseUrl || '', api);
-      if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) continue;
-      let fallbackKey = typeof prov?.apiKey === 'string' ? prov.apiKey.trim() : '';
+      const rawProviderUrl = prov?.baseUrl || prov?.models?.[0]?.baseUrl || '';
+      const rawProvKey = typeof prov?.apiKey === 'string' ? prov.apiKey.trim() : '';
+      // Never use raw models.json "$ENV_VAR" or "!cmd" as literal HTTP tokens; when ModelRuntime exists,
+      // prefer runtime.getAuth(id) over raw models.json apiKey.
+      let fallbackKey = (!hasRuntimeGetAuth && !isUnresolvedConfigRef(rawProvKey)) ? rawProvKey : '';
       if (!fallbackKey && this.config?.LLM_BASE_URL && this.config?.LLM_API_KEY) {
         const envRoot = normalizeBaseUrl(this.config.LLM_BASE_URL, 'anthropic-messages');
-        const targetRoot = normalizeBaseUrl(baseUrl, 'anthropic-messages');
-        if (envRoot && envRoot === targetRoot) fallbackKey = String(this.config.LLM_API_KEY).trim();
+        const targetRoot = normalizeBaseUrl(rawProviderUrl, 'anthropic-messages');
+        if (envRoot && targetRoot && envRoot === targetRoot) fallbackKey = String(this.config.LLM_API_KEY).trim();
       }
-      const apiKey = await this._resolveApiKey(id, fallbackKey);
-      targets.set(id, { id, api, baseUrl, apiKey, editable: true });
+      const resolved = await this._resolveAuth(id, fallbackKey);
+      const baseUrl = normalizeBaseUrl(resolved.baseUrl || rawProviderUrl, api);
+      if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) continue;
+      targets.set(id, {
+        id,
+        api,
+        baseUrl,
+        apiKey: resolved.apiKey,
+        headers: resolved.headers,
+        editable: true,
+      });
     }
     const active = this.modelManager?.getActive?.();
     const activeModel = active?.model;
-    if (activeModel?.provider && activeModel?.baseUrl && !targets.has(activeModel.provider)) {
+    if (activeModel?.provider && !targets.has(activeModel.provider)) {
       const api = activeModel.api || this.config?.LLM_API || 'openai-completions';
-      const baseUrl = normalizeBaseUrl(activeModel.baseUrl, api);
+      const fallbackKey = !active.isPiManaged ? String(this.config?.LLM_API_KEY || '').trim() : '';
+      const resolved = await this._resolveAuth(activeModel.provider, fallbackKey);
+      const baseUrl = normalizeBaseUrl(resolved.baseUrl || activeModel.baseUrl || '', api);
       if (/^https?:\/\//i.test(baseUrl)) {
-        const fallbackKey = !active.isPiManaged ? String(this.config?.LLM_API_KEY || '').trim() : '';
-        const apiKey = await this._resolveApiKey(activeModel.provider, fallbackKey);
-        targets.set(activeModel.provider, { id: activeModel.provider, api, baseUrl, apiKey, editable: false });
+        targets.set(activeModel.provider, {
+          id: activeModel.provider,
+          api,
+          baseUrl,
+          apiKey: resolved.apiKey,
+          headers: resolved.headers,
+          editable: false,
+        });
       }
     } else if (!this.modelManager && this.config?.LLM_BASE_URL) {
       const api = this.config.LLM_API || 'openai-completions';
@@ -211,6 +288,7 @@ export class ProviderHealthMonitor {
           api,
           baseUrl,
           apiKey: String(this.config.LLM_API_KEY || '').trim(),
+          headers: null,
           editable: false,
         });
       }
@@ -220,11 +298,29 @@ export class ProviderHealthMonitor {
 
   _buildHeaders(target) {
     const headers = { accept: 'application/json', 'user-agent': 'pi-telegram-harness/1.0' };
-    if (!target.apiKey) return headers;
+    const suppressed = new Set();
+    if (target.headers && typeof target.headers === 'object') {
+      for (const [k, v] of Object.entries(target.headers)) {
+        const lower = k.toLowerCase();
+        for (const existing of Object.keys(headers)) {
+          if (existing.toLowerCase() === lower) delete headers[existing];
+        }
+        if (v === null || v === undefined) {
+          suppressed.add(lower);
+          continue;
+        }
+        headers[lower] = String(v);
+      }
+    }
+    const hasAuthHeader = Boolean(headers.authorization || headers['x-api-key']);
     if (target.api === 'anthropic-messages') {
-      headers['x-api-key'] = target.apiKey;
-      headers['anthropic-version'] = '2023-06-01';
-    } else {
+      if (!headers['anthropic-version'] && !suppressed.has('anthropic-version') && (hasAuthHeader || target.apiKey)) {
+        headers['anthropic-version'] = '2023-06-01';
+      }
+      if (!hasAuthHeader && target.apiKey && !suppressed.has('x-api-key')) {
+        headers['x-api-key'] = target.apiKey;
+      }
+    } else if (!hasAuthHeader && target.apiKey && !suppressed.has('authorization')) {
       headers.authorization = `Bearer ${target.apiKey}`;
     }
     return headers;
@@ -246,7 +342,6 @@ export class ProviderHealthMonitor {
     let ok = false;
     let httpStatus = null;
     let error = null;
-    let discoveredModels = [];
 
     try {
       const res = await this.fetchImpl(probeUrl, {
@@ -256,17 +351,11 @@ export class ProviderHealthMonitor {
         signal: controller.signal,
       });
       httpStatus = res.status;
+      res.body?.cancel?.().catch?.(() => {});
       if (res.status >= 200 && res.status < 300) {
         status = 'ok';
         ok = true;
-        if (target.editable) {
-          const payload = await readBoundedJson(res);
-          discoveredModels = parseDiscoveredModels(payload);
-        } else {
-          res.body?.cancel?.().catch?.(() => {});
-        }
       } else {
-        res.body?.cancel?.().catch?.(() => {});
         if (res.status === 429) {
           status = 'rate_limited';
           ok = true;
@@ -303,7 +392,6 @@ export class ProviderHealthMonitor {
       lastOkAt: ok ? checkedAt : (prev?.lastOkAt ?? null),
       consecutiveFailures: ok ? 0 : ((prev?.consecutiveFailures || 0) + 1),
       error,
-      remoteModelCount: discoveredModels.length || prev?.remoteModelCount || 0,
     };
     this.results.set(target.id, entry);
 
@@ -328,7 +416,7 @@ export class ProviderHealthMonitor {
       try { this.onStatusChange?.(target.id, prev, entry); } catch {}
     }
 
-    return { entry, discoveredModels };
+    return { entry };
   }
 
   async pingAll({ reason = 'manual' } = {}) {
@@ -342,30 +430,14 @@ export class ProviderHealthMonitor {
         }
         const probed = await Promise.all(targets.map((target) => this._probeOne(target)));
         const checked = probed.map((p) => p.entry);
-        const discoveredByProvider = {};
-        for (const { entry, discoveredModels } of probed) {
-          if (discoveredModels.length) discoveredByProvider[entry.providerId] = discoveredModels;
-        }
-        let added = [];
-        if (Object.keys(discoveredByProvider).length && typeof this.modelManager?.syncDiscoveredModels === 'function') {
-          try {
-            const syncRes = await this.modelManager.syncDiscoveredModels(discoveredByProvider);
-            added = syncRes?.added || [];
-          } catch (err) {
-            this.logger?.warn?.({ err: redactSecrets(err?.message || String(err)).slice(0, 200) }, 'Provider model sync failed');
-          }
-        }
-        this.lastSyncedAdded = added;
-        if (added.length) {
-          this.logger?.info?.({ reason, added }, 'Synced new models from provider /models endpoint');
-        }
+        // Never auto-add or mutate models.json during health checks; models are managed on the server.
+        this.lastSyncedAdded = [];
         if (checked.length) {
           const summary = checked.map((r) => ({
             provider: r.providerId,
             status: r.status,
             httpStatus: r.httpStatus,
             ms: r.latencyMs,
-            ...(r.remoteModelCount ? { models: r.remoteModelCount } : {}),
             ...(r.error ? { err: r.error } : {}),
           }));
           const hasDown = checked.some((r) => !r.ok);

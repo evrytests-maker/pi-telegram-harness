@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 const GOOGLE_ENDPOINT = 'https://safebrowsing.googleapis.com/v4/threatMatches:find';
 const URLHAUS_ENDPOINT = 'https://urlhaus-api.abuse.ch/v1/url/';
 const VERDICTS = new Set(['clean', 'phishing', 'other_threat', 'unknown']);
+const CACHEABLE_VERDICTS = new Set(['clean', 'phishing', 'other_threat']);
 
 function boundedInteger(value, name, minimum, maximum) {
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
@@ -55,7 +56,10 @@ function normalizeSubmittedUrl(value, maxUrlLength) {
   if (typeof value !== 'string' || value.length < 1 || value.length > maxUrlLength) return null;
   try {
     const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    // Strip deceptive userinfo (e.g. https://trusted.com@phishing.example/) so @ tricks never bypass checks.
+    url.username = '';
+    url.password = '';
     url.hash = '';
     const normalized = url.toString();
     return normalized.length <= maxUrlLength ? normalized : null;
@@ -99,7 +103,6 @@ export function createGoogleSafeBrowsingProvider({ apiKey: key, endpoint = GOOGL
     id,
     async check(urls, { request }) {
       const target = new URL(base);
-      target.searchParams.set('key', validKey);
       const body = JSON.stringify({
         client: { clientId: 'pi-telegram-harness', clientVersion: '1.0.0' },
         threatInfo: {
@@ -109,7 +112,13 @@ export function createGoogleSafeBrowsingProvider({ apiKey: key, endpoint = GOOGL
         },
       });
       const data = await request(target, {
-        method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body,
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'X-Goog-Api-Key': validKey,
+        },
+        body,
       });
       if (!plainObject(data) || (data.matches !== undefined && !Array.isArray(data.matches))) {
         throw new Error('Invalid Safe Browsing response');
@@ -216,9 +225,47 @@ export class LinkSafetyChecker {
     this.maxUrls = boundedInteger(options.maxUrls ?? 8, 'maxUrls', 1, 32);
     this.maxUrlLength = boundedInteger(options.maxUrlLength ?? 2048, 'maxUrlLength', 128, 8192);
     this.minConfirmations = boundedInteger(options.minConfirmations ?? 1, 'minConfirmations', 1, 4);
+    this.cacheTtlMs = boundedInteger(options.cacheTtlMs ?? 300000, 'cacheTtlMs', 0, 86400000);
+    this.cacheMaxEntries = boundedInteger(options.cacheMaxEntries ?? 2000, 'cacheMaxEntries', 1, 10000);
+    this.now = options.now ?? Date.now;
+    if (typeof this.now !== 'function') throw new TypeError('now must be a function');
     if (this.providers.length && this.minConfirmations > this.providers.length) {
       throw new TypeError('minConfirmations cannot exceed the number of independent providers');
     }
+    this._cache = new Map();
+  }
+
+  _getCachedVerdict(url, id, now) {
+    if (this.cacheTtlMs <= 0) return null;
+    const bucket = this._cache.get(url);
+    if (!bucket) return null;
+    const entry = bucket.get(id);
+    if (!entry) return null;
+    if (entry.expiresAt <= now) {
+      bucket.delete(id);
+      if (bucket.size === 0) this._cache.delete(url);
+      return null;
+    }
+    this._cache.delete(url);
+    this._cache.set(url, bucket);
+    return entry.result;
+  }
+
+  _setCachedVerdict(url, id, result, now) {
+    if (this.cacheTtlMs <= 0 || !CACHEABLE_VERDICTS.has(result.verdict)) return;
+    let bucket = this._cache.get(url);
+    if (bucket) {
+      this._cache.delete(url);
+    } else {
+      while (this._cache.size >= this.cacheMaxEntries) {
+        const oldestKey = this._cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this._cache.delete(oldestKey);
+      }
+      bucket = new Map();
+    }
+    bucket.set(id, { result, expiresAt: now + this.cacheTtlMs });
+    this._cache.set(url, bucket);
   }
 
   async _request(endpoint, init) {
@@ -266,21 +313,49 @@ export class LinkSafetyChecker {
     };
     if (!urls.length) return { ...base, status: 'no_links' };
 
+    const now = this.now();
     const request = (endpoint, init) => this._request(endpoint, init);
-    const settled = await Promise.allSettled(this.providers.map((provider) => provider.check(urls, { request })));
-    const byProvider = settled.map((outcome, index) => {
-      const id = this.providers[index].id;
-      if (outcome.status === 'rejected' || !Array.isArray(outcome.value) || outcome.value.length !== urls.length) {
-        return { id, results: urls.map(() => ({ verdict: 'error' })) };
+    const byProvider = await Promise.all(this.providers.map(async (provider) => {
+      const providerResults = new Array(urls.length);
+      const uncachedIndices = [];
+      const uncachedUrls = [];
+      for (let i = 0; i < urls.length; i++) {
+        const cached = this._getCachedVerdict(urls[i], provider.id, now);
+        if (cached) {
+          providerResults[i] = cached;
+        } else {
+          uncachedIndices.push(i);
+          uncachedUrls.push(urls[i]);
+        }
       }
-      return { id, results: outcome.value.map((result) => {
-        if (!plainObject(result) || !VERDICTS.has(result.verdict)) return { verdict: 'error' };
-        return {
-          verdict: result.verdict,
-          ...(typeof result.threatType === 'string' ? { threatType: result.threatType.slice(0, 64) } : {}),
-        };
-      }) };
-    });
+      if (uncachedUrls.length > 0) {
+        let fetched = null;
+        try {
+          const outcome = await provider.check(uncachedUrls, { request });
+          if (Array.isArray(outcome) && outcome.length === uncachedUrls.length) {
+            fetched = outcome;
+          }
+        } catch {
+          fetched = null;
+        }
+        const writeNow = this.now();
+        for (let j = 0; j < uncachedIndices.length; j++) {
+          const idx = uncachedIndices[j];
+          const rawResult = fetched ? fetched[j] : null;
+          if (!plainObject(rawResult) || !VERDICTS.has(rawResult.verdict)) {
+            providerResults[idx] = { verdict: 'error' };
+          } else {
+            const normalized = {
+              verdict: rawResult.verdict,
+              ...(typeof rawResult.threatType === 'string' ? { threatType: rawResult.threatType.slice(0, 64) } : {}),
+            };
+            providerResults[idx] = normalized;
+            this._setCachedVerdict(uncachedUrls[j], provider.id, normalized, writeNow);
+          }
+        }
+      }
+      return { id: provider.id, results: providerResults };
+    }));
 
     const results = urls.map((url, urlIndex) => {
       const urlId = urlIdentifier(url);

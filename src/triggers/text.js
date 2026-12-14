@@ -172,6 +172,26 @@ const p = Object.fromEntries(Object.entries({
   recommend: '(рекомендую|советую|попробуй|можно использовать|recommend|try this|you can use)',
   request: '(посоветуй|посоветуйте|порекомендуй|подскажите|какую? (библиотек|сервис|платформ|инструмент)|recommend.{0,25}(tool|library|service)|any (tool|library|service)|looking for.{0,25}(tool|library|service))',
   selfProject: '(мой (проект|pet[ -]project)|наш некоммерческий проект|my (project|open[ -]source))',
+  botInsult: '(^|[^\\p{L}\\p{N}_])(' + [
+    'дур(а|ак|аки|очк[аеиу]?|ацк[а-я]*)',
+    'туп(ая|ой|иц[аеу]?|ые|еньк[а-я]*)',
+    'дебил(к[аеиу]?|оид[а-я]*|а|у|ы)?',
+    'идиот(к[аеиу]?|а|у|ы)?',
+    'клоун(есс[аеиу]?|а|у|ы)?',
+    'урод(ин[аеиу]?|к[аеиу]?|а|у|ы)?',
+    'бесполезн(ая|ый|ое|ые)',
+    'отстой(н[а-я]*)?',
+    'чмо(шн[а-я]*)?',
+    'лох(ушк[аеиу]?|а|и)?',
+    'сук(а|и|у|ой)?',
+    'бляд(ь|ин[аеиу]?|и)?',
+    'пизд(а|ец|юк[а-я]*|уй)',
+    'ху(й|йн[яеюи]|ил[ао]|есос[а-я]*)',
+    'говн(о|а|у|ом|ян[а-я]*)',
+    'дерьм(о|а|у|ом)',
+    'на[ ]?хуй|нахер|отъебись|заткнись|сдохни',
+    'stupid|idiot|dumb|useless|trash|bitch|moron|loser|shut[ ]+up|fuck[ ]+(you|off)',
+  ].join('|') + ')([^\\p{L}\\p{N}_]|$)',
   formula: '[=∑∫√∀∃]|(^| )((sin|cos|log|lim) ?[(]|[a-z][0-9]? *[+*/^] *[a-z0-9])',
   // Deliberately narrow mechanical definition for high-rate flood detection.
   // It is not a general claim that these words are meaningless in conversation:
@@ -312,35 +332,75 @@ function analyzeSource(text, targetId, source, confidence, minOcrConfidence, ext
 }
 
 export function extractFacts(message, targetId, options, fingerprint) {
+  const maxLen = options.maxTextLength;
+  const normCache = new Map();
+  const norm = (str) => {
+    const key = String(str ?? '').slice(0, maxLen);
+    let cached = normCache.get(key);
+    if (cached === undefined) {
+      cached = normalizeForDetection(key, maxLen);
+      normCache.set(key, cached);
+    }
+    return cached;
+  };
+  const normLines = (str) => {
+    const bounded = String(str ?? '').slice(0, maxLen);
+    if (!/[\r\n]/u.test(bounded)) {
+      const single = norm(bounded);
+      return { multiline: single, flat: single };
+    }
+    const lines = bounded.split(/[\r\n]+/u).map((line) => norm(line));
+    return { multiline: lines.join('\n'), flat: lines.filter(Boolean).join(' ') };
+  };
+
   const original = typeof message.text === 'string' ? message.text : '';
-  const regexText = unquoted(message.authoredText ?? original, options.maxTextLength);
-  const text = normalizeForDetection(regexText, options.maxTextLength);
-  const fullText = normalizeForDetection(original, options.maxTextLength);
-  const sources = [{ source: 'text', text, regexText, confidence: 1 }];
+  const regexText = unquoted(message.authoredText ?? original, maxLen);
+  const textNorm = normLines(regexText);
+  const text = textNorm.flat;
+  const boundedOriginal = original.slice(0, maxLen);
+  const fullText = boundedOriginal === regexText ? text : norm(boundedOriginal);
+  const sources = [{ source: 'text', text, regexText, multilineText: textNorm.multiline, confidence: 1 }];
   const media = message.media;
   if (typeof media?.ocrText === 'string') {
     const rawConfidence = media.ocrConfidence;
     const confidence = Number.isFinite(rawConfidence) && rawConfidence >= 0 && rawConfidence <= 100
       ? (options.ocrUrgentMinConfidence !== undefined || rawConfidence > 1 ? rawConfidence / 100 : rawConfidence) : null;
-    const ocrRegexText = unquoted(media.ocrText, options.maxTextLength);
-    sources.push({ source: 'ocr', text: normalizeForDetection(ocrRegexText, options.maxTextLength), regexText: ocrRegexText,
-      confidence: confidence === null ? null : Math.max(0, Math.min(1, confidence)) });
+    const ocrRegexText = unquoted(media.ocrText, maxLen);
+    const ocrNorm = normLines(ocrRegexText);
+    sources.push({
+      source: 'ocr',
+      text: ocrNorm.flat,
+      regexText: ocrRegexText,
+      multilineText: ocrNorm.multiline,
+      confidence: confidence === null ? null : Math.max(0, Math.min(1, confidence)),
+    });
   }
   const messageUrls = Array.isArray(message.urls) ? message.urls.filter((u) => typeof u === 'string').slice(0, 32) : [];
-  const analyzed = sources.map((item) => ({ ...item,
-    facts: analyzeSource(item.regexText.split(/[\r\n]+/u)
-      .map((line) => normalizeForDetection(line, options.maxTextLength)).join('\n'),
-    targetId, item.source, item.confidence, options.minOcrConfidence, item.source === 'text' ? messageUrls : []) }));
+  const analyzed = sources.map(({ multilineText, ...item }) => ({
+    ...item,
+    facts: analyzeSource(
+      multilineText,
+      targetId,
+      item.source,
+      item.confidence,
+      options.minOcrConfidence,
+      item.source === 'text' ? messageUrls : [],
+    ),
+  }));
   const any = (name) => analyzed.some((item) => item.facts[name]);
   const tokens = [...new Set(fullText.match(/[\p{L}\p{N}]+/gu) ?? [])].slice(0, 128);
   // URL components are not conversational words and must not inflate the
   // aggregate-volume flood counter. Prefer exact URL entities when available,
   // then cover common URL-like forms in the bounded normalized text.
-  let volumeSource = original.slice(0, options.maxTextLength);
-  for (const url of (Array.isArray(message.urls) ? message.urls : []).slice(0, 32)) {
-    if (typeof url === 'string' && url) volumeSource = volumeSource.split(url).join(' ');
+  let volumeSource = boundedOriginal;
+  let strippedUrl = false;
+  for (const url of messageUrls) {
+    if (url && volumeSource.includes(url)) {
+      volumeSource = volumeSource.split(url).join(' ');
+      strippedUrl = true;
+    }
   }
-  const volumeText = normalizeForDetection(volumeSource, options.maxTextLength)
+  const volumeText = (strippedUrl ? norm(volumeSource) : fullText)
     .replace(/(https?:\/\/|www[.]|t[.]me\/|telegram[.]me\/)[^\s]+/giu, ' ');
   const wordCount = (volumeText.match(/[\p{L}\p{N}]+/gu) ?? []).length;
   const hasMedia = message.media !== undefined && message.media !== null;
@@ -388,6 +448,18 @@ export function extractFacts(message, targetId, options, fingerprint) {
       conversationContext: hasConversationContext, wordCount, isAdmin: !!message.isAdmin, forwarded: !!message.forwarded,
       languageFacts: analyzed.map((item) => item.facts) })),
   };
+}
+
+export function hasDirectBotInsultSignal(value) {
+  const norm = normalizeForDetection(unquoted(value));
+  if (!norm) return false;
+  return Boolean(
+    p.botInsult.test(norm)
+    || p.negative.test(norm)
+    || p.directInsult.test(norm)
+    || p.sendoff.test(norm)
+    || p.directedHostility.test(norm)
+  );
 }
 
 export function nearlyIdentical(a, b) {

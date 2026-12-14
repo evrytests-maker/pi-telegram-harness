@@ -41,10 +41,11 @@ test('PiModelManager minimalist UI switches/edits models & effort without provid
     assert(homeButtons.includes('🛡 Доступ'));
     assert(homeButtons.includes('✖'));
 
-    // Open Models screen -> 1-tap switch + ✏ edit button
+    // Open Models screen -> 1-tap switch only (NO ✏ edit / add buttons; models managed on server)
     const modelsBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '🤖 Модели');
     const modelsRes = await mgr.handleCallback(modelsBtn.callback_data.slice(4), -1, 20);
     const modelButtons = modelsRes.view.reply_markup.inline_keyboard.flat();
+    assert(!modelButtons.some((b) => b.text === '✏' || /добавить|удалить/i.test(b.text)), 'Models screen must be read-only (no add/edit buttons)');
     const pickBtn = modelButtons.find((b) => b.text.includes('proxy2/gpt-5-mini'));
     assert(pickBtn, 'Expected proxy2/gpt-5-mini on Models screen');
     await mgr.handleCallback(pickBtn.callback_data.slice(4), -1, 20);
@@ -59,35 +60,17 @@ test('PiModelManager minimalist UI switches/edits models & effort without provid
     await mgr.handleCallback(highBtn.callback_data.slice(4), -1, 20);
     assert.equal(mgr.getActive().thinkingLevel, 'high');
 
-    // Minimalist model edit screen: toggle reasoning, cycle API, edit Ctx/Out/Name; no delete or URL/key buttons
-    const editView = mgr.renderModelEdit('proxy2', 'gpt-5-mini', 0);
-    const editBtnTexts = editView.reply_markup.inline_keyboard.flat().map((b) => b.text);
-    assert(!editBtnTexts.some((t) => /удалить|ключ|url/i.test(t)));
+    // Forged model edit/add callbacks fail closed
+    for (const op of ['edit_m', 'use_edit', 'enable_effort', 'toggle_r', 'cycle_m_api']) {
+      const tok = mgr._tok({ op, p: 'proxy2', m: 'gpt-5-mini', page: 0 }).slice(4);
+      await assert.rejects(() => mgr.handleCallback(tok, -1, 20), /отключено/i);
+    }
+    for (const field of ['m_ctx', 'm_max', 'm_name', 'add_model', 'add_to_prov']) {
+      const tok = mgr._tok({ op: 'ask', field, p: 'proxy2', m: 'gpt-5-mini' }).slice(4);
+      await assert.rejects(() => mgr.handleCallback(tok, -1, 20), /отключено/i);
+    }
 
-    const toggleBtn = editView.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('Reasoning:'));
-    await mgr.handleCallback(toggleBtn.callback_data.slice(4), -1, 20);
-    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').reasoning, false);
-
-    const apiBtn = editView.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('API:'));
-    await mgr.handleCallback(apiBtn.callback_data.slice(4), -1, 20);
-    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').api, 'openai-responses');
-
-    // Edit contextWindow with compact 256k notation & display name
-    const ctxBtn = editView.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('Ctx:'));
-    await mgr.handleCallback(ctxBtn.callback_data.slice(4), -1, 20, { promptMessageId: 500 });
-    assert.equal(mgr.hasPendingInput(-1, 20), true);
-    const ctxRes = await mgr.consumePendingInput(-1, 20, '256k');
-    assert.equal(ctxRes.promptMessageId, 500);
-    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').contextWindow, 256000);
-
-    const nameBtn = ctxRes.view.reply_markup.inline_keyboard.flat().find((b) => b.text === 'Имя');
-    await mgr.handleCallback(nameBtn.callback_data.slice(4), -1, 20);
-    await mgr.consumePendingInput(-1, 20, 'GPT-5 Mini Fast');
-    assert.equal(mgr.listModels('proxy2').find((m) => m.id === 'gpt-5-mini').name, 'GPT-5 Mini Fast');
-
-    // Re-enable effort & reload from disk in a fresh manager instance
-    await mgr.upsertModel('proxy2', 'gpt-5-mini', { reasoning: true });
-    await mgr.setThinkingLevel('high');
+    // Reload from disk in a fresh manager instance preserves selected model & thinking level
     const reloaded = await PiModelManager.create(config);
     assert.equal(reloaded.getActive().model.provider, 'proxy2');
     assert.equal(reloaded.getActive().model.id, 'gpt-5-mini');
@@ -305,8 +288,17 @@ test('PiModelManager minimalist context menu UI, inline toggles/cycles, pending 
     assert.equal(compactCalls, 2);
     assert.equal(res.toast, 'Сжимать пока нечего');
 
-    // Reset session
+    // Reset session requires confirmation screen (ctx_reset_confirm -> Да, сбросить / Отмена)
     res = await clickBtn(res.view, (b) => b.text === 'Сбросить');
+    assert.equal(resetCalls, 0, 'Clicking Сбросить must open confirmation without resetting immediately');
+    assert(res.view.text.includes('Сбросить сессию'));
+    // Cancel returns to context menu without resetting
+    res = await clickBtn(res.view, (b) => b.text === 'Отмена');
+    assert.equal(resetCalls, 0);
+    assert(res.view.text.includes('🧠 Контекст'));
+    // Confirm performs the reset
+    res = await clickBtn(res.view, (b) => b.text === 'Сбросить');
+    res = await clickBtn(res.view, (b) => b.text === 'Да, сбросить');
     assert.equal(resetCalls, 1);
     assert.equal(res.toast, 'Сессия сброшена');
     assert(res.view.text.includes('Чат: 0х · ~0/12000 · сжатий 0'));
@@ -323,10 +315,10 @@ test('PiModelManager disables provider registration/editing via bot, manages dyn
     const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
     const mgr = await PiModelManager.create(config);
 
-    // Disallowed provider-registration / deletion operations fail closed even if forged
-    for (const field of ['add_model', 'add_to_prov', 'prov_url', 'prov_key']) {
+    // Disallowed model/provider-registration & deletion operations fail closed even if forged
+    for (const field of ['add_model', 'add_to_prov', 'prov_url', 'prov_key', 'm_ctx', 'm_max', 'm_name']) {
       const tok = mgr._tok({ op: 'ask', field, p: 'p1' }).slice(4);
-      await assert.rejects(() => mgr.handleCallback(tok, 20, 20), /отключена/i);
+      await assert.rejects(() => mgr.handleCallback(tok, 20, 20), /отключено/i);
     }
     for (const op of ['del_p', 'del_m', 'cycle_prov_api', 'prov']) {
       const tok = mgr._tok({ op, p: 'p1', m: 'm1' }).slice(4);
@@ -405,4 +397,282 @@ test('PiModelManager disables provider registration/editing via bot, manages dyn
     const ids = mgr.listModels('p1').map((m) => m.id).sort();
     assert.deepEqual(ids, ['m1', 'm2', 'm3']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PiModelManager protects built-in catalog models (C1), verifies auth (C5), parses JSONC & refuses silent wipe (C6), scopes tokens/pendingInputs, and sanitizes m_name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-model-hardening-'));
+  try {
+    const config = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir });
+    const warnings = [];
+    const mgr = await PiModelManager.create(config, {
+      logger: { warn: (...args) => warnings.push(args) },
+    });
+
+    // C1: syncDiscoveredModels skips built-in Pi catalog models and upsertModel refuses to overwrite them
+    await mgr.upsertProvider('kimi-coding', { baseUrl: 'https://api.kimi.com/coding/v1', api: 'openai-completions', apiKey: 'sk-kimi-1' });
+    const syncRes = await mgr.syncDiscoveredModels({
+      'kimi-coding': [
+        { id: 'k3.1-pro', name: 'Overwritten', maxTokens: 16384 },
+        { id: 'brand-new-kimi-model', name: 'Brand New', reasoning: true, maxTokens: 131072 },
+      ],
+    });
+    assert.deepEqual(syncRes.added, [{ provider: 'kimi-coding', id: 'brand-new-kimi-model' }]);
+    const rawDisk = mgr.readModelsJson();
+    assert.equal(rawDisk.providers['kimi-coding'].models.some((m) => m.id === 'k3.1-pro'), false, 'Built-in k3.1-pro must NEVER be written into models[]');
+    const builtinKimi = mgr.runtime.getModel('kimi-coding', 'k3.1-pro');
+    assert.equal(builtinKimi.maxTokens, 131072, 'Built-in catalog maxTokens & compat must stay intact');
+    assert(builtinKimi.cost && builtinKimi.cost.input > 0, 'Built-in catalog cost must stay intact');
+    await assert.rejects(() => mgr.upsertModel('kimi-coding', 'k3.1-pro', { name: 'Hacked' }), /встроенный каталог/i);
+
+    // C5: selectModel rejects provider without configured auth, and getActive falls back cleanly if default loses auth
+    await assert.rejects(() => mgr.selectModel('anthropic', 'claude-opus-4-7'), /авторизация/i);
+    await mgr.upsertModel('unsetenvprov', 'm-env', {
+      baseUrl: 'https://unset.example/v1',
+      apiKey: '$DEFINITELY_UNSET_ENV_KEY_XYZ',
+    });
+    const provs = await mgr.listProviders();
+    assert.equal(provs.find((p) => p.id === 'unsetenvprov').hasApiKey, false, 'Unset $ENV_VAR must NOT report hasApiKey: true');
+    await assert.rejects(() => mgr.selectModel('unsetenvprov', 'm-env'), /авторизация/i);
+
+    // C13.2: getEmergencyActive scans getAvailableSnapshot() and includes thinkingBudgets
+    const settingsPath = join(dir, 'settings.json');
+    await mgr.selectModel('kimi-coding', 'k3.1-pro');
+    const savedSettings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    savedSettings.thinkingBudgets = { low: 2048, high: 16384 };
+    writeFileSync(settingsPath, `${JSON.stringify(savedSettings, null, 2)}\n`, { mode: 0o600 });
+    await mgr.refresh();
+    mgr.config.EMERGENCY_LLM_PROVIDER = '';
+    mgr.config.EMERGENCY_LLM_MODEL = 'k3.1-pro';
+    const emg = mgr.getEmergencyActive();
+    assert.equal(emg.isEmergencyModel, true);
+    assert.equal(emg.model.id, 'k3.1-pro');
+    assert.deepEqual(emg.thinkingBudgets, { low: 2048, high: 16384 });
+    await mgr.settleCredentialWrites();
+
+    // C6: JSONC with UTF-8 BOM, // comments (keeping https:// URLs intact), /* */ block comments, and trailing commas
+    const modelsPath = join(dir, 'models.json');
+    writeFileSync(
+      modelsPath,
+      `\uFEFF// Leading comment\n{\n  /* block comment */\n  "providers": {\n    "jsoncp": {\n      "baseUrl": "https://jsonc.example/v1",\n      "api": "openai-completions",\n      "apiKey": "sk-jsonc",\n      "models": [\n        { "id": "j1", "name": "J1", "reasoning": false, "input": ["text"], "contextWindow": 32768, "maxTokens": 4096, },\n      ],\n    },\n  },\n}\n`,
+      { mode: 0o600 },
+    );
+    const parsedJsonc = mgr.readModelsJson();
+    assert.equal(parsedJsonc.providers.jsoncp.baseUrl, 'https://jsonc.example/v1');
+    assert.equal(parsedJsonc.providers.jsoncp.models[0].id, 'j1');
+
+    // Malformed non-empty models.json must THROW instead of silently returning { providers: {} } and wiping file!
+    const brokenContent = '{ "providers": { "broken": ';
+    writeFileSync(modelsPath, brokenContent, { mode: 0o600 });
+    assert.throws(() => mgr.readModelsJson(), /Failed to parse models\.json/);
+    await assert.rejects(() => mgr.upsertProvider('other', { baseUrl: 'https://other.example/v1' }), /Failed to parse models\.json/);
+    assert.equal(readFileSync(modelsPath, 'utf8'), brokenContent, 'Broken models.json must NOT be silently wiped');
+
+    // Restore valid models.json for UX token / pendingInputs / m_name tests
+    writeFileSync(modelsPath, JSON.stringify({
+      providers: {
+        uxp: {
+          baseUrl: 'https://ux.example/v1',
+          api: 'openai-completions',
+          apiKey: 'sk-ux',
+          models: [{ id: 'u1', name: 'U1', reasoning: true, input: ['text', 'image'], contextWindow: 128000, maxTokens: 16384 }],
+        },
+      },
+    }), { mode: 0o600 });
+    await mgr.refresh();
+
+    // Token entropy is 16 hex chars and bound tokens reject cross-user / cross-chat replay
+    const scopedHome = await mgr.renderHome({ chatId: -10, userId: 20 });
+    const btn = scopedHome.reply_markup.inline_keyboard.flat().find((b) => b.text === '🤖 Модели');
+    assert.match(btn.callback_data, /^mdl:[a-f0-9]{16}$/);
+    const tokId = btn.callback_data.slice(4);
+    await assert.rejects(() => mgr.handleCallback(tokId, -10, 999), /устарела/i);
+    await assert.rejects(() => mgr.handleCallback(tokId, -999, 20), /устарела/i);
+    const okRes = await mgr.handleCallback(tokId, -10, 20);
+    assert(okRes.view.text.includes('Модели'));
+
+    // pendingInputs topic isolation, setPendingPromptMessage, and clearPendingInputsForMessage (via /context ✏ Лимит)
+    const ctxView = mgr.renderContextMenu(null, { chatId: -10, userId: 20 });
+    const limitBtn = ctxView.reply_markup.inline_keyboard.flat().find((b) => b.text === '✏ Лимит');
+    await mgr.handleCallback(limitBtn.callback_data.slice(4), -10, 20, { threadId: 7 });
+    assert.equal(mgr.hasPendingInput(-10, 20, 7), true);
+    assert.equal(mgr.hasPendingInput(-10, 20, 0), false);
+    assert.equal(mgr.setPendingPromptMessage(-10, 20, 7, 4242), true);
+    const updatedCtx = await mgr.consumePendingInput(-10, 20, '64k', { threadId: 7 });
+    assert.equal(updatedCtx.promptMessageId, 4242);
+    assert.equal(mgr.getSessionSettings().maxContextTokens, 64000);
+
+    // clearPendingInputsForMessage clears any owner's pending input bound to that prompt message
+    await mgr.handleCallback(limitBtn.callback_data.slice(4), -10, 20, { threadId: 9, promptMessageId: 5555 });
+    assert.equal(mgr.hasPendingInput(-10, 20, 9), true);
+    assert.equal(mgr.clearPendingInputsForMessage(-10, 5555), 1);
+    assert.equal(mgr.hasPendingInput(-10, 20, 9), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PiModelManager persists UI callback tokens across restarts with 7-day sliding TTL and isolates universal mode tokens', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-model-tokens-'));
+  try {
+    let clock = 1_700_000_000_000;
+    const now = () => clock;
+    const modCfg = loadConfig({ ...baseEnv, PI_AGENT_DIR: dir, BOT_MODE: 'moderator' });
+    const uniCfg = loadConfig({
+      ...baseEnv,
+      PI_AGENT_DIR: dir,
+      BOT_MODE: 'universal',
+      UNIVERSAL_TELEGRAM_BOT_TOKEN: '222222:universal_secret_token_value_12345',
+    });
+
+    const mgr1 = await PiModelManager.create(modCfg, { now });
+    const home = await mgr1.renderHome({ chatId: -10, userId: 20 });
+    const modelsBtn = home.reply_markup.inline_keyboard.flat().find((b) => b.text === '🤖 Модели');
+    const tokId = modelsBtn.callback_data.slice(4);
+    mgr1.flushTokens();
+
+    const tokensFile = join(dir, 'ui-tokens.json');
+    assert.equal(statSync(tokensFile).mode & 0o777, 0o600);
+
+    // Universal bot stores its tokens separately and cannot replay moderator tokens
+    const uniMgr = await PiModelManager.create(uniCfg, { now });
+    await assert.rejects(() => uniMgr.handleCallback(tokId, -10, 20), /устарела/i);
+    const uniHome = await uniMgr.renderHome({ chatId: -10, userId: 20 });
+    const uniTokId = uniHome.reply_markup.inline_keyboard.flat().find((b) => b.text === '🤖 Модели').callback_data.slice(4);
+    uniMgr.flushTokens();
+    assert.equal(statSync(join(dir, 'ui-tokens-universal.json')).mode & 0o777, 0o600);
+    uniMgr.close();
+    mgr1.close();
+
+    // Advance 6 days (well past old 1-hour TTL) and restart moderator PiModelManager -> button still works!
+    clock += 6 * 24 * 60 * 60 * 1000;
+    const mgr2 = await PiModelManager.create(modCfg, { now });
+    await assert.rejects(() => mgr2.handleCallback(tokId, -10, 999), /устарела/i);
+    await assert.rejects(() => mgr2.handleCallback(tokId, -999, 20), /устарела/i);
+    const res = await mgr2.handleCallback(tokId, -10, 20);
+    assert(res.view.text.includes('Модели'));
+    mgr2.flushTokens();
+    mgr2.close();
+
+    // Valid click refreshed sliding TTL -> another 6 days later it is STILL alive!
+    clock += 6 * 24 * 60 * 60 * 1000;
+    const mgr3 = await PiModelManager.create(modCfg, { now });
+    const res2 = await mgr3.handleCallback(tokId, -10, 20);
+    assert(res2.view.text.includes('Модели'));
+
+    // Universal token also survives restart independently (within 7 days from creation? No, 12 days passed -> expired!)
+    const uniMgr2 = await PiModelManager.create(uniCfg, { now });
+    await assert.rejects(() => uniMgr2.handleCallback(uniTokId, -10, 20), /устарела/i);
+
+    // Idle past 7 full days expires cleanly
+    clock += 7 * 24 * 60 * 60 * 1000 + 1;
+    await assert.rejects(() => mgr3.handleCallback(tokId, -10, 20), /устарела/i);
+    mgr3.close();
+    uniMgr2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PiModelManager manages shared group & DM whitelists, validates IDs, drives Белый список UI, and live-syncs across instances', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-wl-mgr-'));
+  try {
+    const envShared = {
+      ...baseEnv,
+      ALLOWED_CHAT_IDS: '-1,-2',
+      ALLOWED_DM_IDS: '111',
+      PI_AGENT_DIR: dir,
+    };
+    const modCfg = loadConfig({ ...envShared, BOT_MODE: 'moderator' });
+    const uniCfg = loadConfig({
+      ...envShared,
+      BOT_MODE: 'universal',
+      UNIVERSAL_TELEGRAM_BOT_TOKEN: '222222:universal_secret_token_value_12345',
+    });
+
+    const modMgr = await PiModelManager.create(modCfg);
+    const uniMgr = await PiModelManager.create(uniCfg);
+
+    assert.equal(modCfg.allowedDmIds.has(111), true);
+    assert.equal(uniCfg.allowedDmIds.has(111), true);
+
+    // Programmatic validation & add/remove
+    assert.throws(() => modMgr.addWhitelistGroup(123), /отрицательный/i);
+    assert.throws(() => modMgr.addWhitelistDm(-100), /положительный/i);
+    assert.throws(() => modMgr.removeWhitelistGroup(-1), /\.env/);
+    assert.throws(() => modMgr.removeWhitelistDm(111), /\.env/);
+
+    const addG = modMgr.addWhitelistGroup(-100555);
+    assert.deepEqual(addG, { id: -100555, added: true, source: 'dynamic' });
+    const addDm = modMgr.addWhitelistDm(888);
+    assert.deepEqual(addDm, { id: 888, added: true, source: 'dynamic' });
+    assert.equal(modCfg.allowedChats.has(-100555), true);
+    assert.equal(modCfg.allowedDmIds.has(888), true);
+
+    // Cross-instance live sync picks up disk changes without restart
+    assert.equal(uniCfg.allowedChats.has(-100555), false);
+    assert.equal(uniMgr.syncAccessIfChanged(), true);
+    assert.equal(uniMgr.syncAccessIfChanged(), false);
+    assert.equal(uniCfg.allowedChats.has(-100555), true);
+    assert.equal(uniCfg.allowedDmIds.has(888), true);
+
+    // Inline UI flow: Access menu -> 📋 Белый список -> + Группа / + ЛС -> edit -> del
+    const accessMenu = modMgr.renderAccessMenu(0, { chatId: -1, userId: 20 });
+    assert(accessMenu.text.includes('Белый список: групп 3 · ЛС 2 (+L1/L2)'));
+    const wlBtn = accessMenu.reply_markup.inline_keyboard.flat().find((b) => b.text === '📋 Белый список');
+    assert(wlBtn);
+    const wlRes = await modMgr.handleCallback(wlBtn.callback_data.slice(4), -1, 20);
+    assert(wlRes.view.text.includes('📋 Белый список'));
+
+    const addGroupBtn = wlRes.view.reply_markup.inline_keyboard.flat().find((b) => b.text === '+ Группа');
+    await modMgr.handleCallback(addGroupBtn.callback_data.slice(4), -1, 20, { promptMessageId: 501 });
+    assert.equal(modMgr.hasPendingInput(-1, 20), true);
+    await assert.rejects(() => modMgr.consumePendingInput(-1, 20, '999'), /отрицательный/i);
+    const afterAddGroup = await modMgr.consumePendingInput(-1, 20, '-100777');
+    assert.equal(modCfg.allowedChats.has(-100777), true);
+
+    const addDmBtn = afterAddGroup.view.reply_markup.inline_keyboard.flat().find((b) => b.text === '+ ЛС (ID)');
+    await modMgr.handleCallback(addDmBtn.callback_data.slice(4), -1, 20, { promptMessageId: 502 });
+    const afterAddDm = await modMgr.consumePendingInput(-1, 20, '999');
+    assert.equal(modCfg.allowedDmIds.has(999), true);
+
+    // Delete dynamic entry through UI
+    const edit999Btn = afterAddDm.view.reply_markup.inline_keyboard.flat().find((b) => b.text.includes('999'));
+    assert(edit999Btn);
+    const editRes = await modMgr.handleCallback(edit999Btn.callback_data.slice(4), -1, 20);
+    const delBtn = editRes.view.reply_markup.inline_keyboard.flat().find((b) => b.text === '🗑 Убрать');
+    assert(delBtn);
+    await modMgr.handleCallback(delBtn.callback_data.slice(4), -1, 20);
+    assert.equal(modCfg.allowedDmIds.has(999), false);
+
+    // .env entry shows no 🗑 Убрать button on edit screen
+    const editEnvGroup = modMgr.renderWhitelistEdit('group', -1, 0, { chatId: -1, userId: 20 });
+    assert(!editEnvGroup.reply_markup.inline_keyboard.flat().some((b) => b.text === '🗑 Убрать'));
+
+    // Universal instance detects updates on next syncAccessIfChanged() and reloads cleanly on restart
+    assert.equal(uniMgr.syncAccessIfChanged(), true);
+    assert.equal(uniCfg.allowedChats.has(-100777), true);
+    assert.equal(uniCfg.allowedDmIds.has(999), false);
+
+    const freshCfg = loadConfig({ ...envShared, BOT_MODE: 'universal', UNIVERSAL_TELEGRAM_BOT_TOKEN: '222222:universal_secret_token_value_12345' });
+    const reloaded = await PiModelManager.create(freshCfg);
+    assert.equal(freshCfg.allowedChats.has(-100777), true);
+    assert.equal(freshCfg.allowedDmIds.has(888), true);
+    assert.equal(freshCfg.allowedDmIds.has(999), false);
+
+    reloaded.close();
+    modMgr.close();
+    uniMgr.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('free-only router filters discovery, selection and fallback; non-router models remain usable', async () => {
+  const config = loadConfig({ ...baseEnv, DATABASE_PATH: ':memory:', OPENROUTER_FREE_ONLY:'true',
+    LLM_FALLBACK_MODELS:'router/acme/demo,router/acme/demo:free,router/acme/demo:free' });
+  const mgr = await PiModelManager.create(config);
+  try {
+    await mgr.upsertModel('router','acme/demo',{baseUrl:'https://openrouter.ai/api/v1',apiKey:'test-key'});
+    await mgr.syncDiscoveredModels({router:[{id:'acme/demo:free'},{id:'acme/other'},{id:'openrouter/free'}]});
+    assert.deepEqual(mgr.listModels('router').map(m=>m.id),['acme/demo:free']);
+    assert.deepEqual(mgr.getFallbacks(mgr.getActive().model).map(r=>r.model.id),['acme/demo:free']);
+    await assert.rejects(mgr.selectModel('router','acme/demo'),/:free/);
+    await mgr.selectModel('router','acme/demo:free');
+    assert.equal(mgr.getActive().model.id,'acme/demo:free');
+    assert.equal(mgr.modelAllowed({provider:'openrouter',id:'openrouter/free'}),false);
+  } finally { mgr.close(); }
 });

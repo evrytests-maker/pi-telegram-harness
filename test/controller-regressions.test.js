@@ -221,11 +221,15 @@ test('Moderation.llmMute enforces category caps, protects admins, deletes messag
     isCurrent: () => true,
   };
 
-  // Clamps duration to category max (spam max = 86400) and deletes current message
+  // Clamps duration to autonomous cap (1800s) and deletes current message
   const res = await moderation.llmMute(baseRun, { category: 'spam', seconds: 999999, deleteMessage: true, reason: 'Спам-рассылка' });
   assert.equal(res.muted, true);
   assert.equal(res.deleted, true);
-  assert.equal(res.seconds, 86400);
+  assert.equal(res.seconds, 1800);
+  assert.equal(res.durationSeconds, 1800);
+  assert.equal(res.requestedSeconds, 999999);
+  assert.equal(res.capped, true);
+  assert.equal(res.maxAutonomousSeconds, 1800);
   assert.deepEqual(deleted, [[-1, 10]]);
   assert.equal(restricted.length, 1);
 
@@ -251,4 +255,93 @@ test('Moderation.llmMute enforces category caps, protects admins, deletes messag
   assert.equal(shadowRes.muted, false);
   assert.equal(shadowRes.wouldMute, true);
   assert.equal(restricted.length, 2);
+});
+
+test('OCR burst window allows 2-photo albums and preserves OCR text on caption edit when file_unique_id is unchanged', async (t) => {
+  let ocrCount = 0;
+  const f = fixture({
+    settings: { OCR_ENABLED: true },
+    worker: {
+      ocr: async () => {
+        ocrCount += 1;
+        return { text: `img-text-${ocrCount}`, confidence: 92 };
+      },
+    },
+  });
+  t.after(() => f.controller.stop());
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]));
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  // 2 photos sent in immediate succession by the same user (album) MUST BOTH get OCR!
+  await f.update(undefined, { message_id: 10, caption: 'фото 1', photo: [{ file_id: 'f1', file_unique_id: 'uniq1', file_size: 12 }] });
+  await f.update(undefined, { message_id: 11, caption: 'фото 2', photo: [{ file_id: 'f2', file_unique_id: 'uniq2', file_size: 12 }] });
+  assert.equal(ocrCount, 2, 'Both photos in a 2-photo burst must be OCRed');
+  assert.equal(f.context.getMessage(-1, 10)?.media?.ocrText, 'img-text-1');
+  assert.equal(f.context.getMessage(-1, 11)?.media?.ocrText, 'img-text-2');
+
+  // Caption edit with identical file_unique_id preserves existing ocrText without re-running OCR
+  await f.update(undefined, {
+    message_id: 10,
+    edit_date: Math.floor(Date.now() / 1000),
+    caption: 'изменённая подпись',
+    photo: [{ file_id: 'f1', file_unique_id: 'uniq1', file_size: 12 }],
+  }, true);
+  assert.equal(ocrCount, 2, 'Unchanged file_unique_id on caption edit should reuse cached OCR');
+  assert.equal(f.context.getMessage(-1, 10)?.media?.ocrText, 'img-text-1');
+  assert.equal(f.context.getMessage(-1, 10)?.media?.ocrConfidence, 92);
+});
+
+test('edited_message aborts stale in-flight run via AbortController signal and owner skips checkLinks/OCR', async (t) => {
+  let firstSignal = null;
+  let releaseFirst;
+  const gate = new Promise((r) => { releaseFirst = r; });
+  let linkChecked = 0;
+  let ocrCalls = 0;
+  const f = fixture({
+    settings: { OCR_ENABLED: true, ownerIds: new Set([1]), adminIds: new Set([1]) },
+    linkSafety: { checkMessage: async () => { linkChecked += 1; return { deterministicAction: null, adminAlert: null }; } },
+    worker: { ocr: async () => { ocrCalls += 1; return { text: 'x', confidence: 90 }; } },
+    agent: async (run) => {
+      if (run.message.messageId === 60 && !firstSignal) {
+        firstSignal = run.signal;
+        await gate;
+      }
+      return '';
+    },
+  });
+  t.after(() => f.controller.stop());
+
+  // Owner messages skip link checks and automation OCR
+  await f.update('https://example.test/doc', { message_id: 50, from: { id: 1 } });
+  await f.update(undefined, { message_id: 51, from: { id: 1 }, photo: [{ file_id: 'p1', file_size: 10 }] });
+  assert.equal(linkChecked, 0);
+  assert.equal(ocrCalls, 0);
+
+  // Start an active run on message 60, then edit message 60 -> signal must abort immediately!
+  const firstPromise = f.update('Я тебя убью', { message_id: 60, from: { id: 5 } });
+  await new Promise((r) => setImmediate(r));
+  assert(firstSignal instanceof AbortSignal);
+  assert.equal(firstSignal.aborted, false);
+
+  const editPromise = f.update('Просто шутка, извини', {
+    message_id: 60, from: { id: 5 }, edit_date: Math.floor(Date.now() / 1000),
+  }, true);
+  assert.equal(firstSignal.aborted, true, 'edited_message must abort stale in-flight run immediately');
+  releaseFirst();
+  await Promise.all([firstPromise, editPromise]);
+});
+
+test('SituationDetector scam_job_spam caps autonomous mute duration at 1800s (both initial and edit)', () => {
+  let now = 1800000000000;
+  const detector = new SituationDetector({ now: () => now });
+  const scamText = 'Набираем людей на работенку\nВсему обучим\nЗП 150$\nПодробности @markvelikiy';
+  const initial = detector.observe({ chatId: -1, userId: 50, messageId: 1, text: scamText, timestamp: now });
+  assert.equal(initial.deterministicAction?.reason, 'scam_job_spam');
+  assert.equal(initial.deterministicAction?.seconds, 1800);
+
+  detector.observe({ chatId: -1, userId: 51, messageId: 2, text: 'привет', timestamp: now });
+  const edited = detector.observe({ chatId: -1, userId: 51, messageId: 2, text: scamText, timestamp: now });
+  assert.equal(edited.deterministicAction?.reason, 'scam_job_spam');
+  assert.equal(edited.deterministicAction?.seconds, 1800);
 });
