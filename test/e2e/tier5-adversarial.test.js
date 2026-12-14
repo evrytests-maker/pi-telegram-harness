@@ -566,9 +566,9 @@ test('T5-05: package.json test scripts, compose.yaml invariants, and repo hygien
   const gitRes = spawnSync('git', ['status', '--short'], { cwd: PORTABLE_REPO_ROOT, encoding: 'utf8' });
   assert.equal(gitRes.status, 0);
   const statusText = gitRes.stdout;
-  assert(statusText.includes('scripts/setup-egress-firewall.sh'));
-  assert(statusText.includes('src/worker/vision-child.js'));
-  assert(statusText.includes('src/notes-db.js'));
-  assert(statusText.includes('instructions-universal/'));
+  const required = ['scripts/setup-egress-firewall.sh', 'src/worker/vision-child.js', 'src/notes-db.js', 'instructions-universal/AGENTS.md'];
+  for (const path of required) assert(existsSync(join(PORTABLE_REPO_ROOT, path)), path);
+  const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', ...required], { cwd: PORTABLE_REPO_ROOT, encoding: 'utf8' });
+  assert.equal(tracked.status, 0, tracked.stderr);
   assert(!/^\?\?\s+pi\/?$/m.test(statusText));
 });
