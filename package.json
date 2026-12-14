@@ -18,9 +18,9 @@
     "check": "node scripts/check.js"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.5.2",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "cheerio": "1.2.0",
     "grammy": "1.46.0",
     "pino": "10.4.0",

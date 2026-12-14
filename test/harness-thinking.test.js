@@ -315,9 +315,9 @@ test('PiModelManager inherits Pi catalog thinkingLevelMap for proxy/custom model
     await mgr.selectModel('sekret', 'glm-5.3-flash');
     assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'high', 'max']);
 
-    // 4. sekret/gemini-4-neon inherits Pi google/gemini-4-argon ['low', 'medium', 'high']
+    // 4. sekret/gemini-4-neon inherits Pi google/gemini-4-argon ['low', 'medium', 'high', 'xhigh']
     await mgr.selectModel('sekret', 'gemini-4-neon');
-    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'medium', 'high']);
+    assert.deepEqual(mgr.getSupportedThinkingLevelsForActive(), ['low', 'medium', 'high', 'xhigh']);
 
     // 5. kimi-coding/k3.1-pro inherits Pi kimi-coding/k3.1-pro ['low', 'high', 'max']
     await mgr.selectModel('kimi-coding', 'k3.1-pro');

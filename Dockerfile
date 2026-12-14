@@ -18,9 +18,9 @@ RUN mkdir /data && chown node:node /data
 USER node
 CMD ["node", "src/main.js"]
 
-FROM node:26-bookworm-slim AS sandbox
+FROM node:26-trixie-slim AS sandbox
 ENV NODE_ENV=production
-RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find curl ca-certificates python3 python-is-python3 python3-pip python3-pil \
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find curl ca-certificates python3 python-is-python3 python3-pip python3-venv python3-pil fastfetch \
   && ln -s /usr/bin/fdfind /usr/local/bin/fd \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

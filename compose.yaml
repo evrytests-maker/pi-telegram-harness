@@ -67,6 +67,8 @@ services:
       options: { max-size: 10m, max-file: "3" }
 
   egress-proxy:
+    ulimits:
+      nofile: 4096
     image: ubuntu/squid:latest
     dns: [9.9.9.9, 1.1.1.2]
     restart: unless-stopped
@@ -117,6 +119,7 @@ services:
       NO_PROXY: localhost,127.0.0.1,sandbox
       no_proxy: localhost,127.0.0.1,sandbox
       NODE_USE_ENV_PROXY: "1"
+      PI_PROXY_NETWORK: "1"
     restart: unless-stopped
     init: true
     read_only: true

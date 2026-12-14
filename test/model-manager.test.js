@@ -1,3 +1,4 @@
+import { getBuiltinModel } from '@earendil-works/pi-ai/providers/all';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -420,7 +421,7 @@ test('PiModelManager protects built-in catalog models (C1), verifies auth (C5), 
     const rawDisk = mgr.readModelsJson();
     assert.equal(rawDisk.providers['kimi-coding'].models.some((m) => m.id === 'k3.1-pro'), false, 'Built-in k3.1-pro must NEVER be written into models[]');
     const builtinKimi = mgr.runtime.getModel('kimi-coding', 'k3.1-pro');
-    assert.equal(builtinKimi.maxTokens, 131072, 'Built-in catalog maxTokens & compat must stay intact');
+    assert.equal(builtinKimi.maxTokens, getBuiltinModel('kimi-coding','k3.1-pro').maxTokens, 'Built-in catalog maxTokens & compat must stay intact');
     assert(builtinKimi.cost && builtinKimi.cost.input > 0, 'Built-in catalog cost must stay intact');
     await assert.rejects(() => mgr.upsertModel('kimi-coding', 'k3.1-pro', { name: 'Hacked' }), /встроенный каталог/i);
 

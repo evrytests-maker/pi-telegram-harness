@@ -142,6 +142,8 @@ export async function runPiTool({ root, uid, gid, name, args, options, timeoutMs
   const child = spawn(process.execPath, [
     '--permission', `--allow-fs-read=${root}`, `--allow-fs-write=${root}`,
     `--allow-fs-read=${applicationRoot}`,
+    ...(process.env.NODE_ENV === 'production' ? ['--allow-fs-read=/usr/local/lib/node_modules/npm'] : []),
+    ...(name === 'bash' && process.env.NODE_ENV === 'production' && process.env.PI_PROXY_NETWORK === '1' && process.env.HTTPS_PROXY ? ['--allow-net'] : []),
     // safe-files.js only uses these magic links for descriptors it opened with O_NOFOLLOW.
     '--allow-fs-read=/proc/self/fd', '--allow-fs-write=/proc/self/fd',
     '--allow-child-process', '--disable-proto=throw', '--max-old-space-size=96', childPath,

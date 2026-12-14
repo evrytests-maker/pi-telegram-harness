@@ -269,7 +269,7 @@ test('explicit trigger honors mention entities, reply and addressed command', ()
 
 test('Pi runtime validates catalog limits and requires an explicit supported thinking level', () => {
   assert.equal(createModelRuntime(loadConfig(env)).model.provider, 'openai');
-  assert.throws(() => createModelRuntime(loadConfig({ ...env, LLM_MODEL: 'gpt-4-turbo', LLM_MAX_OUTPUT_TOKENS: '8192' })), /catalog model limit/);
+  assert.throws(() => createModelRuntime(loadConfig({ ...env, LLM_MODEL: 'gpt-4o', LLM_MAX_OUTPUT_TOKENS: '16385' })), /catalog model limit/);
   assert.throws(() => createModelRuntime(loadConfig({ ...env, LLM_PROVIDER: 'opencode-go', LLM_MODEL: 'kimi-k3.1-pro' })), /choose one of: low, high, max/);
   const runtime = createModelRuntime(loadConfig({ ...env, LLM_PROVIDER: 'opencode-go', LLM_MODEL: 'kimi-k3.1-pro', LLM_THINKING_LEVEL: 'high' }));
   assert.equal(runtime.model.provider, 'opencode-go');

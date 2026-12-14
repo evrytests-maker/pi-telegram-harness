@@ -38,7 +38,7 @@ const linkProviders = z.string().default('google_safe_browsing').transform((valu
   .refine((value) => new Set(value).size === value.length && value.every((name) => linkProviderNames.has(name)),
     { message: 'Expected a unique comma-separated subset of google_safe_browsing,urlhaus' });
 
-// Derive strict protocol-scoped compat validators directly from official Pi 1.5.2 schemas.
+// Derive strict protocol-scoped compat validators directly from official installed Pi schemas.
 // Pi's base schemas allow additionalProperties: true, so we clone them with additionalProperties: false
 // to fail closed on unknown fields and fields belonging to another wire protocol.
 const SUPPORTED_COMPAT_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
