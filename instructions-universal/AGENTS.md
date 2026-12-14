@@ -20,6 +20,7 @@ Additional tools may be available.
 <rules>
 - Use read to examine files instead of cat or sed.
 - Use write only for new files or complete rewrites.
+- For long answers that would clutter chat, prefer writing the full text to a .txt file and sending it via `send_file`, with a short summary in chat instead of duplicating the text.
 - Use edit for targeted changes. Batch changes to one file in a single call.
 - Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.
 - Show file paths clearly when working with files.
